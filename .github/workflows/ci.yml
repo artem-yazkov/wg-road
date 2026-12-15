@@ -30,13 +30,25 @@ jobs:
       - name: Probe kernel WireGuard availability
         id: probe
         run: |
-          if sudo modprobe wireguard 2>/dev/null && sudo ip link add wg-preflight type wireguard 2>/dev/null; then
+          if ! sudo modprobe wireguard 2>/dev/null; then
+            reason="modprobe wireguard failed (module missing or loading is not permitted)"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          elif ! sudo ip link add wg-preflight type wireguard 2>/dev/null; then
+            reason="kernel refused to create a wireguard interface"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          else
             sudo ip link del wg-preflight
             echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Kernel WireGuard is unavailable on this runner; skipping interop matrix."
-            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Kernel WireGuard is available; running interop matrix."
+            exit 0
           fi
+          echo "::warning title=Kernel WireGuard interop skipped::${reason}; skipping kernel interop matrix."
+          {
+            echo "### Kernel WireGuard interop skipped"
+            echo ""
+            echo "Host kernel does not provide a usable \`wireguard\` module (${reason})."
+            echo "The gateway test still runs; run kernel interop locally or on a self-hosted runner with kernel WireGuard."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Run kernel WireGuard interop matrix
         if: steps.probe.outputs.available == 'true'
         run: bash harness/scripts/test-interop.sh
