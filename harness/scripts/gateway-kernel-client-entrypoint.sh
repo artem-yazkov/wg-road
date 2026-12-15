@@ -4,9 +4,10 @@ cd /app/wg-road
 
 if [ "${1:-}" = "--child" ]; then
     TUN="${WG_TUN:-wg0}"
-    TMP_DIR="$(mktemp -d)"
-    PRIV_FILE="$TMP_DIR/priv.key"
-    PSK_FILE="$TMP_DIR/psk.key"
+    # Ubuntu's AppArmor profile for wg may deny reading key files in /tmp.
+    KEY_DIR="${WG_KEY_DIR:-/etc/wireguard}"
+    PRIV_FILE="$KEY_DIR/wg-road-priv.$$.key"
+    PSK_FILE="$KEY_DIR/wg-road-psk.$$.key"
     ENDPOINT_ROUTE=""
     ORIG_DEFAULT=""
     ORIG_DEFAULT6=""
@@ -34,13 +35,15 @@ if [ "${1:-}" = "--child" ]; then
             ip -6 route del default dev "$TUN" 2>/dev/null || true
         fi
         ip link del dev "$TUN" 2>/dev/null || true
-        rm -rf "$TMP_DIR"
+        rm -f "$PRIV_FILE" "$PSK_FILE"
     }
     trap cleanup EXIT
     trap 'exit 0' TERM INT
 
     ORIG_DEFAULT="$(ip -4 route show default | head -n 1 || true)"
     ip link add dev "$TUN" type wireguard
+    mkdir -p "$KEY_DIR"
+    chmod 700 "$KEY_DIR" 2>/dev/null || true
     printf '%s' "$WG_PRIVATE_KEY" > "$PRIV_FILE"
     chmod 600 "$PRIV_FILE"
 

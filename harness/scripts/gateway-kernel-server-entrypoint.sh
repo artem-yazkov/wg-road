@@ -2,10 +2,10 @@
 set -euo pipefail
 
 TUN="${WG_TUN:-wg0}"
-TMP_DIR="$(mktemp -d)"
-NFT_FILE="$TMP_DIR/nat.nft"
-PRIV_FILE="$TMP_DIR/priv.key"
-PSK_FILE="$TMP_DIR/psk.key"
+# Ubuntu's AppArmor profile for wg may deny reading key files in /tmp.
+KEY_DIR="${WG_KEY_DIR:-/etc/wireguard}"
+PRIV_FILE="$KEY_DIR/wg-road-priv.$$.key"
+PSK_FILE="$KEY_DIR/wg-road-psk.$$.key"
 NAT_INSTALLED=0
 
 cleanup() {
@@ -13,11 +13,13 @@ cleanup() {
         nft delete table ip wg_rs_nat 2>/dev/null || true
     fi
     ip link del dev "$TUN" 2>/dev/null || true
-    rm -rf "$TMP_DIR"
+    rm -f "$PRIV_FILE" "$PSK_FILE"
 }
 
 ip link del dev "$TUN" 2>/dev/null || true
 ip link add dev "$TUN" type wireguard
+mkdir -p "$KEY_DIR"
+chmod 700 "$KEY_DIR" 2>/dev/null || true
 printf '%s' "$WG_PRIVATE_KEY" > "$PRIV_FILE"
 chmod 600 "$PRIV_FILE"
 if [ -n "${WG_PRESHARED_KEY:-}" ]; then
@@ -50,7 +52,7 @@ print(ipaddress.ip_interface(sys.argv[1]).network)
 PY
 )"
 nft delete table ip wg_rs_nat 2>/dev/null || true
-cat > "$NFT_FILE" <<NFT
+nft -f - <<NFT
 table ip wg_rs_nat {
   chain postrouting {
     type nat hook postrouting priority srcnat; policy accept;
@@ -58,7 +60,6 @@ table ip wg_rs_nat {
   }
 }
 NFT
-nft -f "$NFT_FILE"
 NAT_INSTALLED=1
 
 trap 'exit 0' TERM INT
