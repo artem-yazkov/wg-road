@@ -1,0 +1,9 @@
+target
+.git
+*.log
+dist
+harness/fuzz/corpus
+harness/fuzz/artifacts
+harness/fuzz/target
+build
+cmake-build-*

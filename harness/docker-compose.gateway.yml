@@ -1,0 +1,183 @@
+name: wg-gateway-test
+
+# Four WireGuard containers: two client implementations (C, Rust) and two
+# server implementations (C, Rust). The test runner starts one client and one
+# server per combination; both client variants share the same test identity and
+# both server variants share the same test identity, so no reconfiguration is
+# needed between combinations.
+#
+# Network topology:
+#   client (only underlay, internal) <-> server (underlay + egress) -> host target
+# The target is a small HTTP server started by harness/scripts/test-gateway.sh on the
+# host at the egress bridge gateway (192.168.251.1:18080).
+
+x-wg-common: &wg-common
+  build:
+    context: ..
+    dockerfile: harness/Dockerfile
+  image: wg-road-local
+
+x-wg-server-common: &wg-server-common
+  sysctls:
+    - net.ipv4.ip_forward=1
+    - net.ipv6.conf.all.forwarding=1
+    - "net.ipv4.ip_local_port_range=1024 65535"
+  cap_add:
+    - NET_ADMIN
+  devices:
+    - "/dev/net/tun:/dev/net/tun"
+  entrypoint: ["/usr/bin/tini", "--", "/app/wg-road/harness/scripts/gateway-server-entrypoint.sh"]
+  environment:
+    WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
+    WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+    WG_LISTEN: "0.0.0.0:51820"
+    WG_ALLOWED_IPS: "10.99.0.1/32,fd00:99::1/128"
+    WG_ADDRESS: "10.99.0.2/24"
+    WG_TUN: "wg0"
+    WG_ADDRESS6: "fd00:99::2/64"
+  networks:
+    egress:
+      ipv4_address: 192.168.251.20
+    underlay:
+      ipv4_address: 192.168.250.20
+
+x-wg-client-common: &wg-client-common
+  sysctls:
+    - "net.ipv4.ip_local_port_range=1024 65535"
+  ulimits:
+    nofile:
+      soft: 200000
+      hard: 200000
+  cap_add:
+    - NET_ADMIN
+    - NET_RAW
+  devices:
+    - "/dev/net/tun:/dev/net/tun"
+  entrypoint: ["/usr/bin/tini", "--", "/app/wg-road/harness/scripts/gateway-client-entrypoint.sh"]
+  environment:
+    WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+    WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
+    WG_ENDPOINT: "192.168.250.20:51820"
+    WG_ALLOWED_IPS: "0.0.0.0/0,::/0"
+    WG_ADDRESS: "10.99.0.1/24"
+    WG_TUN: "wg0"
+    WG_ADDRESS6: "fd00:99::1/64"
+    WG_REDIRECT_GATEWAY: "1"
+  networks:
+    underlay:
+      ipv4_address: 192.168.250.10
+
+services:
+  wg-server-rust:
+    <<: [*wg-common, *wg-server-common]
+    environment:
+      WG_SERVER_BIN: "build/wg-server-rust"
+      WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
+      WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+      WG_LISTEN: "0.0.0.0:51820"
+      WG_ALLOWED_IPS: "10.99.0.1/32,fd00:99::1/128"
+      WG_ADDRESS: "10.99.0.2/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::2/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+      WG_REST: "0.0.0.0:9090"
+      WG_UAPI: "/var/run/wireguard/wg0.sock"
+
+  wg-server-c:
+    <<: [*wg-common, *wg-server-common]
+    environment:
+      WG_SERVER_BIN: "build/wg-server-c"
+      WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
+      WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+      WG_LISTEN: "0.0.0.0:51820"
+      WG_ALLOWED_IPS: "10.99.0.1/32,fd00:99::1/128"
+      WG_ADDRESS: "10.99.0.2/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::2/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+      WG_REST: "0.0.0.0:9090"
+      WG_UAPI: "/var/run/wireguard/wg0.sock"
+
+  wg-client-rust:
+    <<: [*wg-common, *wg-client-common]
+    environment:
+      WG_CLIENT_BIN: "build/wg-client-rust"
+      WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+      WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
+      WG_ENDPOINT: "192.168.250.20:51820"
+      WG_ALLOWED_IPS: "0.0.0.0/0,::/0"
+      WG_ADDRESS: "10.99.0.1/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::1/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+      WG_REST: "0.0.0.0:9090"
+      WG_UAPI: "/var/run/wireguard/wg0.sock"
+      WG_REDIRECT_GATEWAY: "1"
+
+  wg-client-c:
+    <<: [*wg-common, *wg-client-common]
+    environment:
+      WG_CLIENT_BIN: "build/wg-client-c"
+      WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+      WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
+      WG_ENDPOINT: "192.168.250.20:51820"
+      WG_ALLOWED_IPS: "0.0.0.0/0,::/0"
+      WG_ADDRESS: "10.99.0.1/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::1/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+      WG_REST: "0.0.0.0:9090"
+      WG_UAPI: "/var/run/wireguard/wg0.sock"
+      WG_REDIRECT_GATEWAY: "1"
+
+  wg-kernel-server:
+    <<: *wg-common
+    privileged: true
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv6.conf.all.forwarding=1
+    entrypoint: ["/usr/bin/tini", "--", "/app/wg-road/harness/scripts/gateway-kernel-server-entrypoint.sh"]
+    environment:
+      WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
+      WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+      WG_LISTEN: "0.0.0.0:51820"
+      WG_ALLOWED_IPS: "10.99.0.1/32,fd00:99::1/128"
+      WG_ADDRESS: "10.99.0.2/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::2/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+    networks:
+      egress:
+        ipv4_address: 192.168.251.20
+      underlay:
+        ipv4_address: 192.168.250.20
+
+  wg-kernel-client:
+    <<: *wg-common
+    privileged: true
+    entrypoint: ["/usr/bin/tini", "--", "/app/wg-road/harness/scripts/gateway-kernel-client-entrypoint.sh"]
+    environment:
+      WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+      WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
+      WG_ENDPOINT: "192.168.250.20:51820"
+      WG_ALLOWED_IPS: "0.0.0.0/0,::/0"
+      WG_ADDRESS: "10.99.0.1/24"
+      WG_TUN: "wg0"
+      WG_ADDRESS6: "fd00:99::1/64"
+      WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
+    networks:
+      underlay:
+        ipv4_address: 192.168.250.10
+
+networks:
+  underlay:
+    internal: true
+    ipam:
+      config:
+        - subnet: 192.168.250.0/24
+          gateway: 192.168.250.1
+  egress:
+    ipam:
+      config:
+        - subnet: 192.168.251.0/24
+          gateway: 192.168.251.1

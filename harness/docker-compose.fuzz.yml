@@ -1,0 +1,8 @@
+services:
+  fuzz:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile.fuzz
+    command: ["bash", "harness/scripts/test-fuzz.sh"]
+    environment:
+      FUZZ_RUNS: "${FUZZ_RUNS:-20000}"

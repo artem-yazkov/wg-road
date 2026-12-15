@@ -1,0 +1,24 @@
+services:
+  unit:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile
+    image: wg-road-local
+    entrypoint: ["bash", "harness/scripts/test-unit.sh"]
+
+  stress:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile
+    image: wg-road-local
+    entrypoint: ["bash", "harness/scripts/test-stress.sh"]
+
+  conformance:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile
+    image: wg-road-local
+    privileged: true
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    entrypoint: ["bash", "harness/scripts/test-conformance.sh"]
