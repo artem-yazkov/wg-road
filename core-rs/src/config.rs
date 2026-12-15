@@ -1,0 +1,382 @@
+//! Multi-peer configuration file parser compatible with a WireGuard-style INI subset.
+//!
+//! Supported sections: `[Interface]` and repeated `[Peer]`.
+//! Keys are case-insensitive; `#` and `;` start comments.
+
+use crate::crypto::Key32;
+use crate::ipnet::AllowedIp;
+use crate::parse_key_base64;
+use crate::runtime::{default_workers, RuntimeConfig, RuntimePeer};
+use std::collections::HashSet;
+use std::net::SocketAddr;
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedConfig {
+    pub private_key: Option<Key32>,
+    pub listen: Option<SocketAddr>,
+    pub tun_name: Option<String>,
+    pub address: Option<String>,
+    pub address6: Option<String>,
+    pub mtu: Option<u16>,
+    pub dns: Option<std::net::IpAddr>,
+    pub under_load: bool,
+    pub auto_under_load: bool,
+    pub uapi_path: Option<String>,
+    pub redirect_gateway: bool,
+    pub gateway: bool,
+    pub rest: Option<String>,
+    pub workers: Option<usize>,
+    pub peers: Vec<RuntimePeer>,
+}
+
+fn parse_bool(v: &str, key: &str) -> Result<bool, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean for {key}: {v:?}")),
+    }
+}
+
+struct PeerBuilder {
+    public_key: Option<Key32>,
+    preshared_key: Option<Key32>,
+    endpoint: Option<SocketAddr>,
+    allowed_ips: Vec<AllowedIp>,
+    persistent_keepalive_secs: Option<u16>,
+}
+
+impl PeerBuilder {
+    fn new() -> Self {
+        Self {
+            public_key: None,
+            preshared_key: None,
+            endpoint: None,
+            allowed_ips: Vec::new(),
+            persistent_keepalive_secs: None,
+        }
+    }
+
+    fn finish(self, line_no: usize) -> Result<RuntimePeer, String> {
+        let public_key = self
+            .public_key
+            .ok_or_else(|| format!("[Peer] near line {line_no} is missing PublicKey"))?;
+        if self.allowed_ips.is_empty() {
+            return Err(format!(
+                "[Peer] near line {line_no} is missing AllowedIPs"
+            ));
+        }
+        Ok(RuntimePeer {
+            public_key,
+            preshared_key: self.preshared_key,
+            endpoint: self.endpoint,
+            allowed_ips: self.allowed_ips,
+            persistent_keepalive_secs: self.persistent_keepalive_secs,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    Interface,
+    Peer,
+}
+
+pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
+    let mut cfg = ParsedConfig::default();
+    let mut section = Section::None;
+    let mut current_peer: Option<PeerBuilder> = None;
+    let mut peer_line = 0usize;
+    let mut seen_pubkeys: HashSet<Key32> = HashSet::new();
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if let Some(builder) = current_peer.take() {
+                let peer = builder.finish(peer_line)?;
+                if !seen_pubkeys.insert(peer.public_key) {
+                    return Err(format!("duplicate peer PublicKey near line {line_no}"));
+                }
+                cfg.peers.push(peer);
+            }
+            let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            section = match name.as_str() {
+                "interface" => Section::Interface,
+                "peer" => {
+                    current_peer = Some(PeerBuilder::new());
+                    peer_line = line_no;
+                    Section::Peer
+                }
+                other => return Err(format!("unknown section [{other}] at line {line_no}")),
+            };
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("expected key = value at line {line_no}"));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match section {
+            Section::None => return Err(format!("key {key:?} outside section at line {line_no}")),
+            Section::Interface => match key.as_str() {
+                "privatekey" => cfg.private_key = Some(parse_key_base64(val)?),
+                "listen" | "listenaddr" => {
+                    cfg.listen = Some(
+                        val.parse::<SocketAddr>()
+                            .map_err(|e| format!("invalid Listen at line {line_no}: {e}"))?,
+                    )
+                }
+                "listenport" => {
+                    let port: u16 = val
+                        .parse()
+                        .map_err(|_| format!("invalid ListenPort at line {line_no}: {val:?}"))?;
+                    cfg.listen = Some(SocketAddr::from(([0, 0, 0, 0], port)));
+                }
+                "address" => {
+                    AllowedIp::parse(val)
+                        .map_err(|e| format!("invalid Address at line {line_no}: {e}"))?;
+                    cfg.address = Some(val.to_string());
+                }
+                "address6" => {
+                    AllowedIp::parse(val)
+                        .map_err(|e| format!("invalid Address6 at line {line_no}: {e}"))?;
+                    cfg.address6 = Some(val.to_string());
+                }
+                "dns" => {
+                    cfg.dns = Some(
+                        val.parse().map_err(|e| format!("invalid DNS at line {line_no}: {e}"))?,
+                    )
+                }
+                "autounderload" => cfg.auto_under_load = parse_bool(val, "AutoUnderLoad")?,
+                "uapi" => cfg.uapi_path = Some(val.to_string()),
+                "tun" | "tunname" => cfg.tun_name = Some(val.to_string()),
+                "mtu" => {
+                    let mtu: u16 = val
+                        .parse()
+                        .map_err(|_| format!("invalid MTU at line {line_no}: {val:?}"))?;
+                    if mtu < 68 {
+                        return Err(format!("invalid MTU {mtu} at line {line_no}"));
+                    }
+                    cfg.mtu = Some(mtu);
+                }
+                "underload" => cfg.under_load = parse_bool(val, "UnderLoad")?,
+                "gateway" => cfg.gateway = parse_bool(val, "Gateway")?,
+                "redirectgateway" => cfg.redirect_gateway = parse_bool(val, "RedirectGateway")?,
+                "rest" => cfg.rest = Some(val.to_string()),
+                "workers" => {
+                    let w: usize = val
+                        .parse()
+                        .map_err(|_| format!("invalid Workers at line {line_no}: {val:?}"))?;
+                    if w == 0 || w > 256 {
+                        return Err(format!("invalid Workers {w} at line {line_no}"));
+                    }
+                    cfg.workers = Some(w);
+                }
+                other => return Err(format!("unknown Interface key {other:?} at line {line_no}")),
+            },
+            Section::Peer => {
+                let peer = current_peer.as_mut().ok_or_else(|| {
+                    format!("internal error: no peer builder at line {line_no}")
+                })?;
+                match key.as_str() {
+                    "publickey" => {
+                        let key = parse_key_base64(val)?;
+                        if peer.public_key.is_some() {
+                            return Err(format!("duplicate PublicKey in [Peer] near line {line_no}"));
+                        }
+                        peer.public_key = Some(key);
+                    }
+                    "presharedkey" => peer.preshared_key = Some(parse_key_base64(val)?),
+                    "endpoint" => {
+                        peer.endpoint = Some(
+                            val.parse::<SocketAddr>()
+                                .map_err(|e| format!("invalid Endpoint at line {line_no}: {e}"))?,
+                        )
+                    }
+                    "allowedips" => {
+                        for part in val.split(',') {
+                            let part = part.trim();
+                            if part.is_empty() {
+                                continue;
+                            }
+                            peer.allowed_ips.push(
+                                AllowedIp::parse(part)
+                                    .map_err(|e| format!("invalid AllowedIPs at line {line_no}: {e}"))?,
+                            );
+                        }
+                    }
+                    "persistentkeepalive" => {
+                        let secs: u16 = val.parse().map_err(|_| {
+                            format!("invalid PersistentKeepalive at line {line_no}: {val:?}")
+                        })?;
+                        if secs > 0 {
+                            peer.persistent_keepalive_secs = Some(secs);
+                        }
+                    }
+                    other => return Err(format!("unknown Peer key {other:?} at line {line_no}")),
+                }
+            }
+        }
+    }
+    if let Some(builder) = current_peer.take() {
+        let peer = builder.finish(peer_line)?;
+        if !seen_pubkeys.insert(peer.public_key) {
+            return Err("duplicate peer PublicKey".to_string());
+        }
+        cfg.peers.push(peer);
+    }
+    Ok(cfg)
+}
+
+pub fn parse_config_file(path: &str) -> Result<ParsedConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read config {path}: {e}"))?;
+    parse_config_str(&text)
+}
+
+impl ParsedConfig {
+    pub fn into_runtime_config(self) -> Result<(RuntimeConfig, Option<String>), String> {
+        let private_key = self
+            .private_key
+            .ok_or_else(|| "config is missing PrivateKey".to_string())?;
+        let listen = self
+            .listen
+            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+        let tun_name = self.tun_name.unwrap_or_else(|| "wg0".to_string());
+        let rest = self.rest;
+        Ok((
+            RuntimeConfig {
+                private_key,
+                listen,
+                tun_name,
+                peers: self.peers,
+                under_load: self.under_load,
+                address: self.address,
+                address6: self.address6,
+                mtu: self.mtu,
+                dns: self.dns,
+                redirect_gateway: self.redirect_gateway,
+                gateway: self.gateway,
+                workers: self.workers.unwrap_or_else(default_workers),
+                auto_under_load: self.auto_under_load,
+                uapi_path: self.uapi_path,
+            },
+            rest,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{encode_key_base64, generate_private_key, public_key};
+
+    #[test]
+    fn parse_multi_peer_config_and_comments() {
+        let priv_key = generate_private_key();
+        let priv_b64 = encode_key_base64(&priv_key);
+        let p1 = encode_key_base64(&public_key(&generate_private_key()));
+        let p2_priv = generate_private_key();
+        let p2 = encode_key_base64(&public_key(&p2_priv));
+        let text = format!(
+            r#"
+            # comment
+            [Interface]
+            PrivateKey = {priv_b64}
+            Listen = 0.0.0.0:51820
+            Address = 10.99.0.2/24
+            Gateway = true
+            UnderLoad = yes
+            Rest = 0.0.0.0:9090
+            Tun = wg0
+            MTU = 1420
+            Workers = 2
+
+            [Peer] ; first client
+            PublicKey = {p1}
+            AllowedIPs = 10.99.0.1/32, fd00::1/128
+            Endpoint = 192.168.250.10:51820
+            PresharedKey = {priv_b64}
+            PersistentKeepalive = 25
+
+            [Peer]
+            PublicKey = {p2}
+            AllowedIPs = 10.99.0.2/32
+            "#
+        );
+        let cfg = parse_config_str(&text).unwrap();
+        assert_eq!(cfg.peers.len(), 2);
+        assert_eq!(cfg.private_key, Some(priv_key));
+        assert_eq!(cfg.listen.unwrap().port(), 51820);
+        assert!(cfg.gateway);
+        assert!(cfg.under_load);
+        assert_eq!(cfg.rest.as_deref(), Some("0.0.0.0:9090"));
+        assert_eq!(cfg.workers, Some(2));
+        assert_eq!(cfg.peers[0].allowed_ips.len(), 2);
+        assert_eq!(cfg.peers[0].persistent_keepalive_secs, Some(25));
+        assert!(cfg.peers[0].preshared_key.is_some());
+
+        let (rt, rest) = cfg.into_runtime_config().unwrap();
+        assert_eq!(rt.peers.len(), 2);
+        assert!(rt.gateway);
+        assert_eq!(rt.workers, 2);
+        assert_eq!(rest.as_deref(), Some("0.0.0.0:9090"));
+    }
+
+    #[test]
+    fn config_rejects_bad_inputs() {
+        assert!(parse_config_str("[Interface]\nUnknown = 1\n").is_err());
+        assert!(parse_config_str("PrivateKey = x\n").is_err());
+        assert!(parse_config_str("[Peer]\nPublicKey = not-base64\nAllowedIPs = 10.0.0.0/8\n").is_err());
+        assert!(parse_config_str("[Peer]\nAllowedIPs = 10.0.0.0/8\n").is_err());
+        assert!(parse_config_str("[Interface]\nWorkers = 0\n").is_err());
+        assert!(parse_config_str("[Interface]\nWorkers = 999\n").is_err());
+        assert!(parse_config_str("[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").is_err());
+        let priv_b64 = encode_key_base64(&generate_private_key());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key()));
+        let dup = format!(
+            "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.2/32\n"
+        );
+        assert!(parse_config_str(&dup).is_err());
+        let ok = format!(
+            "[Interface]\nPrivateKey={priv_b64}\nListenPort=51820\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n"
+        );
+        let cfg = parse_config_str(&ok).unwrap();
+        assert_eq!(cfg.listen.unwrap().port(), 51820);
+        assert_eq!(cfg.peers.len(), 1);
+    }
+
+    #[test]
+    fn parse_100k_peers_config() {
+        let priv_b64 = encode_key_base64(&generate_private_key());
+        let mut s = String::with_capacity(100_000 * 130);
+        s.push_str("[Interface]\nPrivateKey=");
+        s.push_str(&priv_b64);
+        s.push_str("\nListen=0.0.0.0:51820\n");
+        // Build 100k unique valid base64 public keys (32 bytes each).
+        for i in 0..100_000u32 {
+            let mut key = [0u8; 32];
+            key[24..28].copy_from_slice(&i.to_be_bytes());
+            key[0] = (i & 0xff) as u8;
+            s.push_str("[Peer]\nPublicKey=");
+            s.push_str(&encode_key_base64(&key));
+            s.push_str(&format!(
+                "\nAllowedIPs=10.{}.{}.{}/32\n",
+                100 + (i / 65536) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8
+            ));
+        }
+        let start = std::time::Instant::now();
+        let cfg = parse_config_str(&s).unwrap();
+        assert_eq!(cfg.peers.len(), 100_000);
+        assert!(start.elapsed().as_secs() < 30);
+    }
+}

@@ -1,0 +1,52 @@
+//! core-rs: a userspace WireGuard protocol implementation in Rust.
+//!
+//! The crate contains:
+//! - cryptographic primitives and Noise_IKpsk2 handshake state machine
+//! - transport sessions with replay protection and padding
+//! - a platform-independent protocol engine with peers, queues and timers
+//! - Linux TUN/UDP runtime
+//! - a C ABI (`include/wg.h`) exported from the cdylib build
+
+pub mod config;
+pub mod constants;
+pub mod crypto;
+pub mod engine;
+pub mod ffi;
+pub mod handshake;
+pub mod ipnet;
+pub mod messages;
+pub mod runtime;
+pub mod session;
+pub mod tcp;
+
+pub use engine::{Action, Engine, EngineError, PeerConfig, Stats};
+pub use ipnet::{AllowedIp, RouteTable};
+pub use tcp::{analytics_json, Analytics, AnalyticsSnapshot, PeerTcpStats, TcpStats, TrafficStats};
+pub use messages::{MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESPONSE, MSG_TRANSPORT_DATA};
+
+pub fn generate_private_key() -> [u8; 32] {
+    crypto::random_key()
+}
+
+pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
+    crypto::public_key(private)
+}
+
+use base64::Engine as _;
+
+pub fn encode_key_base64(key: &[u8; 32]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(key)
+}
+
+pub fn parse_key_base64(s: &str) -> Result<[u8; 32], String> {
+    let s = s.trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|e| format!("invalid base64 key: {e}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("key must decode to 32 bytes, got {}", bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}

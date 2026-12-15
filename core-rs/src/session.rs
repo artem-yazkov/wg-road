@@ -1,0 +1,376 @@
+//! Transport data sessions, replay window and padding.
+
+use crate::crypto::{aead_decrypt, aead_encrypt, Key32};
+use crate::messages::TransportData;
+use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
+use zeroize::Zeroize;
+
+pub const REPLAY_WINDOW_SIZE: u64 = 2048;
+const REPLAY_WORDS: usize = (REPLAY_WINDOW_SIZE as usize) / 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    InvalidPacket,
+    Decrypt,
+    Replay,
+    TooOld,
+    TooManyMessages,
+    TooLarge,
+}
+
+#[derive(Clone)]
+pub struct ReplayWindow {
+    max: Option<u64>,
+    bits: [u64; REPLAY_WORDS],
+}
+
+impl ReplayWindow {
+    pub fn new() -> Self {
+        Self { max: None, bits: [0u64; REPLAY_WORDS] }
+    }
+
+    pub fn max(&self) -> Option<u64> {
+        self.max
+    }
+
+    fn bit_is_set(&self, counter: u64) -> bool {
+        match self.max {
+            None => false,
+            Some(m) => {
+                if counter > m {
+                    return false;
+                }
+                let offset = m - counter;
+                if offset >= REPLAY_WINDOW_SIZE {
+                    return false;
+                }
+                let idx = (offset / 64) as usize;
+                let bit = (offset % 64) as u32;
+                (self.bits[idx] >> bit) & 1 == 1
+            }
+        }
+    }
+
+    /// True if the counter is fresh (not seen before and not older than the window).
+    pub fn would_accept(&self, counter: u64) -> bool {
+        match self.max {
+            None => true,
+            Some(m) => {
+                if counter > m {
+                    true
+                } else {
+                    let offset = m - counter;
+                    offset < REPLAY_WINDOW_SIZE && !self.bit_is_set(counter)
+                }
+            }
+        }
+    }
+
+    /// Record an authenticated counter. The counter must satisfy `would_accept`.
+    pub fn mark(&mut self, counter: u64) {
+        match self.max {
+            None => {
+                self.max = Some(counter);
+                self.bits = [0u64; REPLAY_WORDS];
+                self.bits[0] |= 1;
+            }
+            Some(m) if counter > m => {
+                let diff = counter - m;
+                if diff >= REPLAY_WINDOW_SIZE {
+                    self.bits = [0u64; REPLAY_WORDS];
+                } else {
+                    let word_shift = (diff / 64) as usize;
+                    let bit_shift = (diff % 64) as u32;
+                    let old = self.bits;
+                    let mut new = [0u64; REPLAY_WORDS];
+                    for i in 0..REPLAY_WORDS {
+                        if i < word_shift {
+                            continue;
+                        }
+                        let src = i - word_shift;
+                        let mut v = old[src] << bit_shift;
+                        if bit_shift > 0 && src > 0 {
+                            v |= old[src - 1] >> (64 - bit_shift);
+                        }
+                        new[i] = v;
+                    }
+                    self.bits = new;
+                }
+                self.max = Some(counter);
+                self.bits[0] |= 1;
+            }
+            Some(_) => {
+                let m = self.max.unwrap();
+                let offset = m - counter;
+                if offset < REPLAY_WINDOW_SIZE {
+                    let idx = (offset / 64) as usize;
+                    let bit = (offset % 64) as u32;
+                    self.bits[idx] |= 1u64 << bit;
+                }
+            }
+        }
+    }
+}
+
+pub struct Session {
+    pub local_index: u32,
+    pub remote_index: u32,
+    pub send_key: Key32,
+    pub recv_key: Key32,
+    pub send_counter: u64,
+    pub replay: ReplayWindow,
+    pub created_ms: u64,
+    pub is_initiator: bool,
+    /// Responder sessions become usable for sending only after key confirmation.
+    pub confirmed: bool,
+    pub send_packets: u64,
+    pub recv_packets: u64,
+    pub send_bytes: u64,
+    pub recv_bytes: u64,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.send_key.zeroize();
+        self.recv_key.zeroize();
+    }
+}
+
+impl Session {
+    pub fn new(
+        local_index: u32,
+        remote_index: u32,
+        send_key: Key32,
+        recv_key: Key32,
+        created_ms: u64,
+        is_initiator: bool,
+    ) -> Self {
+        Self {
+            local_index,
+            remote_index,
+            send_key,
+            recv_key,
+            send_counter: 0,
+            replay: ReplayWindow::new(),
+            created_ms,
+            is_initiator,
+            confirmed: is_initiator,
+            send_packets: 0,
+            recv_packets: 0,
+            send_bytes: 0,
+            recv_bytes: 0,
+        }
+    }
+
+    pub fn age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.created_ms)
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.age_ms(now_ms) >= REJECT_AFTER_TIME_MS
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8], now_ms: u64) -> Result<Vec<u8>, TransportError> {
+        if self.is_expired(now_ms) {
+            return Err(TransportError::TooOld);
+        }
+        if self.send_counter >= REJECT_AFTER_MESSAGES {
+            return Err(TransportError::TooManyMessages);
+        }
+        if plaintext.len() > 65535 - 32 {
+            return Err(TransportError::TooLarge);
+        }
+        let pad_len = (16 - (plaintext.len() % 16)) % 16;
+        let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
+        padded.extend_from_slice(plaintext);
+        padded.resize(plaintext.len() + pad_len, 0);
+        let counter = self.send_counter;
+        let ciphertext = aead_encrypt(&self.send_key, counter, &padded, &[])
+            .map_err(|_| TransportError::Decrypt)?;
+        if ciphertext.len() + 16 > 65535 {
+            return Err(TransportError::TooLarge);
+        }
+        let packet = TransportData::encode_header(self.remote_index, counter, &ciphertext);
+        self.send_counter = self.send_counter.saturating_add(1);
+        self.send_packets += 1;
+        self.send_bytes += plaintext.len() as u64;
+        Ok(packet)
+    }
+
+    pub fn decrypt(&mut self, outer: &[u8], now_ms: u64) -> Result<Vec<u8>, TransportError> {
+        if self.is_expired(now_ms) {
+            return Err(TransportError::TooOld);
+        }
+        let msg = TransportData::parse(outer).ok_or(TransportError::InvalidPacket)?;
+        if msg.receiver_index != self.local_index {
+            return Err(TransportError::InvalidPacket);
+        }
+        if msg.counter >= REJECT_AFTER_MESSAGES {
+            return Err(TransportError::TooManyMessages);
+        }
+        let plain = aead_decrypt(&self.recv_key, msg.counter, msg.encrypted_packet, &[])
+            .map_err(|_| TransportError::Decrypt)?;
+        // Anti-replay is enforced only after successful authentication.
+        if !self.replay.would_accept(msg.counter) {
+            return Err(TransportError::Replay);
+        }
+        self.replay.mark(msg.counter);
+        let packet = strip_padding(&plain);
+        self.recv_packets += 1;
+        self.recv_bytes += packet.len() as u64;
+        Ok(packet)
+    }
+}
+
+/// Remove WireGuard transport padding. Prefer the length from the inner IP header.
+pub fn strip_padding(plain: &[u8]) -> Vec<u8> {
+    if plain.is_empty() {
+        return Vec::new();
+    }
+    if plain.len() >= 20 && (plain[0] >> 4) == 4 {
+        let total = u16::from_be_bytes([plain[2], plain[3]]) as usize;
+        if total >= 20 && total <= plain.len() {
+            return plain[..total].to_vec();
+        }
+    }
+    if plain.len() >= 40 && (plain[0] >> 4) == 6 {
+        let payload = u16::from_be_bytes([plain[4], plain[5]]) as usize;
+        let total = 40 + payload;
+        if total <= plain.len() {
+            return plain[..total].to_vec();
+        }
+    }
+    // Keepalive or non-IP test payload: strip at most 15 trailing zero padding bytes.
+    let mut end = plain.len();
+    let mut stripped = 0;
+    while end > 0 && stripped < 15 && plain[end - 1] == 0 {
+        end -= 1;
+        stripped += 1;
+    }
+    plain[..end].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::random_key;
+
+    #[test]
+    fn replay_window_basic_and_out_of_order() {
+        let mut w = ReplayWindow::new();
+        assert!(w.would_accept(0));
+        w.mark(0);
+        assert!(!w.would_accept(0));
+        assert!(w.would_accept(1));
+        w.mark(1);
+        assert!(!w.would_accept(1));
+        // out of order within window
+        assert!(w.would_accept(5));
+        w.mark(5);
+        assert!(!w.would_accept(5));
+        assert!(w.would_accept(3));
+        w.mark(3);
+        assert!(!w.would_accept(3));
+        assert!(w.would_accept(6));
+        // too old
+        assert!(!w.would_accept(0));
+    }
+
+    #[test]
+    fn replay_window_boundary_and_shift() {
+        let mut w = ReplayWindow::new();
+        w.mark(5000);
+        assert!(w.would_accept(5000 - 2047));
+        assert!(!w.would_accept(5000 - 2048));
+        w.mark(5000 - 2047);
+        assert!(!w.would_accept(5000 - 2047));
+        // jump window
+        w.mark(10000);
+        assert!(w.would_accept(10000 - 2047));
+        assert!(w.would_accept(9000));
+        assert!(!w.would_accept(5000));
+        // duplicate of max
+        assert!(!w.would_accept(10000));
+        // shift by exactly 64 and 65
+        let mut w = ReplayWindow::new();
+        w.mark(0);
+        w.mark(64);
+        assert!(w.would_accept(1));
+        w.mark(1);
+        assert!(!w.would_accept(1));
+        w.mark(65);
+        assert!(w.would_accept(2));
+        // large jump clears old
+        w.mark(3000);
+        assert!(!w.would_accept(65));
+        assert!(!w.would_accept(0));
+        assert!(w.would_accept(3000 - 2047));
+    }
+
+    #[test]
+    fn session_roundtrip_and_padding() {
+        let key_a = random_key();
+        let key_b = random_key();
+        let mut a = Session::new(1, 2, key_a, key_b, 1000, true);
+        let mut b = Session::new(2, 1, key_b, key_a, 1000, false);
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 100, 1420] {
+            let mut payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7) | 1).collect();
+            if len == 0 {
+                payload.clear();
+            }
+            let c = a.encrypt(&payload, 1001).unwrap();
+            assert_eq!(c.len() % 16, 0, "transport ciphertext is 16-byte aligned");
+            let p = b.decrypt(&c, 1001).unwrap();
+            assert_eq!(p, payload, "len={len}");
+            assert!(!b.replay.would_accept(0));
+        }
+    }
+
+    #[test]
+    fn session_ip_length_preserved_with_trailing_zero() {
+        let key_a = random_key();
+        let key_b = random_key();
+        let mut a = Session::new(1, 2, key_a, key_b, 0, true);
+        let mut b = Session::new(2, 1, key_b, key_a, 0, false);
+        // IPv4 header with total length 24, payload ending in zero byte
+        let mut ip = vec![0u8; 24];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&24u16.to_be_bytes());
+        ip[9] = 1;
+        ip[23] = 0;
+        let c = a.encrypt(&ip, 0).unwrap();
+        let p = b.decrypt(&c, 0).unwrap();
+        assert_eq!(p, ip);
+    }
+
+    #[test]
+    fn replay_and_tamper_rejected_at_session_level() {
+        let key_a = random_key();
+        let key_b = random_key();
+        let mut a = Session::new(1, 2, key_a, key_b, 0, true);
+        let mut b = Session::new(2, 1, key_b, key_a, 0, false);
+        let c1 = a.encrypt(b"hello", 0).unwrap();
+        let c2 = a.encrypt(b"world", 0).unwrap();
+        assert_eq!(b.decrypt(&c2, 0).unwrap(), b"world");
+        assert_eq!(b.decrypt(&c1, 0).unwrap(), b"hello");
+        assert_eq!(b.decrypt(&c1, 0).unwrap_err(), TransportError::Replay);
+        let mut bad = c2.clone();
+        let idx = bad.len() - 1;
+        bad[idx] ^= 0x40;
+        assert_eq!(b.decrypt(&bad, 0).unwrap_err(), TransportError::Decrypt);
+        // expired session
+        assert_eq!(b.decrypt(&c2, REJECT_AFTER_TIME_MS).unwrap_err(), TransportError::TooOld);
+    }
+
+    #[test]
+    fn zero_length_keepalive_roundtrip() {
+        let key_a = random_key();
+        let key_b = random_key();
+        let mut a = Session::new(1, 2, key_a, key_b, 0, true);
+        let mut b = Session::new(2, 1, key_b, key_a, 0, false);
+        let c = a.encrypt(&[], 0).unwrap();
+        assert_eq!(c.len(), 32);
+        let p = b.decrypt(&c, 0).unwrap();
+        assert!(p.is_empty());
+    }
+}
