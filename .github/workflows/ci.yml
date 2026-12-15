@@ -13,12 +13,33 @@ jobs:
       - run: docker compose -f harness/docker-compose.yml run --rm stress
       - run: docker compose -f harness/docker-compose.yml run --rm conformance
 
-  gateway-interop:
+  gateway:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: bash harness/scripts/test-gateway.sh
-      - run: bash harness/scripts/test-interop.sh
+
+  kernel-interop:
+    # Kernel WireGuard interop needs a host kernel with CONFIG_WIREGUARD.
+    # GitHub-hosted runners do not guarantee the module is present/loadable,
+    # so probe first and skip gracefully instead of failing the whole CI run.
+    # For mandatory interop coverage use a self-hosted runner with the module.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe kernel WireGuard availability
+        id: probe
+        run: |
+          if sudo modprobe wireguard 2>/dev/null && sudo ip link add wg-preflight type wireguard 2>/dev/null; then
+            sudo ip link del wg-preflight
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Kernel WireGuard is unavailable on this runner; skipping interop matrix."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run kernel WireGuard interop matrix
+        if: steps.probe.outputs.available == 'true'
+        run: bash harness/scripts/test-interop.sh
 
   packaging:
     runs-on: ubuntu-latest

@@ -570,7 +570,7 @@ Verified combinations:
 - RPM package: `harness/packaging/wg-road.spec` + `harness/scripts/build-rpm.sh` run real `rpmbuild` and produce an `.rpm` in `dist/`. C binaries carry `$ORIGIN` and `$ORIGIN/../lib/wg-road` RPATH entries so they work both from the build tree and after installation.
 - Static binaries: `harness/scripts/build-static.sh` builds `x86_64-unknown-linux-musl` static PIE `wg-client-rust` and `wg-server-rust` into `build/static/`; `harness/scripts/test-packaging.sh` verifies artifacts.
 - Docker image build (`harness/Dockerfile`) performs the static musl build and RPM build during image creation; `docker compose -f harness/docker-compose.yml build` verifies both.
-- CI (`.github/workflows/ci.yml`) runs unit/stress/conformance, gateway, kernel interop, packaging checks and Docker-based fuzzing.
+- CI (`.github/workflows/ci.yml`) runs unit/stress/conformance, gateway, packaging checks and Docker-based fuzzing. Kernel WireGuard interop is probed first and skipped on GitHub-hosted runners without a usable `wireguard` kernel module; use a privileged self-hosted runner (or local `harness/scripts/test-interop.sh`) for mandatory kernel interop coverage.
 
 ## Logging and telemetry
 
