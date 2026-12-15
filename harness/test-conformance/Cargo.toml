@@ -1,0 +1,9 @@
+[package]
+name = "test-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-rs.workspace = true
+libc.workspace = true
