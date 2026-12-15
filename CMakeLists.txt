@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
-# Standalone build from wg-road/: configure/build the Rust workspace and C CLIs.
-# When included from the repository root CMakeLists.txt the project is already
+# Build the wg-road Rust workspace and C CLIs from the repository root.
+# When configured as a subdirectory of a parent project the project is already
 # defined by the parent project.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(wg_road C)

@@ -8,28 +8,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd wg-road && docker compose -f harness/docker-compose.yml build
-      - run: cd wg-road && docker compose -f harness/docker-compose.yml run --rm unit
-      - run: cd wg-road && docker compose -f harness/docker-compose.yml run --rm stress
-      - run: cd wg-road && docker compose -f harness/docker-compose.yml run --rm conformance
+      - run: docker compose -f harness/docker-compose.yml build
+      - run: docker compose -f harness/docker-compose.yml run --rm unit
+      - run: docker compose -f harness/docker-compose.yml run --rm stress
+      - run: docker compose -f harness/docker-compose.yml run --rm conformance
 
   gateway-interop:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd wg-road && bash harness/scripts/test-gateway.sh
-      - run: cd wg-road && bash harness/scripts/test-interop.sh
+      - run: bash harness/scripts/test-gateway.sh
+      - run: bash harness/scripts/test-interop.sh
 
   packaging:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd wg-road && bash harness/scripts/test-systemd-units.sh
-      - run: cd wg-road && docker compose -f harness/docker-compose.yml build
-      - run: cd wg-road && docker run --rm --entrypoint bash wg-road-local -lc 'export PATH=/usr/local/cargo/bin:$PATH; cd /app/wg-road && bash harness/scripts/test-packaging.sh && bash harness/scripts/build-deb.sh && ls -l dist'
+      - run: bash harness/scripts/test-systemd-units.sh
+      - run: docker compose -f harness/docker-compose.yml build
+      - run: docker run --rm --entrypoint bash wg-road-local -lc 'export PATH=/usr/local/cargo/bin:$PATH; cd /app/wg-road && bash harness/scripts/test-packaging.sh && bash harness/scripts/build-deb.sh && ls -l dist'
 
   fuzz:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cd wg-road && FUZZ_RUNS=10000 docker compose -f harness/docker-compose.fuzz.yml run --rm --build fuzz
+      - run: FUZZ_RUNS=10000 docker compose -f harness/docker-compose.fuzz.yml run --rm --build fuzz

@@ -306,16 +306,13 @@ The same harness works unchanged with Rust and C CLIs on either side. Logs from 
 ### Build
 
 ```sh
-cd wg-road
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-The unified `wg-road/CMakeLists.txt` drives Cargo for `core-rs`, `cli-rs` and
-`test-conformance`, then compiles and links the C CLIs against the produced
-`libcore_rs.so`. The repository root `CMakeLists.txt` includes the same
-CMakeLists via `add_subdirectory(wg-road)`, so the targets are also available
-from the root CLion CMake project.
+The unified `CMakeLists.txt` at the repository root drives Cargo for `core-rs`,
+`cli-rs` and `test-conformance`, then compiles and links the C CLIs against the
+produced `libcore_rs.so`.
 
 Cargo is located at configure time (with hints for `CARGO_HOME`, `~/.cargo/bin`,
 `/usr/local/cargo/bin` and `/usr/bin`). If `cargo` is available, the `wg_road`
@@ -324,17 +321,9 @@ container without a Rust toolchain, configuration still succeeds and the C
 targets remain available for indexing/building (they expect a prebuilt
 `build/libcore_rs.so`).
 
-All final Rust and C artifacts are placed in the common `wg-road/build/`
-directory (Cargo intermediates live in `build/cargo/`, static binaries in
-`build/static/`, package artifacts in `dist/`).
-
-From the repository root, the same build (including the reference model targets)
-is available through the root `CMakeLists.txt`:
-
-```sh
-cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
-cmake --build cmake-build-debug --parallel
-```
+All final Rust and C artifacts are placed in the common `build/` directory at
+the repository root (Cargo intermediates live in `build/cargo/`, static binaries
+in `build/static/`, package artifacts in `dist/`).
 
 Artifacts:
 
@@ -380,7 +369,6 @@ The `harness/Dockerfile` uses `rust:1.86-bookworm` and installs `iproute2`, `ipu
 `harness/docker-compose.yml` defines three services sharing the built image:
 
 ```sh
-cd wg-road
 docker compose -f harness/docker-compose.yml build
 docker compose -f harness/docker-compose.yml run --rm unit          # build + unit/integration/property/CLI tests + C API smoke test
 docker compose -f harness/docker-compose.yml run --rm stress        # stress tests
@@ -427,7 +415,6 @@ Network rules are managed by the runtime itself (`core-rs/src/runtime.rs`) and c
 Run it (requires Docker, `python3` on the host for the test target, and `/dev/net/tun`):
 
 ```sh
-cd wg-road
 bash harness/scripts/test-gateway.sh
 ```
 

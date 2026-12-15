@@ -1,5 +1,4 @@
-# Keep Cargo artifacts in the shared wg-road/build tree (build/cargo) even
-# though the crate manifests belong to the repository root Cargo workspace.
+# Keep Cargo artifacts in the shared build/cargo tree.
 # Docker builds use the standalone workspace generated from
 # harness/docker-workspace.toml instead.
 [build]
