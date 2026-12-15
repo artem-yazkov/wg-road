@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "core-rs",
+    "cli-rs",
+    "harness/test-conformance",
+]
+exclude = ["harness/fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+
+[workspace.dependencies]
+core-rs = { path = "core-rs" }
+base64 = "0.22"
+getrandom = "0.2"
+libc = "0.2"
+subtle = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+zeroize = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

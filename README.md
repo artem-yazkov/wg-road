@@ -78,6 +78,7 @@ wg-road/
 │   └── scripts/                 # test, gateway, interop, load, fuzz, packaging, benchmark scripts
 ├── .github/workflows/ci.yml
 ├── .cargo/config.toml
+├── Cargo.toml                   # standalone root workspace (core-rs, cli-rs, test-conformance)
 ├── CMakeLists.txt               # unified CMake build for Rust (Cargo) + C
 ├── LICENSE
 ├── README.md
