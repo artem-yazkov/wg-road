@@ -1,0 +1,500 @@
+#include "common.h"
+#include "wg.h"
+
+#include <arpa/inet.h>
+#include <microhttpd.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
+static char *dup_str(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (!p) {
+        fprintf(stderr, "out of memory\n");
+        exit(2);
+    }
+    memcpy(p, s, n);
+    return p;
+}
+
+void cli_opts_free(cli_opts *o) {
+    if (!o) return;
+    free(o->private_key);
+    free(o->peer_public_key);
+    free(o->preshared_key);
+    free(o->endpoint);
+    free(o->listen);
+    free(o->tun);
+    free(o->allowed_ips);
+    free(o->config);
+    free(o->address);
+    free(o->address6);
+    free(o->dns);
+    free(o->uapi);
+    free(o->rest);
+    free(o->rest_token);
+    *o = (cli_opts){0};
+}
+
+void cli_print_usage(const char *prog, int is_client) {
+    if (is_client) {
+        fprintf(stderr,
+                "usage: %s --private-key BASE64 --peer-public-key BASE64 --endpoint IP:PORT [options]\n",
+                prog);
+    } else {
+        fprintf(stderr,
+                "usage: %s --private-key BASE64 --peer-public-key BASE64 [--listen IP:PORT] [options]\n",
+                prog);
+    }
+    fprintf(stderr,
+            "options:\n"
+            "  --preshared-key BASE64\n"
+            "  --listen IP:PORT\n"
+            "  --tun NAME              (default wg0)\n"
+            "  --allowed-ips CIDR[,CIDR...] (default 0.0.0.0/0)\n"
+            "  --endpoint IP:PORT\n"
+            "  --address CIDR          assign address/MTU to the TUN interface\n"
+            "  --mtu N                 TUN MTU (default 1420 with --address)\n"
+            "  --redirect-gateway      redirect IPv4 default route through tunnel\n"
+            "  --gateway               enable forwarding + NAT to egress interface\n"
+            "  --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics)\n"
+            "  --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key\n"
+            "  --config FILE           load multi-peer [Interface]/[Peer] config file\n"
+            "  --workers N             number of protocol worker threads (1..256)\n"
+            "  --address6 CIDR         assign IPv6 address to the TUN interface\n"
+            "  --dns IP                override /etc/resolv.conf while running\n"
+            "  --auto-under-load       enable cookies automatically under handshake flood\n"
+            "  --uapi PATH             UAPI Unix socket path (wg showconf/setconf)\n"
+            "  --persistent-keepalive SECONDS\n"
+            "  --under-load            enable cookie replies\n"
+            "  --stats                 print stats JSON to stderr on exit\n");
+}
+
+static int set_opt(char **dst, const char *val) {
+    free(*dst);
+    *dst = dup_str(val);
+    return 0;
+}
+
+int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
+    *o = (cli_opts){0};
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            o->help = 1;
+        } else if (strcmp(a, "--under-load") == 0) {
+            o->under_load = 1;
+        } else if (strcmp(a, "--stats") == 0 || strcmp(a, "--print-stats") == 0) {
+            o->print_stats = 1;
+        } else if (strcmp(a, "--redirect-gateway") == 0) {
+            o->redirect_gateway = 1;
+        } else if (strcmp(a, "--gateway") == 0) {
+            o->gateway = 1;
+        } else if (strcmp(a, "--auto-under-load") == 0) {
+            o->auto_under_load = 1;
+        } else if (strcmp(a, "--private-key") == 0 || strcmp(a, "--peer-public-key") == 0 ||
+                   strcmp(a, "--preshared-key") == 0 || strcmp(a, "--endpoint") == 0 ||
+                   strcmp(a, "--listen") == 0 || strcmp(a, "--tun") == 0 ||
+                   strcmp(a, "--allowed-ips") == 0 || strcmp(a, "--persistent-keepalive") == 0 ||
+                   strcmp(a, "--address") == 0 || strcmp(a, "--mtu") == 0 ||
+                   strcmp(a, "--rest") == 0 || strcmp(a, "--config") == 0 ||
+                   strcmp(a, "--workers") == 0 || strcmp(a, "--address6") == 0 ||
+                   strcmp(a, "--dns") == 0 || strcmp(a, "--uapi") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "missing value for %s\n", a);
+                return -1;
+            }
+            const char *v = argv[++i];
+            if (strcmp(a, "--private-key") == 0) {
+                set_opt(&o->private_key, v);
+            } else if (strcmp(a, "--peer-public-key") == 0) {
+                set_opt(&o->peer_public_key, v);
+            } else if (strcmp(a, "--preshared-key") == 0) {
+                set_opt(&o->preshared_key, v);
+            } else if (strcmp(a, "--endpoint") == 0) {
+                set_opt(&o->endpoint, v);
+            } else if (strcmp(a, "--listen") == 0) {
+                set_opt(&o->listen, v);
+            } else if (strcmp(a, "--tun") == 0) {
+                set_opt(&o->tun, v);
+            } else if (strcmp(a, "--allowed-ips") == 0) {
+                set_opt(&o->allowed_ips, v);
+            } else if (strcmp(a, "--persistent-keepalive") == 0) {
+                char *end = NULL;
+                long val = strtol(v, &end, 10);
+                if (!end || *end != '\0' || val < 0 || val > 65535) {
+                    fprintf(stderr, "invalid keepalive value: %s\n", v);
+                    return -1;
+                }
+                o->persistent_keepalive = (int)val;
+            } else if (strcmp(a, "--address") == 0) {
+                set_opt(&o->address, v);
+            } else if (strcmp(a, "--address6") == 0) {
+                set_opt(&o->address6, v);
+            } else if (strcmp(a, "--dns") == 0) {
+                set_opt(&o->dns, v);
+            } else if (strcmp(a, "--uapi") == 0) {
+                set_opt(&o->uapi, v);
+            } else if (strcmp(a, "--rest") == 0) {
+                set_opt(&o->rest, v);
+            } else if (strcmp(a, "--rest-token") == 0) {
+                set_opt(&o->rest_token, v);
+            } else if (strcmp(a, "--config") == 0) {
+                set_opt(&o->config, v);
+            } else if (strcmp(a, "--workers") == 0) {
+                char *end = NULL;
+                long val = strtol(v, &end, 10);
+                if (!end || *end != '\0' || val <= 0 || val > 256) {
+                    fprintf(stderr, "invalid workers value: %s\n", v);
+                    return -1;
+                }
+                o->workers = (unsigned int)val;
+            } else if (strcmp(a, "--mtu") == 0) {
+                char *end = NULL;
+                long val = strtol(v, &end, 10);
+                if (!end || *end != '\0' || val < 68 || val > 65535) {
+                    fprintf(stderr, "invalid mtu value: %s\n", v);
+                    return -1;
+                }
+                o->mtu = (int)val;
+            }
+        } else {
+            fprintf(stderr, "unknown argument: %s\n", a);
+            return -1;
+        }
+    }
+    if (o->help) return 0;
+    if (!o->config) {
+        if (!o->private_key) {
+            fprintf(stderr, "--private-key is required\n");
+            return -1;
+        }
+        if (!o->peer_public_key) {
+            fprintf(stderr, "--peer-public-key is required\n");
+            return -1;
+        }
+        if (is_client && !o->endpoint) {
+            fprintf(stderr, "--endpoint is required for client\n");
+            return -1;
+        }
+    }
+    if (!o->listen) {
+        o->listen = dup_str(is_client ? "0.0.0.0:0" : "0.0.0.0:51820");
+    }
+    if (!o->tun) o->tun = dup_str("wg0");
+    if (!o->allowed_ips) o->allowed_ips = dup_str("0.0.0.0/0");
+    return 0;
+}
+
+#if MHD_VERSION >= 0x00097500
+typedef enum MHD_Result rest_result_t;
+#else
+typedef int rest_result_t;
+#endif
+
+static rest_result_t rest_send(struct MHD_Connection *connection, unsigned int status,
+                               const char *body) {
+    struct MHD_Response *resp = MHD_create_response_from_buffer(
+        strlen(body), (void *)body, MHD_RESPMEM_MUST_COPY);
+    if (!resp) return MHD_NO;
+    MHD_add_response_header(resp, "Content-Type", "application/json");
+    rest_result_t rc = MHD_queue_response(connection, status, resp);
+    MHD_destroy_response(resp);
+    return rc;
+}
+
+struct rest_ctx {
+    wg_ctx *ctx;
+    const char *token;
+};
+
+static int token_equal(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    size_t diff = la ^ lb;
+    size_t n = la > lb ? la : lb;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (size_t)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static int rest_request_authorized(struct MHD_Connection *connection, const char *token) {
+    if (!token || token[0] == '\0') return 1;
+    const char *auth = MHD_lookup_connection_value(connection, MHD_HEADER_KIND,
+                                                   "Authorization");
+    if (auth && strncmp(auth, "Bearer ", 7) == 0 && token_equal(auth + 7, token)) {
+        return 1;
+    }
+    const char *api = MHD_lookup_connection_value(connection, MHD_HEADER_KIND, "X-API-Key");
+    if (api && token_equal(api, token)) return 1;
+    return 0;
+}
+
+static char *alloc_prometheus_buffer(wg_ctx *ctx) {
+    size_t cap = 8192;
+    const size_t max_cap = 64 * 1024 * 1024;
+    while (cap <= max_cap) {
+        char *buf = malloc(cap);
+        if (!buf) return NULL;
+        if (wg_ctx_prometheus(ctx, buf, cap) == 0) return buf;
+        const char *err = wg_last_error();
+        free(buf);
+        if (!err || !strstr(err, "too small")) return NULL;
+        if (cap > max_cap / 2) break;
+        cap *= 2;
+    }
+    return NULL;
+}
+
+static char *alloc_analytics_buffer(wg_ctx *ctx, size_t offset, size_t limit, int peer_filter) {
+    size_t cap = 65536;
+    const size_t max_cap = 64 * 1024 * 1024;
+    while (cap <= max_cap) {
+        char *buf = malloc(cap);
+        if (!buf) return NULL;
+        if (wg_ctx_analytics_json_page(ctx, offset, limit, peer_filter, buf, cap) == 0) return buf;
+        const char *err = wg_last_error();
+        free(buf);
+        if (!err || !strstr(err, "too small")) return NULL;
+        if (cap > max_cap / 2) break;
+        cap *= 2;
+    }
+    return NULL;
+}
+
+static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
+                                  const char *url, const char *method,
+                                  const char *version, const char *upload_data,
+                                  size_t *upload_data_size, void **con_cls) {
+    (void)version;
+    (void)upload_data;
+    (void)upload_data_size;
+    (void)con_cls;
+    struct rest_ctx *rc = (struct rest_ctx *)cls;
+    wg_ctx *ctx = rc->ctx;
+
+    if (!rest_request_authorized(connection, rc->token)) {
+        return rest_send(connection, MHD_HTTP_UNAUTHORIZED,
+                         "{\"error\":\"unauthorized\"}");
+    }
+    if (strcmp(method, "GET") != 0) {
+        return rest_send(connection, MHD_HTTP_METHOD_NOT_ALLOWED,
+                         "{\"error\":\"method not allowed\"}");
+    }
+    if (strcmp(url, "/analytics") != 0 && strcmp(url, "/metrics") != 0 &&
+        strcmp(url, "/health") != 0 && strcmp(url, "/prometheus") != 0) {
+        return rest_send(connection, MHD_HTTP_NOT_FOUND, "{\"error\":\"not found\"}");
+    }
+    if (strcmp(url, "/health") == 0) {
+        return rest_send(connection, MHD_HTTP_OK, "{\"status\":\"ok\"}");
+    }
+    if (strcmp(url, "/prometheus") == 0) {
+        char *prom = alloc_prometheus_buffer(ctx);
+        if (!prom) {
+            return rest_send(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                             "{\"error\":\"prometheus metrics unavailable\"}");
+        }
+        struct MHD_Response *resp = MHD_create_response_from_buffer(
+            strlen(prom), (void *)prom, MHD_RESPMEM_MUST_COPY);
+        if (!resp) {
+            free(prom);
+            return MHD_NO;
+        }
+        MHD_add_response_header(resp, "Content-Type", "text/plain; version=0.0.4");
+        rest_result_t rc = MHD_queue_response(connection, MHD_HTTP_OK, resp);
+        MHD_destroy_response(resp);
+        free(prom);
+        return rc;
+    }
+    size_t offset = 0;
+    size_t limit = 1000;
+    int peer_filter = -1;
+    const char *v;
+    if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "offset")) != NULL) {
+        char *end = NULL;
+        unsigned long val = strtoul(v, &end, 10);
+        if (!end || *end != '\0') {
+            return rest_send(connection, MHD_HTTP_BAD_REQUEST,
+                             "{\"error\":\"invalid offset\"}");
+        }
+        offset = (size_t)val;
+    }
+    if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "limit")) != NULL) {
+        char *end = NULL;
+        unsigned long val = strtoul(v, &end, 10);
+        if (!end || *end != '\0') {
+            return rest_send(connection, MHD_HTTP_BAD_REQUEST,
+                             "{\"error\":\"invalid limit\"}");
+        }
+        limit = (size_t)(val > 10000 ? 10000 : val);
+    }
+    if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "peer")) != NULL) {
+        char *end = NULL;
+        unsigned long val = strtoul(v, &end, 10);
+        if (!end || *end != '\0' || val > 0x7fffffffUL) {
+            return rest_send(connection, MHD_HTTP_BAD_REQUEST,
+                             "{\"error\":\"invalid peer\"}");
+        }
+        peer_filter = (int)val;
+    }
+    char *buf = alloc_analytics_buffer(ctx, offset, limit, peer_filter);
+    if (!buf) {
+        return rest_send(connection, MHD_HTTP_INTERNAL_SERVER_ERROR,
+                         "{\"error\":\"analytics unavailable\"}");
+    }
+    rest_result_t result_code = rest_send(connection, MHD_HTTP_OK, buf);
+    free(buf);
+    return result_code;
+}
+
+static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ctx) {
+    const char *colon = strrchr(listen, ':');
+    if (!colon || colon == listen || colon[1] == '\0') {
+        fprintf(stderr, "invalid --rest address (expected IP:PORT): %s\n", listen);
+        return NULL;
+    }
+    char host[64];
+    size_t host_len = (size_t)(colon - listen);
+    if (host_len >= sizeof(host)) {
+        fprintf(stderr, "invalid --rest host: %s\n", listen);
+        return NULL;
+    }
+    memcpy(host, listen, host_len);
+    host[host_len] = '\0';
+    char *end = NULL;
+    long port = strtol(colon + 1, &end, 10);
+    if (!end || *end != '\0' || port <= 0 || port > 65535) {
+        fprintf(stderr, "invalid --rest port: %s\n", colon + 1);
+        return NULL;
+    }
+    unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    if (strcmp(host, "0.0.0.0") == 0) {
+        return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
+                                MHD_OPTION_END);
+    }
+    struct sockaddr_in sin = {0};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
+        fprintf(stderr, "invalid --rest IPv4 host: %s\n", host);
+        return NULL;
+    }
+#if MHD_VERSION >= 0x00097706
+    return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
+                            MHD_OPTION_SOCK_ADDR_LEN, (unsigned int)sizeof(sin),
+                            (const struct sockaddr *)&sin, MHD_OPTION_END);
+#else
+    return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
+                            MHD_OPTION_SOCK_ADDR, (const struct sockaddr *)&sin,
+                            MHD_OPTION_END);
+#endif
+}
+
+int cli_run_tunnel(int is_client, const cli_opts *o) {
+    (void)is_client;
+    wg_config cfg = {
+        .private_key = o->private_key,
+        .listen_addr = o->listen,
+        .tun_name = o->tun,
+        .peer_public_key = o->peer_public_key,
+        .preshared_key = o->preshared_key,
+        .endpoint = o->endpoint,
+        .allowed_ips = o->allowed_ips,
+        .persistent_keepalive_secs = (uint16_t)o->persistent_keepalive,
+        .under_load = o->under_load,
+        .address = o->address,
+        .mtu = (uint16_t)o->mtu,
+        .redirect_gateway = o->redirect_gateway,
+        .gateway = o->gateway,
+        .workers = o->workers,
+        .address6 = o->address6,
+        .dns = o->dns,
+        .auto_under_load = o->auto_under_load,
+        .uapi_path = o->uapi,
+    };
+    char file_rest[256] = {0};
+    const char *rest_listen = o->rest;
+    wg_ctx *ctx = NULL;
+    if (o->config) {
+        ctx = wg_ctx_new_from_file(o->config, file_rest, sizeof(file_rest));
+        if (ctx && !rest_listen && file_rest[0] != '\0') {
+            rest_listen = file_rest;
+        }
+    } else {
+        ctx = wg_ctx_new(&cfg);
+    }
+    if (!ctx) {
+        fprintf(stderr, "wg_ctx_new failed: %s\n", wg_last_error());
+        return 2;
+    }
+    stop_requested = 0;
+    struct sigaction sa = {0};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    if (wg_ctx_start(ctx) != 0) {
+        fprintf(stderr, "wg_ctx_start failed: %s\n", wg_last_error());
+        wg_ctx_free(ctx);
+        return 2;
+    }
+    struct MHD_Daemon *mhd = NULL;
+    const char *rest_token = o->rest_token;
+    if (!rest_token || rest_token[0] == '\0') {
+        const char *env_token = getenv("WG_REST_TOKEN");
+        if (env_token && env_token[0] != '\0') rest_token = env_token;
+    }
+    struct rest_ctx rctx = { .ctx = ctx, .token = rest_token };
+    if (rest_listen) {
+        mhd = start_rest_api(rest_listen, &rctx);
+        if (!mhd) {
+            fprintf(stderr, "failed to start REST API on %s\n", rest_listen);
+            wg_ctx_stop(ctx);
+            wg_ctx_free(ctx);
+            return 2;
+        }
+    }
+    while (!stop_requested && !wg_ctx_is_finished(ctx)) {
+        usleep(20000);
+    }
+    if (mhd) {
+        MHD_stop_daemon(mhd);
+        mhd = NULL;
+    }
+    if (wg_ctx_stop(ctx) != 0) {
+        fprintf(stderr, "wg_ctx_stop failed: %s\n", wg_last_error());
+        wg_ctx_free(ctx);
+        return 2;
+    }
+    if (o->print_stats) {
+        wg_stats st = {0};
+        if (wg_ctx_stats(ctx, &st) == 0) {
+            fprintf(stderr,
+                    "{\"tx_packets\":%llu,\"rx_packets\":%llu,\"tx_bytes\":%llu,\"rx_bytes\":%llu,"
+                    "\"handshakes\":%llu,\"rekeys\":%llu,\"cookies_sent\":%llu,\"dropped\":%llu,\"queued\":%llu}\n",
+                    (unsigned long long)st.tx_packets, (unsigned long long)st.rx_packets,
+                    (unsigned long long)st.tx_bytes, (unsigned long long)st.rx_bytes,
+                    (unsigned long long)st.handshakes, (unsigned long long)st.rekeys,
+                    (unsigned long long)st.cookies_sent, (unsigned long long)st.dropped,
+                    (unsigned long long)st.queued);
+        }
+    }
+    wg_ctx_free(ctx);
+    return 0;
+}
