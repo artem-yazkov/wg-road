@@ -7,8 +7,5 @@ harness/fuzz/target/
 harness/fuzz/corpus/
 harness/fuzz/artifacts/
 
-# Generated Cargo lockfiles
-Cargo.lock
-
 # Local logs
 *.log
