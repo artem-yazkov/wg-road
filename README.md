@@ -61,6 +61,7 @@ This is a userspace implementation only; it does not contain a kernel module.
   - [Production hardening verification 2026-12-16](#production-hardening-verification-2026-12-16)
   - [Production hardening pass 3 verification 2026-12-16](#production-hardening-pass-3-verification-2026-12-16)
   - [Production hardening pass 4 verification 2026-12-16](#production-hardening-pass-4-verification-2026-12-16)
+  - [Production hardening pass 5 verification 2026-12-16](#production-hardening-pass-5-verification-2026-12-16)
   - [What to record for future runs](#what-to-record-for-future-runs)
 - [Limitations and known gaps](#limitations-and-known-gaps)
   - [Implemented and tested](#implemented-and-tested)
@@ -486,6 +487,11 @@ recorded as an inverse `RollbackStep` in a transaction journal; on any apply
 error the journal is replayed in reverse order, and if rollback itself fails the
 incomplete steps remain in the journal and the crash-reconciliation state file
 is retained for the next start. Normal shutdown replays the same journal.
+Stale-state reconciliation uses the same fail-safe principle: every step is
+executed with checked results, operations are idempotent for retry (route
+existence check, nft table-already-absent handling, backup retained until DNS
+restore succeeds), and the state file is removed only when every step succeeded;
+any failure returns an error and preserves the state for the next run.
 
 - IPv4 TUN address/MTU/up; optional IPv6 address;
 - `--redirect-gateway`: IPv4 default route always, IPv6 default route when
@@ -502,10 +508,11 @@ is retained for the next start. Normal shutdown replays the same journal.
   `redirect4`/`redirect6` flags after each mutation so a stale state from a
   crashed (`SIGKILL`) run is reconciled on the next start. Legacy state files
   without fallback/redirect fields are parsed with inferred redirect flags.
-  State writes use `create_new`+`O_NOFOLLOW` temp files and fail startup if
-  persistence fails (previously errors were silently ignored); rollback
-  command failures emit `network_cleanup_failed` warnings and keep the state
-  file when reconciliation is still needed. `ip`, `nft` and
+  State writes use `create_new`+`O_NOFOLLOW` temp files, fsync both the file
+  and parent directory, and fail startup if persistence fails (previously
+  errors were silently ignored); rollback command failures emit
+  `network_cleanup_failed` warnings and keep the state file when reconciliation
+  is still needed. `ip`, `nft` and
   `resolvectl` are resolved only from trusted absolute directories and fail
   closed if absent (no `PATH` fallback).
 - Resource ownership is computed by kind (`ResourceOwners`: gateway NAT/
@@ -1170,6 +1177,53 @@ Verification commands and results in this pass:
 Long soak, 100k load, kernel interop matrix and long fuzz campaigns were not
 re-run in this pass; the independent security audit remains a prerequisite for
 security-sensitive production deployment.
+
+### Production hardening pass 5 verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, nightly sanitizers available, Docker
+29.10.1, `/dev/net/tun` present; host kernel `7.3.7-arch1-1` with loaded
+`wireguard` module.
+
+Implemented in this pass:
+
+- **Transactional stale-state reconciliation:** `reconcile_stale_state` now
+  checks every restoration step (nft v4/v6, forwarding v4/v6, default routes
+  v4/v6, resolv.conf DNS, systemd-resolved DNS, endpoint routes v4/v6) and
+  returns an error without deleting the state file if any step fails. Failed
+  DNS restore keeps the resolver backup; retries are idempotent (nft
+  table-absent is treated as success, endpoint route deletion checks route
+  existence first, DNS restore only overwrites while our nameserver is
+  current). Multi-instance ownership is honored during reconcile (shared
+  endpoint routes/forwarding/NAT/DNS/default-route stacking).
+- **Durability:** network-state temp file rename now fsyncs the parent
+  directory after rename (in addition to file fsync).
+- **Fault-injection tests:** added coverage for a failure and successful retry
+  at each reconcile step (nft v4/v6, forwarding v4/v6, default route v4/v6,
+  DNS copy/backup removal, endpoint route v4/v6, route-existence query,
+  systemd-resolved revert), shared-resource reconciliation across two active
+  instances, and stacked-instance default/DNS restoration with failure and
+  retry.
+
+Verification results in this pass:
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --
+  -D warnings` — clean.
+- `bash harness/scripts/test-unit.sh` — passed; core-rs lib **118 passed**
+  (was 115; +3 reconcile test groups covering all fault-injection cases).
+- `cargo test --workspace --release` — **167 tests** (core lib 118, engine 10,
+  edge 23, property 4, cli-rs 12) plus stress **7/7** = **174 tests**.
+- `bash harness/scripts/test-rust-sanitizers.sh` — ASan and TSan **118/118
+  passed**.
+- `bash harness/scripts/test-stress.sh` — **7/7 passed**.
+- `bash harness/scripts/test-systemd-units.sh` — passed.
+- Docker `conformance` — **32/32 passed**; `test-gateway.sh` — **4/4 passed**;
+  `test-crash-reconcile.sh` — passed.
+- `cargo check --manifest-path harness/fuzz/Cargo.toml` — fuzz targets compile.
+
+Kernel interop was also re-run locally on commit `417826b` before this pass:
+**10/10 passed** (plain/PSK, Rust/C/kernel pairs). Long soak, 100k load and
+long fuzz campaigns were not re-run in this pass; independent audit remains a
+production gate.
 
 ### What to record for future runs
 

@@ -164,29 +164,25 @@ impl NetworkBackend for FakeBackend {
     fn ip(&self, args: &[&str]) -> Result<String, String> {
         let cmd = format!("ip {}", args.join(" "));
         self.record_and_maybe_fail(&cmd)?;
-        if args == ["-4", "route", "show", "default"] {
-            return Ok(self.ip_default.lock().unwrap().clone());
+        let family = args.first().copied();
+        let base: &[&str] = match family {
+            Some("-4") | Some("-6") => &args[1..],
+            _ => args,
+        };
+        if base.len() >= 3 && base[0] == "route" && base[1] == "show" && base[2] == "default" {
+            return Ok(if family == Some("-6") {
+                self.ip_default_v6.lock().unwrap().clone()
+            } else {
+                self.ip_default.lock().unwrap().clone()
+            });
         }
-        if args == ["-6", "route", "show", "default"] {
-            return Ok(self.ip_default_v6.lock().unwrap().clone());
-        }
-        if args.len() >= 4 && args[1] == "route" && args[2] == "list" && args[3] == "exact" {
-            let prefix = args.get(4).copied().unwrap_or("");
+        if base.len() >= 4 && base[0] == "route" && base[1] == "list" && base[2] == "exact" {
+            let prefix = base[3];
             return Ok(self
                 .ip_exact
                 .lock()
                 .unwrap()
                 .get(prefix)
-                .cloned()
-                .unwrap_or_default());
-        }
-        if args.len() >= 4 && args[1] == "route" && args[2] == "show" {
-            let key = args.get(4).copied().unwrap_or("");
-            return Ok(self
-                .ip_exact
-                .lock()
-                .unwrap()
-                .get(key)
                 .cloned()
                 .unwrap_or_default());
         }

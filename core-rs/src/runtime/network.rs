@@ -146,6 +146,13 @@ fn write_state_file_at(path: &str, contents: &str) -> Result<(), String> {
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
+        // Best-effort parent directory fsync so the rename is durable across
+        // a power loss, matching persisted peer-state writes.
+        if let Some(parent) = Path::new(path).parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
     if let Err(e) = write_result {
@@ -153,6 +160,26 @@ fn write_state_file_at(path: &str, contents: &str) -> Result<(), String> {
         return Err(format!("write network state {path}: {e}"));
     }
     Ok(())
+}
+
+fn nft_delete_table_at(
+    backend: &dyn NetworkBackend,
+    family: &str,
+    table: &str,
+) -> Result<(), String> {
+    match backend.run_cmd("nft", &["delete", "table", family, table]) {
+        Ok(_) => Ok(()),
+        // Retrying reconciliation after a partial failure must be idempotent:
+        // a table that is already gone counts as success.
+        Err(e)
+            if e.contains("No such file or directory")
+                || e.contains("does not exist")
+                || e.contains("No such file") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn log_cleanup_failure(op: &str, err: &str) {
@@ -261,16 +288,17 @@ impl NetworkGuard {
         )
     }
 
-    fn route_exists(&self, prefix: &str, v6: bool) -> bool {
+    fn route_exists_checked(&self, prefix: &str, v6: bool) -> Result<bool, String> {
         let args: Vec<&str> = if v6 {
             vec!["-6", "route", "list", "exact", prefix]
         } else {
             vec!["route", "list", "exact", prefix]
         };
-        self.backend
-            .ip(&args)
-            .map(|out| !out.trim().is_empty())
-            .unwrap_or(false)
+        self.backend.ip(&args).map(|out| !out.trim().is_empty())
+    }
+
+    fn route_exists(&self, prefix: &str, v6: bool) -> bool {
+        self.route_exists_checked(prefix, v6).unwrap_or(false)
     }
 
     fn nft_table_v4(&self) -> String {
@@ -334,6 +362,26 @@ impl NetworkGuard {
         );
         guard.order = guard.next_order();
         guard.apply_mutations(config, tun)?;
+        Ok(guard)
+    }
+
+    #[cfg(test)]
+    fn reconcile_fake(
+        tun: &str,
+        backend: Arc<dyn NetworkBackend>,
+        run_dir: &str,
+    ) -> Result<Self, String> {
+        let mut guard = Self::new_with_env(
+            tun,
+            backend,
+            run_dir.to_string(),
+            PathBuf::from(run_dir).join("sys"),
+            "/etc/resolv.conf".to_string(),
+            "/proc/sys/net/ipv4/ip_forward".to_string(),
+            "/proc/sys/net/ipv6/conf/all/forwarding".to_string(),
+        );
+        guard.order = guard.next_order();
+        guard.reconcile_stale_state()?;
         Ok(guard)
     }
 
@@ -727,41 +775,43 @@ impl NetworkGuard {
                 state.pid
             ));
         }
+        let mut errors: Vec<String> = Vec::new();
+        let mut record = |op: &str, res: Result<(), String>| {
+            if let Err(e) = res {
+                log_cleanup_failure(op, &e);
+                errors.push(format!("{op}: {e}"));
+            }
+        };
+
         if state.nft4 {
             let table = self.nft_table_v4();
-            if let Err(e) = self
-                .backend
-                .run_cmd("nft", &["delete", "table", "ip", &table])
-            {
-                log_cleanup_failure("reconcile_nft_v4", &e);
-            }
+            record(
+                "reconcile_nft_v4",
+                nft_delete_table_at(&*self.backend, "ip", &table),
+            );
         }
         if state.nft6 {
             let table = self.nft_table_v6();
-            if let Err(e) = self
-                .backend
-                .run_cmd("nft", &["delete", "table", "ip6", &table])
-            {
-                log_cleanup_failure("reconcile_nft_v6", &e);
-            }
+            record(
+                "reconcile_nft_v6",
+                nft_delete_table_at(&*self.backend, "ip6", &table),
+            );
         }
         let owners = self.other_resource_owners();
         if !owners.gateway {
             if !state.fwd4.is_empty() {
-                if let Err(e) = self
-                    .backend
-                    .write_file(&self.ipv4_forward_path, &state.fwd4)
-                {
-                    log_cleanup_failure("reconcile_ip_forward", &e);
-                }
+                record(
+                    "reconcile_ip_forward",
+                    self.backend
+                        .write_file(&self.ipv4_forward_path, &state.fwd4),
+                );
             }
             if !state.fwd6.is_empty() {
-                if let Err(e) = self
-                    .backend
-                    .write_file(&self.ipv6_forward_path, &state.fwd6)
-                {
-                    log_cleanup_failure("reconcile_ipv6_forwarding", &e);
-                }
+                record(
+                    "reconcile_ipv6_forwarding",
+                    self.backend
+                        .write_file(&self.ipv6_forward_path, &state.fwd6),
+                );
             }
         }
         let max_order = if state.order > 0 {
@@ -780,9 +830,7 @@ impl NetworkGuard {
                     } else {
                         self.restore_saved_default(false, &state.orig4, &state.fallback4)
                     };
-                if let Err(e) = restored {
-                    log_cleanup_failure("reconcile_default_v4", &e);
-                }
+                record("reconcile_default_v4", restored);
             }
         }
         if !state.orig6.is_empty() {
@@ -796,9 +844,7 @@ impl NetworkGuard {
                     } else {
                         self.restore_saved_default(true, &state.orig6, &state.fallback6)
                     };
-                if let Err(e) = restored {
-                    log_cleanup_failure("reconcile_default_v6", &e);
-                }
+                record("reconcile_default_v6", restored);
             }
         }
         if state.dns == "resolv" {
@@ -809,9 +855,12 @@ impl NetworkGuard {
             } else {
                 current.as_deref() == Some(format!("nameserver {}\n", state.dns_server).as_str())
             };
+            let mut restore_ok = true;
             if is_current {
-                if let Some(next) = self.newest_other_state(|st| st.dns == "resolv", max_order) {
-                    let result = if !next.dns_server.is_empty() {
+                let result = if let Some(next) =
+                    self.newest_other_state(|st| st.dns == "resolv", max_order)
+                {
+                    if !next.dns_server.is_empty() {
                         self.backend.write_file(
                             &self.resolv_conf,
                             &format!("nameserver {}\n", next.dns_server),
@@ -820,44 +869,72 @@ impl NetworkGuard {
                         self.backend.copy_file(&backup, &self.resolv_conf)
                     } else {
                         Ok(())
-                    };
-                    if let Err(e) = result {
-                        log_cleanup_failure("reconcile_dns", &e);
                     }
                 } else if self.backend.path_exists(&backup) {
-                    if let Err(e) = self.backend.copy_file(&backup, &self.resolv_conf) {
-                        log_cleanup_failure("reconcile_dns", &e);
-                    }
+                    self.backend.copy_file(&backup, &self.resolv_conf)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = result {
+                    restore_ok = false;
+                    record("reconcile_dns", Err(e));
                 }
             }
-            if let Err(e) = self.backend.remove_file(&backup) {
-                log_cleanup_failure("reconcile_dns_backup", &e);
+            // Keep the backup for a retry when the restore itself failed.
+            if restore_ok {
+                record("reconcile_dns_backup", self.backend.remove_file(&backup));
             }
         }
-        // Endpoint host routes are only removed when no other live instance
-        // shares the same route.
+        // Endpoint host routes are only removed when they still exist and no
+        // other live instance shares them. Checking first makes retries
+        // idempotent after a partial failure.
         for route in state.routes4() {
-            if !self.other_active_uses_route(route, false) {
-                if let Err(e) = self.backend.ip(&["route", "del", route]) {
-                    log_cleanup_failure("reconcile_endpoint_route_v4", &e);
+            match self.route_exists_checked(route, false) {
+                Ok(true) => {
+                    if !self.other_active_uses_route(route, false) {
+                        record(
+                            "reconcile_endpoint_route_v4",
+                            self.backend.ip(&["route", "del", route]).map(|_| ()),
+                        );
+                    }
                 }
+                Ok(false) => {}
+                Err(e) => record("reconcile_endpoint_route_v4", Err(e)),
             }
         }
         for route in state.routes6() {
-            if !self.other_active_uses_route(route, true) {
-                if let Err(e) = self.backend.ip(&["-6", "route", "del", route]) {
-                    log_cleanup_failure("reconcile_endpoint_route_v6", &e);
+            match self.route_exists_checked(route, true) {
+                Ok(true) => {
+                    if !self.other_active_uses_route(route, true) {
+                        record(
+                            "reconcile_endpoint_route_v6",
+                            self.backend.ip(&["-6", "route", "del", route]).map(|_| ()),
+                        );
+                    }
                 }
+                Ok(false) => {}
+                Err(e) => record("reconcile_endpoint_route_v6", Err(e)),
             }
         }
         if state.dns == "systemd" {
-            if let Err(e) = self.backend.run_cmd("resolvectl", &["revert", &self.tun]) {
-                log_cleanup_failure("reconcile_resolvectl", &e);
-            }
+            record(
+                "reconcile_resolvectl",
+                self.backend
+                    .run_cmd("resolvectl", &["revert", &self.tun])
+                    .map(|_| ()),
+            );
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "reconcile stale state {path} incomplete (state preserved): {}",
+                errors.join("; ")
+            ));
         }
         if let Err(e) = std::fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
-                log_cleanup_failure("reconcile_state_remove", &e.to_string());
+                let msg = format!("remove reconciled state {path}: {e}");
+                log_cleanup_failure("reconcile_state_remove", &msg);
+                return Err(msg);
             }
         }
         Ok(())
@@ -1149,19 +1226,13 @@ impl NetworkGuard {
                 let mut errors: Vec<String> = Vec::new();
                 if *v4 {
                     let table = self.nft_table_v4();
-                    if let Err(e) = self
-                        .backend
-                        .run_cmd("nft", &["delete", "table", "ip", &table])
-                    {
+                    if let Err(e) = nft_delete_table_at(&*self.backend, "ip", &table) {
                         errors.push(e);
                     }
                 }
                 if *v6 {
                     let table = self.nft_table_v6();
-                    if let Err(e) = self
-                        .backend
-                        .run_cmd("nft", &["delete", "table", "ip6", &table])
-                    {
+                    if let Err(e) = nft_delete_table_at(&*self.backend, "ip6", &table) {
                         errors.push(e);
                     }
                 }
@@ -1644,6 +1715,304 @@ mod tests {
             .expect("apply must fail");
         assert!(err.contains("injected failure"), "unexpected err: {err}");
         assert!(!fake.files.lock().unwrap().contains_key("/etc/resolv.conf"));
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    fn stale_state(tun: &str) -> NetworkState {
+        NetworkState {
+            pid: 4_000_000,
+            starttime: 0,
+            tun: tun.to_string(),
+            orig4: "default via 192.0.2.1 dev eth0".to_string(),
+            fallback4: "default via 192.0.2.1 dev eth0".to_string(),
+            route4: "198.51.100.1/32".to_string(),
+            orig6: "default via fe80::1 dev eth0".to_string(),
+            fallback6: "default via fe80::1 dev eth0".to_string(),
+            route6: "2001:db8::1/128".to_string(),
+            dns: "resolv".to_string(),
+            dns_server: "1.1.1.1".to_string(),
+            fwd4: "0".to_string(),
+            fwd6: "0".to_string(),
+            nft4: true,
+            nft6: true,
+            redirect4: true,
+            redirect6: true,
+            order: 10,
+        }
+    }
+
+    fn state_path_for(run: &str, tun: &str) -> std::path::PathBuf {
+        Path::new(run).join(format!("wg-rs-net-state-{}", sanitize_ifname(tun)))
+    }
+
+    fn write_state_for_test(run: &str, state: &NetworkState) {
+        std::fs::create_dir_all(run).unwrap();
+        std::fs::write(state_path_for(run, &state.tun), state.format()).unwrap();
+    }
+
+    fn add_active_other(run: &str, state: &NetworkState) {
+        std::fs::create_dir_all(Path::new(run).join("sys").join(&state.tun)).unwrap();
+        write_state_for_test(run, state);
+    }
+
+    fn run_reconcile_fail_retry(label: &str, state: NetworkState, fail_template: &str) {
+        use backend::FakeBackend;
+        let run = fake_run_dir(&format!("reconcile-{label}"));
+        std::fs::create_dir_all(Path::new(&run).join("sys")).unwrap();
+        let fake = Arc::new(FakeBackend::new());
+        let tun = state.tun.clone();
+        let backup = format!("{}/wg-rs-resolv-backup-{}", run, sanitize_ifname(&tun));
+        if state.dns == "resolv" {
+            fake.files.lock().unwrap().insert(
+                "/etc/resolv.conf".to_string(),
+                format!("nameserver {}\n", state.dns_server),
+            );
+            fake.files
+                .lock()
+                .unwrap()
+                .insert(backup.clone(), "nameserver 192.0.2.1\n".to_string());
+        }
+        fake.files
+            .lock()
+            .unwrap()
+            .insert("/proc/sys/net/ipv4/ip_forward".to_string(), "1".to_string());
+        fake.files.lock().unwrap().insert(
+            "/proc/sys/net/ipv6/conf/all/forwarding".to_string(),
+            "1".to_string(),
+        );
+        *fake.ip_default.lock().unwrap() = format!("default via 10.0.0.1 dev {tun}\n");
+        *fake.ip_default_v6.lock().unwrap() = format!("default via fe80::1 dev {tun}\n");
+        if let Some(r4) = state.route4.split(',').next() {
+            if !r4.trim().is_empty() {
+                fake.ip_exact
+                    .lock()
+                    .unwrap()
+                    .insert(r4.trim().to_string(), "present".to_string());
+            }
+        }
+        if let Some(r6) = state.route6.split(',').next() {
+            if !r6.trim().is_empty() {
+                fake.ip_exact
+                    .lock()
+                    .unwrap()
+                    .insert(r6.trim().to_string(), "present".to_string());
+            }
+        }
+        write_state_for_test(&run, &state);
+        let state_path = state_path_for(&run, &tun);
+        let pattern = fail_template
+            .replace("@RUN@", &run)
+            .replace("@BACKUP@", &backup)
+            .replace("@TUN@", &tun);
+        fake.set_failure(&pattern, true);
+        let err = NetworkGuard::reconcile_fake(&tun, fake.clone(), &run)
+            .err()
+            .unwrap_or_else(|| panic!("reconcile must fail for pattern {pattern:?}"));
+        assert!(
+            err.contains("state preserved"),
+            "unexpected reconcile error for {pattern:?}: {err}"
+        );
+        assert!(
+            state_path.exists(),
+            "state must be preserved after failed reconcile ({pattern:?})"
+        );
+        fake.clear_failure();
+        NetworkGuard::reconcile_fake(&tun, fake.clone(), &run)
+            .unwrap_or_else(|e| panic!("retry reconcile failed after {pattern:?}: {e}"));
+        assert!(
+            !state_path.exists(),
+            "state must be removed after successful retry ({pattern:?})"
+        );
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn reconcile_fails_safely_and_retries_after_any_step_failure() {
+        let tun = "wgR1";
+        let cases: Vec<(&str, &str)> = vec![
+            ("nft-v4", "nft delete table ip wg_rs_nat_@TUN@"),
+            ("nft-v6", "nft delete table ip6 wg_rs_nat6_@TUN@"),
+            ("fwd-v4", "write /proc/sys/net/ipv4/ip_forward"),
+            ("fwd-v6", "write /proc/sys/net/ipv6/conf/all/forwarding"),
+            (
+                "default-v4",
+                "ip route replace default via 192.0.2.1 dev eth0",
+            ),
+            (
+                "default-v6",
+                "ip -6 route replace default via fe80::1 dev eth0",
+            ),
+            ("dns-restore", "copy @BACKUP@ /etc/resolv.conf"),
+            ("dns-backup-remove", "remove @BACKUP@"),
+            ("route-v4", "ip route del 198.51.100.1/32"),
+            ("route-v6", "ip -6 route del 2001:db8::1/128"),
+            ("route-check", "ip route list exact 198.51.100.1/32"),
+        ];
+        for (label, pattern) in cases {
+            run_reconcile_fail_retry(label, stale_state(tun), pattern);
+        }
+        let mut systemd_state = stale_state(tun);
+        systemd_state.dns = "systemd".to_string();
+        systemd_state.dns_server.clear();
+        run_reconcile_fail_retry("systemd-dns", systemd_state, "resolvectl revert @TUN@");
+    }
+
+    #[test]
+    fn reconcile_respects_shared_routes_forwarding_and_nat_across_instances() {
+        use backend::FakeBackend;
+        let tun = "wgR2";
+        let run = fake_run_dir("reconcile-shared");
+        std::fs::create_dir_all(Path::new(&run).join("sys")).unwrap();
+        let fake = Arc::new(FakeBackend::new());
+        fake.files
+            .lock()
+            .unwrap()
+            .insert("/proc/sys/net/ipv4/ip_forward".to_string(), "1".to_string());
+        fake.files.lock().unwrap().insert(
+            "/proc/sys/net/ipv6/conf/all/forwarding".to_string(),
+            "1".to_string(),
+        );
+        for route in [
+            "198.51.100.1/32",
+            "198.51.100.2/32",
+            "2001:db8::1/128",
+            "2001:db8::2/128",
+        ] {
+            fake.ip_exact
+                .lock()
+                .unwrap()
+                .insert(route.to_string(), "present".to_string());
+        }
+        add_active_other(
+            &run,
+            &NetworkState {
+                tun: "wgO".to_string(),
+                pid: 4_000_001,
+                route4: "198.51.100.1/32".to_string(),
+                route6: "2001:db8::1/128".to_string(),
+                fwd4: "0".to_string(),
+                fwd6: "0".to_string(),
+                nft4: true,
+                nft6: true,
+                order: 5,
+                ..Default::default()
+            },
+        );
+        let mut state = stale_state(tun);
+        state.orig4.clear();
+        state.fallback4.clear();
+        state.orig6.clear();
+        state.fallback6.clear();
+        state.redirect4 = false;
+        state.redirect6 = false;
+        state.dns.clear();
+        state.dns_server.clear();
+        state.route4 = "198.51.100.1/32,198.51.100.2/32".to_string();
+        state.route6 = "2001:db8::1/128,2001:db8::2/128".to_string();
+        write_state_for_test(&run, &state);
+        NetworkGuard::reconcile_fake(tun, fake.clone(), &run).expect("reconcile should succeed");
+        assert!(!state_path_for(&run, tun).exists());
+        let cmds = fake.commands();
+        assert!(cmds
+            .iter()
+            .any(|c| c == "nft delete table ip wg_rs_nat_wgR2"));
+        assert!(cmds
+            .iter()
+            .any(|c| c == "nft delete table ip6 wg_rs_nat6_wgR2"));
+        assert!(cmds.iter().any(|c| c == "ip route del 198.51.100.2/32"));
+        assert!(cmds.iter().any(|c| c == "ip -6 route del 2001:db8::2/128"));
+        assert!(
+            !cmds.iter().any(|c| c == "ip route del 198.51.100.1/32"),
+            "shared endpoint route must not be deleted: {cmds:?}"
+        );
+        assert!(
+            !cmds.iter().any(|c| c == "ip -6 route del 2001:db8::1/128"),
+            "shared IPv6 endpoint route must not be deleted: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.starts_with("write /proc/sys/net/ipv")),
+            "forwarding must not be restored while another gateway is active: {cmds:?}"
+        );
+        let files = fake.files.lock().unwrap();
+        assert_eq!(
+            files
+                .get("/proc/sys/net/ipv4/ip_forward")
+                .map(String::as_str),
+            Some("1")
+        );
+        drop(files);
+        let _ = std::fs::remove_dir_all(&run);
+    }
+
+    #[test]
+    fn reconcile_follows_stacked_instance_for_default_and_dns_with_retry() {
+        use backend::FakeBackend;
+        let tun = "wgR3";
+        let run = fake_run_dir("reconcile-stacked");
+        std::fs::create_dir_all(Path::new(&run).join("sys")).unwrap();
+        let fake = Arc::new(FakeBackend::new());
+        let backup = format!("{}/wg-rs-resolv-backup-{}", run, sanitize_ifname(tun));
+        fake.files.lock().unwrap().insert(
+            "/etc/resolv.conf".to_string(),
+            "nameserver 1.1.1.1\n".to_string(),
+        );
+        fake.files
+            .lock()
+            .unwrap()
+            .insert(backup.clone(), "nameserver 192.0.2.1\n".to_string());
+        *fake.ip_default.lock().unwrap() = format!("default via 10.0.0.1 dev {tun}\n");
+        add_active_other(
+            &run,
+            &NetworkState {
+                tun: "wgO".to_string(),
+                pid: 4_000_002,
+                redirect4: true,
+                dns: "resolv".to_string(),
+                dns_server: "9.9.9.9".to_string(),
+                order: 5,
+                ..Default::default()
+            },
+        );
+        let state = NetworkState {
+            pid: 4_000_003,
+            starttime: 0,
+            tun: tun.to_string(),
+            orig4: "default via 192.0.2.1 dev eth0".to_string(),
+            fallback4: "default via 192.0.2.1 dev eth0".to_string(),
+            dns: "resolv".to_string(),
+            dns_server: "1.1.1.1".to_string(),
+            redirect4: true,
+            order: 10,
+            ..Default::default()
+        };
+        write_state_for_test(&run, &state);
+        fake.set_failure("write /etc/resolv.conf", true);
+        let err = NetworkGuard::reconcile_fake(tun, fake.clone(), &run)
+            .err()
+            .expect("reconcile must fail");
+        assert!(err.contains("state preserved"), "{err}");
+        assert!(state_path_for(&run, tun).exists());
+        assert!(
+            fake.files.lock().unwrap().contains_key(&backup),
+            "backup must be kept when restoring DNS fails"
+        );
+        fake.clear_failure();
+        NetworkGuard::reconcile_fake(tun, fake.clone(), &run).expect("retry should succeed");
+        assert!(!state_path_for(&run, tun).exists());
+        let cmds = fake.commands();
+        assert!(
+            cmds.iter().any(|c| c == "ip route replace default dev wgO"),
+            "default route must follow the other active instance: {cmds:?}"
+        );
+        let files = fake.files.lock().unwrap();
+        assert_eq!(
+            files.get("/etc/resolv.conf").map(String::as_str),
+            Some("nameserver 9.9.9.9\n")
+        );
+        assert!(!files.contains_key(&backup));
+        drop(files);
         let _ = std::fs::remove_dir_all(&run);
     }
 

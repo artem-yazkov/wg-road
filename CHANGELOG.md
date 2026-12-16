@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased] - production hardening pass 5
+
+### Fixed / hardened
+
+- Stale-state reconciliation is now fail-safe and retryable: every restore step
+  (nft v4/v6, forwarding v4/v6, default routes, DNS resolv/systemd, endpoint
+  routes) is checked; failures return an error and preserve the state file and
+  DNS backup instead of silently deleting state. Reconcile operations are
+  idempotent for retry, and shared-resource ownership is honored across active
+  instances.
+- Network-state atomic writes now fsync the parent directory after rename.
+- Added fault-injection tests covering failure + retry at every reconcile step,
+  shared routes/forwarding/NAT/DNS/default-route behavior across instances, and
+  stacked default/DNS restoration.
+- Verification: core-rs lib 118 tests (workspace 167 + stress 7), Rust
+  ASan/TSan 118/118, conformance 32/32, gateway 4/4, crash-reconcile,
+  systemd checks; kernel interop 10/10 was verified locally on commit
+  417826b.
+
 ## [Unreleased] - production hardening pass 4
 
 ### Fixed / hardened
