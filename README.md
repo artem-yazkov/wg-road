@@ -167,7 +167,7 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --allowed-ips CIDR[,CIDR...]    default 0.0.0.0/0
 --persistent-keepalive SECONDS  0 disables
 --under-load                    enable cookie replies
---auto-under-load               enable cookies above 100 handshakes/s per source IP
+--auto-under-load               enable cookies above 100 handshakes/s (per-IP or global)
 --workers N                     protocol shards (1..256, default CPUs clamped 1..8)
 --address CIDR                  assign IPv4 address/MTU to TUN and bring it up
 --address6 CIDR                 assign IPv6 address to TUN
@@ -233,7 +233,8 @@ The C API header is `core-rs/include/wg.h`.
 
 - key helpers: `wg_generate_keypair`, `wg_public_key`
 - context: `wg_ctx_new`, `wg_ctx_new_from_file`, `wg_ctx_free`
-- lifecycle: `wg_ctx_start`, `wg_ctx_stop`, `wg_ctx_is_finished`
+- lifecycle: `wg_ctx_start`, `wg_ctx_stop`, `wg_ctx_is_finished`,
+  `wg_ctx_is_secondary`
 - stats: `wg_ctx_stats`
 - analytics: `wg_ctx_analytics_json`, `wg_ctx_analytics_json_page`,
   `wg_ctx_prometheus`
@@ -258,9 +259,14 @@ buffers must be at least 45 bytes.
 - `private_key` and `listen_port` changes are rejected with `errno=-1`;
 - socket mode `0600`; a newly created parent directory gets `0700`.
 
-Peers are assigned to shards by `global_id % workers`; dynamic operations update
-the shared routing/analytics state and the owning shard engine asynchronously.
-Removed peer IDs and engine slots are reused.
+Peers are assigned to shards by `global_id % workers`; removed peer IDs and
+engine slots are reused. `set=1` requests are serialized by an operation lock,
+validated and staged against a cloned `DynamicState`, and only published after
+all shard tasks are enqueued and acknowledged through a shard `Barrier` (with
+timeouts and best-effort inverse tasks on failure). After a successful commit
+the dynamic peer delta is written atomically to persistent state; analytics and
+metrics slots are updated after the barrier so the UAPI reply reflects applied
+engine state.
 
 ### REST API
 
@@ -313,8 +319,6 @@ Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,fail
 - `WG_REST_TOKEN` sets the REST token when `--rest-token` is omitted.
 - `WG_STATE_DIR` overrides the directory for persistent UAPI peer deltas
   (default `/var/lib/wg-road`; file `<sanitized-tun>.peers`, mode 0600).
-- `WG_LOG_LEVEL` filters structured stderr events; `WG_LOG_JSON=1` selects
-  JSON output.
 
 ## Architecture
 
@@ -358,11 +362,13 @@ before expensive DH/AEAD work:
    routes prepared state to the owning shard.
 
 These concerns live in `runtime/handshake.rs`: `HandshakeGate`, `HandshakeQueue`
-and `HandshakeFrontend`. The UDP reader only dispatches datagrams to the
-frontend; the frontend performs the cheap gate, sends cookie replies and
-enqueues accepted initiations, so invalid MAC1/cookie floods cannot fill the
-expensive handshake queue. Cookie secrets rotate every two minutes; the
-previous secret is accepted for in-flight cookies. Cookie reply generation is
+and `HandshakeFrontend`. The UDP reader routes handshake initiations (type 1)
+to the frontend, which performs the cheap gate, sends cookie replies and
+enqueues accepted initiations; response, cookie-reply and transport datagrams
+(types 2/3/4) are dispatched directly to the owning shard queue using the shard
+ID embedded in the receiver index. Invalid MAC1/cookie floods therefore cannot
+fill the expensive handshake queue. Cookie secrets rotate every two minutes;
+the previous secret is accepted for in-flight cookies. Cookie reply generation is
 rate-limited per source IP and globally by `CookieState::allow_cookie_reply`
 so a valid-MAC1 flood cannot force unbounded RNG/AEAD/send work in the UDP
 reader thread. The OS-independent
@@ -473,13 +479,15 @@ directory `0700`). It handles `get=1` and `set=1` for `wg show`, `showconf`,
 `poll` and handled by up to 16 worker threads (finished handlers are joined
 before checking the limit); each connection has bounded line/total request
 size and an overall deadline so slow or oversized clients cannot pin handlers
-or delay shutdown. `private_key` and `listen_port` changes
-are rejected; `get=1` reports the actual bound UDP port. Dynamic peer IDs are
-reused from a free list so repeated add/remove/replace cycles do not grow state
-unboundedly. `replace_peers` and individual peer updates wait on a shard
-`Barrier` ack (with timeout on both enqueue and ack) so the UAPI response is
-only returned after all shard engines have applied the prior tasks; analytics
-slot updates happen after the barrier.
+or delay shutdown. `private_key` and `listen_port` changes are rejected;
+`get=1` reports the actual bound UDP port. Dynamic peer IDs are reused from a
+free list so repeated add/remove/replace cycles do not grow state unboundedly.
+`set=1` operations are serialized by an operation lock, staged in a cloned
+`DynamicState`, enqueued to the owning shards and acknowledged via a shard
+`Barrier` before the published state, metrics and analytics slots are updated;
+failures send best-effort inverse tasks and leave UAPI state unchanged. After a
+successful commit, the dynamic peer delta (removed config peers and overrides)
+is persisted atomically and merged over configured peers on startup.
 
 #### TCP analytics and REST
 
@@ -509,9 +517,9 @@ endpoints, token checks, pagination and IPv4/IPv6 host binding.
 
 - `core-rs` Rust API: `config`, `crypto`, `engine`, `handshake`, `messages`,
   `session`, `ipnet`, `tcp`, `runtime`, `ffi`.
-- C API (`include/wg.h`, ABI version 1): key helpers, context lifecycle,
-  stats, analytics JSON/page and Prometheus snapshots; multi-peer config via
-  `wg_ctx_new_from_file`.
+- C API (`include/wg.h`, ABI version 1): key helpers, context lifecycle
+  (including `wg_ctx_is_secondary`), stats, analytics JSON/page and Prometheus
+  snapshots; multi-peer config via `wg_ctx_new_from_file`.
 
 ## Operations and gateway
 
@@ -824,7 +832,8 @@ Results are host-dependent and should be refreshed per release/commit.
 ### Local verification 2026-12-16
 
 Environment: Linux x86_64, Rust 1.86.0, Docker available, `/dev/net/tun`
-present.
+present. This baseline run predates the hardening pass below; counts reflect the
+earlier revision.
 
 Commands and results:
 
@@ -841,8 +850,9 @@ Commands and results:
 - `bash harness/scripts/test-systemd-units.sh` — unit structure checks passed.
 - `cargo check --manifest-path harness/fuzz/Cargo.toml` — fuzz targets compile
   (5 targets).
-- Nightly Rust sanitizers on `core-rs` unit tests: AddressSanitizer **75/75
-  passed**, ThreadSanitizer (`-Zbuild-std`) **75/75 passed**.
+- Nightly Rust sanitizers on `core-rs` unit tests at that time: AddressSanitizer
+  **75/75 passed**, ThreadSanitizer (`-Zbuild-std`) **75/75 passed** (the later
+  hardening pass covers 89 unit tests under both sanitizers).
 - `bash harness/scripts/test-crash-reconcile.sh` — stale state after `SIGKILL`
   reconciled for routes, DNS backup, gateway NAT/forwarding, plus multi-instance
   redirect cleanup in both stop orders, DNS backup stacking, gateway
@@ -909,8 +919,10 @@ Implemented and verified in this hardening pass:
 - `bash harness/scripts/test-rest-auth.sh` — passed: missing-token startup
   rejected by both Rust and C servers; IPv4/IPv6 auth 401/200, Bearer/X-API-Key
   and POST-with-body 405 checks passed.
-- `bash harness/scripts/test-crash-reconcile.sh` — passed, including new
-  same-TUN live-instance rejection with live first instance left undisturbed.
+- `bash harness/scripts/test-crash-reconcile.sh` — passed, including crash
+  reconciliation, same-TUN primary/secondary TUN-queue helper attach/cleanup
+  without disturbing primary state, and UAPI peer add/remove persistence across
+  restarts.
 - `bash harness/scripts/test-gateway.sh` — **4 passed, 0 failed** with mandatory
   REST token applied to all C/Rust client/server combinations.
 - `SOAK_DURATION_SECS=10 SOAK_INTERVAL_SECS=2 SOAK_RESTART_SECS=4 bash harness/scripts/test-soak.sh`
@@ -919,10 +931,6 @@ Implemented and verified in this hardening pass:
 - P2 hardening unit coverage passed: duplicate AllowedIPs ownership transfer +
   LPM inbound validation, handshake attempt timeout under continuous traffic,
   non-TCP analytics sparse state, and Rust/C REST invalid-query 400 parity.
-- Persistence/multi-instance verification passed: UAPI dynamic peer add/remove
-  survives process restarts via `WG_STATE_DIR`; a second process on the same
-  TUN attaches as a TUN-queue helper, does not alter primary routes/state, and
-  exits when the primary stops.
 - Long soak (hours/full day), 100k-connection load, kernel interop, fuzzing and
   external security audit were not re-run in this pass; use `test-soak.sh`,
   `test-load-100k.sh`, `test-interop.sh`, `test-fuzz.sh` on the target runners.
@@ -962,7 +970,15 @@ For each release include:
   including extension headers (non-atomic fragments ignored);
 - conformance, gateway, kernel interop, stress, fuzz, load, Criterion and
   iperf3 benchmark suites;
-- Debian/RPM packages, static musl builds, systemd template units, Docker build.
+- Debian/RPM packages, static musl builds, systemd template units, Docker build;
+- persistent UAPI peer state (overrides/additions/removals relative to the
+  startup config) stored per TUN as `/var/lib/wg-road/<tun>.peers` (override
+  directory with `WG_STATE_DIR`), written atomically with mode 0600 and merged
+  over configured peers on startup; persistence failures are logged and do not
+  abort the live runtime;
+- same-TUN multi-instance in primary plus secondary TUN-queue helper mode: the
+  primary owns UDP/UAPI/network/peer state, additional processes attach extra
+  TUN queues and forward packets to the primary, and exit when it stops.
 
 ### Not implemented and out of scope
 
@@ -982,15 +998,9 @@ For each release include:
   sets `wg_last_error()` because its ABI has no return code;
 - Miri is not used for the Linux-syscall runtime (covered by nightly Rust
   ASan/TSan plus C ASan/UBSan for the C surface instead);
-- persistent UAPI peer state (overrides/additions/removals relative to the
-  startup config) is stored per TUN as `/var/lib/wg-road/<tun>.peers`
-  (override directory with `WG_STATE_DIR`), atomically with mode 0600;
-  persistence failures are logged and do not abort the live runtime;
-- same-TUN multi-instance runs in primary + secondary TUN-queue helper mode:
-  the primary owns UDP/UAPI/network/peer state; additional processes attach as
-  extra TUN queues and forward packets to the primary, exiting when it stops.
-  Independent protocol engines with separate peer sets on one TUN are not
-  supported (one TUN represents one peer/routing namespace);
+- independent protocol engines with separate peer sets on one TUN (one TUN
+  represents one peer/routing namespace; use different TUN names for
+  independent tunnels);
 - route/NAT/DNS setup still invokes `ip`/`nft`/`resolvectl`; resource ownership
   and state are tracked in `/run/wg-rs-net-state-*` instead of parsing
   `nft list tables`, but route setup itself remains CLI-based (no netlink);
