@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <microhttpd.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -300,8 +301,16 @@ static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
                                   size_t *upload_data_size, void **con_cls) {
     (void)version;
     (void)upload_data;
-    (void)upload_data_size;
-    (void)con_cls;
+    if (*con_cls == NULL) {
+        // First call for this request: mark it handled and wait for MHD to
+        // deliver the request body (if any) before sending a response.
+        *con_cls = (void *)1;
+        return MHD_YES;
+    }
+    if (*upload_data_size != 0) {
+        *upload_data_size = 0;
+        return MHD_YES;
+    }
     struct rest_ctx *rc = (struct rest_ctx *)cls;
     wg_ctx *ctx = rc->ctx;
 
@@ -380,23 +389,45 @@ static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
 }
 
 static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ctx) {
-    const char *colon = strrchr(listen, ':');
-    if (!colon || colon == listen || colon[1] == '\0') {
-        fprintf(stderr, "invalid --rest address (expected IP:PORT): %s\n", listen);
+    char host[128];
+    const char *port_str = NULL;
+    if (listen[0] == '[') {
+        const char *close = strchr(listen, ']');
+        if (!close || close[1] != ':') {
+            fprintf(stderr, "invalid --rest IPv6 address (expected [ADDR]:PORT): %s\n", listen);
+            return NULL;
+        }
+        size_t host_len = (size_t)(close - listen - 1);
+        if (host_len == 0 || host_len >= sizeof(host)) {
+            fprintf(stderr, "invalid --rest host: %s\n", listen);
+            return NULL;
+        }
+        memcpy(host, listen + 1, host_len);
+        host[host_len] = '\0';
+        port_str = close + 2;
+    } else {
+        const char *colon = strrchr(listen, ':');
+        if (!colon || colon == listen) {
+            fprintf(stderr, "invalid --rest address (expected IP:PORT): %s\n", listen);
+            return NULL;
+        }
+        size_t host_len = (size_t)(colon - listen);
+        if (host_len >= sizeof(host)) {
+            fprintf(stderr, "invalid --rest host: %s\n", listen);
+            return NULL;
+        }
+        memcpy(host, listen, host_len);
+        host[host_len] = '\0';
+        port_str = colon + 1;
+    }
+    if (port_str[0] == '\0') {
+        fprintf(stderr, "invalid --rest port: %s\n", port_str);
         return NULL;
     }
-    char host[64];
-    size_t host_len = (size_t)(colon - listen);
-    if (host_len >= sizeof(host)) {
-        fprintf(stderr, "invalid --rest host: %s\n", listen);
-        return NULL;
-    }
-    memcpy(host, listen, host_len);
-    host[host_len] = '\0';
     char *end = NULL;
-    long port = strtol(colon + 1, &end, 10);
+    long port = strtol(port_str, &end, 10);
     if (!end || *end != '\0' || port <= 0 || port > 65535) {
-        fprintf(stderr, "invalid --rest port: %s\n", colon + 1);
+        fprintf(stderr, "invalid --rest port: %s\n", port_str);
         return NULL;
     }
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
@@ -404,20 +435,45 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
         return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
                                 MHD_OPTION_END);
     }
-    struct sockaddr_in sin = {0};
-    sin.sin_family = AF_INET;
-    sin.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &sin.sin_addr) != 1) {
-        fprintf(stderr, "invalid --rest IPv4 host: %s\n", host);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(host, NULL, &hints, &res);
+    if (rc != 0 || !res || res->ai_family == AF_UNSPEC) {
+        fprintf(stderr, "invalid --rest host: %s (%s)\n", host, gai_strerror(rc));
+        if (res) freeaddrinfo(res);
+        return NULL;
+    }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    if (res->ai_addrlen > sizeof(ss)) {
+        freeaddrinfo(res);
+        fprintf(stderr, "invalid --rest address length\n");
+        return NULL;
+    }
+    memcpy(&ss, res->ai_addr, res->ai_addrlen);
+    if (ss.ss_family == AF_INET) {
+        ((struct sockaddr_in *)&ss)->sin_port = htons((uint16_t)port);
+    } else if (ss.ss_family == AF_INET6) {
+        ((struct sockaddr_in6 *)&ss)->sin6_port = htons((uint16_t)port);
+    } else {
+        freeaddrinfo(res);
+        fprintf(stderr, "unsupported --rest address family: %s\n", listen);
         return NULL;
     }
 #if MHD_VERSION >= 0x00097706
+    socklen_t addr_len = (socklen_t)res->ai_addrlen;
+    freeaddrinfo(res);
     return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
-                            MHD_OPTION_SOCK_ADDR_LEN, (unsigned int)sizeof(sin),
-                            (const struct sockaddr *)&sin, MHD_OPTION_END);
+                            MHD_OPTION_SOCK_ADDR_LEN, (unsigned int)addr_len,
+                            (const struct sockaddr *)&ss, MHD_OPTION_END);
 #else
+    freeaddrinfo(res);
     return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
-                            MHD_OPTION_SOCK_ADDR, (const struct sockaddr *)&sin,
+                            MHD_OPTION_SOCK_ADDR, (const struct sockaddr *)&ss,
                             MHD_OPTION_END);
 #endif
 }

@@ -1,10 +1,13 @@
 use core_rs::engine::Stats;
 use core_rs::runtime::{parse_runtime_peer, AnalyticsHandle, Runtime, RuntimeConfig, RuntimePeer};
 use core_rs::{parse_key_base64, Engine};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,44 +390,199 @@ fn http_response_for(request: &str, analytics: &AnalyticsHandle, token: Option<&
     )
 }
 
-fn handle_rest_stream(
-    mut stream: std::net::TcpStream,
-    analytics: &AnalyticsHandle,
-    token: Option<&str>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let resp = http_response_for(&req, analytics, token);
+const REST_WORKERS: usize = 8;
+const MAX_REST_QUEUE: usize = 1024;
+const MAX_REST_REQUEST: usize = 16 * 1024;
+
+struct RestQueue {
+    streams: VecDeque<TcpStream>,
+    stopping: bool,
+}
+
+fn handle_rest_stream(mut stream: TcpStream, analytics: &AnalyticsHandle, token: Option<&str>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut too_large = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if buf.len() >= MAX_REST_REQUEST {
+                    too_large = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let resp = if too_large {
+        let body = "{\"error\":\"request too large\"}";
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    } else {
+        let req = String::from_utf8_lossy(&buf);
+        http_response_for(&req, analytics, token)
+    };
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
-fn serve_rest(listener: TcpListener, analytics: AnalyticsHandle, token: Option<String>) {
-    const MAX_REST_WORKERS: usize = 64;
-    let active = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
+fn rest_worker(
+    queue: Arc<(Mutex<RestQueue>, Condvar)>,
+    analytics: AnalyticsHandle,
+    token: Option<String>,
+) {
+    let (lock, cv) = &*queue;
+    loop {
+        let stream = {
+            let mut q = match lock.lock() {
+                Ok(q) => q,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(stream) = q.streams.pop_front() {
+                    break stream;
+                }
+                if q.stopping {
+                    return;
+                }
+                q = match cv.wait(q) {
+                    Ok(q) => q,
+                    Err(_) => return,
+                };
+            }
         };
-        if active.load(Ordering::Relaxed) >= MAX_REST_WORKERS {
+        handle_rest_stream(stream, &analytics, token.as_deref());
+    }
+}
+
+/// Small fixed-size HTTP server for analytics/Prometheus endpoints.
+pub struct RestServer {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    local_addr: SocketAddr,
+}
+
+impl RestServer {
+    pub fn start(
+        addr: &str,
+        analytics: AnalyticsHandle,
+        token: Option<String>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("REST local_addr: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("REST nonblocking: {e}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("wg-rest-accept".to_string())
+            .spawn(move || serve_rest(listener, analytics, token, stop_thread))
+            .map_err(|e| format!("spawn REST server: {e}"))?;
+        Ok(Self {
+            stop,
+            join: Some(join),
+            local_addr,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Drop for RestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn serve_rest(
+    listener: TcpListener,
+    analytics: AnalyticsHandle,
+    token: Option<String>,
+    stop: Arc<AtomicBool>,
+) {
+    let queue = Arc::new((
+        Mutex::new(RestQueue {
+            streams: VecDeque::new(),
+            stopping: false,
+        }),
+        Condvar::new(),
+    ));
+    let mut workers = Vec::new();
+    for i in 0..REST_WORKERS {
+        let q = queue.clone();
+        let a = analytics.clone();
+        let t = token.clone();
+        match std::thread::Builder::new()
+            .name(format!("wg-rest-{i}"))
+            .spawn(move || rest_worker(q, a, t))
+        {
+            Ok(h) => workers.push(h),
+            Err(_) => break,
+        }
+    }
+    let listener_fd = listener.as_raw_fd();
+    while !stop.load(Ordering::Relaxed) {
+        let mut pfd = libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
             continue;
         }
-        active.fetch_add(1, Ordering::Relaxed);
-        let active_worker = active.clone();
-        let analytics_worker = analytics.clone();
-        let token_worker = token.clone();
-        let spawn = std::thread::Builder::new()
-            .name("wg-rest".to_string())
-            .spawn(move || {
-                handle_rest_stream(stream, &analytics_worker, token_worker.as_deref());
-                active_worker.fetch_sub(1, Ordering::Relaxed);
-            });
-        if spawn.is_err() {
-            active.fetch_sub(1, Ordering::Relaxed);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut q = match queue.0.lock() {
+                        Ok(q) => q,
+                        Err(_) => break,
+                    };
+                    if q.streams.len() < MAX_REST_QUEUE {
+                        q.streams.push_back(stream);
+                        drop(q);
+                        queue.1.notify_one();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
+    }
+    if let Ok(mut q) = queue.0.lock() {
+        q.stopping = true;
+    }
+    queue.1.notify_all();
+    for worker in workers {
+        let _ = worker.join();
     }
 }
 
@@ -454,22 +612,22 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     }
 
     let mut runtime = Runtime::start(config)?;
-    if let Some(addr) = rest {
-        let listener = match TcpListener::bind(&addr) {
-            Ok(l) => l,
+    let rest_server = if let Some(addr) = rest {
+        match RestServer::start(&addr, runtime.analytics_handle(), rest_token.clone()) {
+            Ok(server) => Some(server),
             Err(e) => {
                 let _ = runtime.stop();
-                return Err(format!("bind REST API {addr}: {e}"));
+                return Err(e);
             }
-        };
-        let analytics = runtime.analytics_handle();
-        let token = rest_token.clone();
-        std::thread::spawn(move || serve_rest(listener, analytics, token));
-    }
+        }
+    } else {
+        None
+    };
     while !STOP.load(Ordering::Relaxed) && !runtime.is_finished() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let stats = runtime.stop()?;
+    drop(rest_server);
     if print_stats {
         eprintln!("{}", stats_to_line(&stats));
     }
@@ -593,6 +751,66 @@ mod tests {
         // Malformed/empty request must not panic.
         let bad_req = http_response_for("", &analytics, None);
         assert!(bad_req.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+    }
+
+    fn http_get(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn rest_server_auth_parallel_requests_and_shutdown() {
+        let server = RestServer::start(
+            "127.0.0.1:0",
+            sample_analytics(),
+            Some("secret".to_string()),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let unauth = http_get(addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        let auth = http_get(
+            addr,
+            "GET /health HTTP/1.1\r\nAuthorization: Bearer secret\r\nHost: x\r\n\r\n",
+        );
+        assert!(auth.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(auth.contains("{\"status\":\"ok\"}"));
+
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            handles.push(std::thread::spawn(move || {
+                let req = if i % 2 == 0 {
+                    "GET /analytics HTTP/1.1\r\nX-API-Key: secret\r\n\r\n"
+                } else {
+                    "GET /prometheus HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n"
+                };
+                http_get(addr, req)
+            }));
+        }
+        for h in handles {
+            let resp = h.join().unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "unexpected response: {resp}"
+            );
+        }
+        let mut big = vec![b'A'; MAX_REST_REQUEST + 10];
+        big.extend_from_slice(b"GET /health HTTP/1.1\r\n\r\n");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(&big).unwrap();
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        drop(server);
     }
 
     #[test]
