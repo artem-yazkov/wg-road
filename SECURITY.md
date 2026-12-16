@@ -16,7 +16,18 @@ Before deploying a build in a security-sensitive environment:
   been completed for the protocol, UAPI, REST and network-management code;
 - the full conformance, gateway, kernel-interop, long soak, load and fuzz
   matrices have been run on the target kernel/environment (not only the fast
-  unit suite).
+  unit suite). GitHub-hosted CI enforces unit/stress/conformance/gateway,
+  sanitizers, coverage, packaging + clean-package install checks, supply-chain
+  audit/deny, fuzz and a nightly extended fuzz job; kernel interop without
+  graceful skip, long soak/load, performance benchmarks and the independent
+  audit intentionally remain self-hosted/manual gates.
+
+## Audit scope and unsafe/FFI inventory
+
+See [`SECURITY_SCOPE.md`](SECURITY_SCOPE.md) for the threat model, trust
+boundaries, protected assets, security invariants and out-of-scope items, and
+[`AUDIT_UNSAFE_FFI.md`](AUDIT_UNSAFE_FFI.md) for the complete inventory of
+`unsafe` blocks and C ABI/FFI contracts.
 
 ## Operational security notes
 

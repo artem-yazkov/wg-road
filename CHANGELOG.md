@@ -48,6 +48,21 @@
 - Updated README/SECURITY/changelog deployment guidance (non-root units, token
   ownership, TLS reverse proxy, DNS capability caveat).
 
+## [Unreleased] - crypto and audit preparation
+
+### Changed / hardened
+
+- Replaced the project-local BLAKE2s implementation with RustCrypto `blake2`
+  (audited crate, keyed MAC and unkeyed hash); added differential tests for
+  BLAKE2s/HMAC/KDF against independent `blake2s_simd` while preserving RFC 7693
+  and WireGuard KATs.
+- Added `SECURITY_SCOPE.md` (threat model, trust boundaries, assets, security
+  invariants, out-of-scope assumptions, audit focus) and
+  `AUDIT_UNSAFE_FFI.md` (complete `unsafe` block and C ABI/FFI contract
+  inventory).
+- Verification: workspace 166 tests (core lib 117) + stress 7/7, cargo audit/
+  deny ok, conformance 32/32, gateway 4/4, kernel interop 10/10.
+
 ## [Unreleased] - production hardening pass 5
 
 ### Fixed / hardened

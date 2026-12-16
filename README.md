@@ -357,13 +357,16 @@ TUN, UDP, routing/NAT/DNS, UAPI and analytics.
 
 #### Cryptography
 
-- BLAKE2s (RFC 7693, keyed and unkeyed) in `crypto/blake2s.rs`.
+- BLAKE2s (RFC 7693, keyed MAC and unkeyed hash) via RustCrypto `blake2`;
+  differential tests against independent `blake2s_simd`.
 - HMAC-BLAKE2s and WireGuard `KDF1`/`KDF2`/`KDF3`.
 - X25519 via `x25519-dalek`, ChaCha20-Poly1305 and XChaCha20-Poly1305 via
   `chacha20poly1305`.
 - Constant-time comparisons via `subtle`; OS randomness via `getrandom`;
   key/session/PSK zeroization via `zeroize`; RNG failure is returned as an
   error instead of panicking.
+- Audit scope and threat model live in `SECURITY_SCOPE.md`; every `unsafe`
+  block and C ABI contract is inventoried in `AUDIT_UNSAFE_FFI.md`.
 - TAI64N timestamps are strictly monotonic per engine even across clock
   rollback.
 
@@ -1224,6 +1227,28 @@ Kernel interop was also re-run locally on commit `417826b` before this pass:
 **10/10 passed** (plain/PSK, Rust/C/kernel pairs). Long soak, 100k load and
 long fuzz campaigns were not re-run in this pass; independent audit remains a
 production gate.
+
+### Crypto and audit preparation verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, nightly sanitizers available, Docker
+29.10.1, `/dev/net/tun` and host kernel WireGuard module present.
+
+- Replaced custom BLAKE2s with RustCrypto `blake2` 0.10.6; no project-local
+  cryptographic primitive implementations remain.
+- Added RFC 7693 KATs plus differential tests for BLAKE2s hash, keyed MAC,
+  HMAC-BLAKE2s and KDF1/KDF2/KDF3 against independent `blake2s_simd` 1.0.5.
+- Added `SECURITY_SCOPE.md` (threat model/trust boundaries/assets/invariants/
+  audit focus) and `AUDIT_UNSAFE_FFI.md` (all production `unsafe` blocks and
+  C ABI/FFI contracts).
+- Verification results:
+  - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` — clean;
+  - `test-unit.sh` — passed; core-rs lib **117 passed**; workspace **166 tests**
+    (core 117, engine 10, edge 23, property 4, cli 12) + stress **7/7** = **173**;
+  - `test-supply-chain` (`cargo audit` root+fuzz, `cargo deny`) — advisories,
+    bans, licenses and sources ok;
+  - Docker `conformance` — **32/32**, `gateway` — **4/4**, kernel interop —
+    **10/10** on the updated BLAKE2s/crypto dependency graph;
+  - fuzz targets compile; `test-systemd-units.sh` — ok.
 
 ### Privilege separation verification 2026-12-16
 

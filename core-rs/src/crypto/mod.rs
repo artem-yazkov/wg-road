@@ -1,10 +1,10 @@
 #![allow(clippy::explicit_auto_deref)]
 
-pub mod blake2s;
-
-use crate::crypto::blake2s::{blake2s, blake2s_keyed};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
+use blake2::digest::consts::U16;
+use blake2::digest::{FixedOutput, KeyInit};
+use blake2::{Blake2s, Blake2s256, Blake2sMac, Digest};
+use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag, XChaCha20Poly1305, XNonce};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -20,14 +20,29 @@ pub enum CryptoError {
     Random,
 }
 
+/// Compute unkeyed BLAKE2s-256.
 pub fn hash(input: &[u8]) -> Key32 {
-    blake2s(input)
+    let digest = Blake2s256::digest(input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
+/// Compute keyed BLAKE2s MAC (16-byte output).
 pub fn mac(key: &[u8], input: &[u8]) -> [u8; 16] {
-    let v = blake2s_keyed(key, input, 16);
+    assert!(key.len() <= 32, "BLAKE2s key must be at most 32 bytes");
     let mut out = [0u8; 16];
-    out.copy_from_slice(&v);
+    if key.is_empty() {
+        // BLAKE2sMac treats an empty key as a zero key block; per RFC 7693 a
+        // zero-length key means unkeyed BLAKE2s with a 16-byte output.
+        let digest = Blake2s::<U16>::digest(input);
+        out.copy_from_slice(&digest);
+        return out;
+    }
+    let mut h = Blake2sMac::<U16>::new_from_slice(key).expect("validated BLAKE2s key length");
+    blake2::digest::Update::update(&mut h, input);
+    let digest = FixedOutput::finalize_fixed(h);
+    out.copy_from_slice(&digest);
     out
 }
 
@@ -45,14 +60,16 @@ pub fn hmac(key: &[u8], input: &[u8]) -> Key32 {
         ipad[i] ^= k[i];
         opad[i] ^= k[i];
     }
-    let mut inner = blake2s::Blake2s::new(32);
-    inner.update(&ipad);
-    inner.update(input);
+    let mut inner = Blake2s256::new();
+    Digest::update(&mut inner, ipad);
+    Digest::update(&mut inner, input);
     let ih = inner.finalize();
-    let mut outer = blake2s::Blake2s::new(32);
-    outer.update(&opad);
-    outer.update(&ih);
-    let out = outer.finalize();
+    let mut outer = Blake2s256::new();
+    Digest::update(&mut outer, opad);
+    Digest::update(&mut outer, ih);
+    let digest = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
     k.zeroize();
     ipad.zeroize();
     opad.zeroize();
@@ -323,5 +340,142 @@ mod tests {
             hex(&hmac(&[b'k'; 100], b"message")),
             "a13ba17e4e17ff37d880c23fa2b68ceedd52ae33eeab90f65020ba2911b2be93"
         );
+    }
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    fn ref_hash(data: &[u8]) -> [u8; 32] {
+        let h = blake2s_simd::blake2s(data);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(h.as_bytes());
+        out
+    }
+
+    fn ref_mac(key: &[u8], data: &[u8], outlen: usize) -> Vec<u8> {
+        blake2s_simd::Params::new()
+            .hash_length(outlen)
+            .key(key)
+            .hash(data)
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn ref_hmac(key: &[u8], input: &[u8]) -> Key32 {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..32].copy_from_slice(&ref_hash(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k[i];
+            opad[i] ^= k[i];
+        }
+        let inner = blake2s_simd::Params::new()
+            .hash_length(32)
+            .to_state()
+            .update(&ipad)
+            .update(input)
+            .finalize();
+        let outer = blake2s_simd::Params::new()
+            .hash_length(32)
+            .to_state()
+            .update(&opad)
+            .update(inner.as_bytes())
+            .finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(outer.as_bytes());
+        out
+    }
+
+    #[test]
+    fn blake2s_rfc7693_vectors_and_streaming() {
+        assert_eq!(
+            hex(&hash(b"")),
+            "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+        );
+        assert_eq!(
+            hex(&hash(b"abc")),
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+        );
+        let long = b"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut h = Blake2s256::new();
+        Digest::update(&mut h, &long[..10]);
+        Digest::update(&mut h, &long[10..]);
+        let digest = h.finalize();
+        assert_eq!(digest.as_slice(), &hash(long));
+    }
+
+    #[test]
+    fn blake2s_keyed_rfc7693_kat() {
+        let k = [0x42u8; 32];
+        assert_eq!(
+            hex(&mac(&k, b"message")),
+            "272fa94a55fad0938993c258c2bb226d"
+        );
+        assert_eq!(
+            hex(&ref_mac(&k, b"message", 16)),
+            "272fa94a55fad0938993c258c2bb226d"
+        );
+        assert_eq!(
+            hex(blake2s_simd::Params::new()
+                .hash_length(32)
+                .key(&k)
+                .hash(b"message")
+                .as_bytes()),
+            "9bd06b29031f7c37bb894c54350cc772afa90057cb067abeb350cb90d6607ebc"
+        );
+    }
+
+    #[test]
+    fn blake2s_hmac_kdf_match_reference() {
+        // Differential check of BLAKE2s/hash, keyed MAC and HMAC/KDF helpers
+        // against the independent blake2s_simd implementation.
+        let data_lengths = [0usize, 1, 2, 15, 16, 63, 64, 65, 127, 128, 129, 256, 300];
+        for len in data_lengths {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(hash(&data), ref_hash(&data), "hash len={len}");
+            for key_len in [0usize, 1, 16, 31, 32] {
+                let key: Vec<u8> = (0..key_len).map(|i| (i * 13 + 5) as u8).collect();
+                assert_eq!(
+                    mac(&key, &data).to_vec(),
+                    ref_mac(&key, &data, 16),
+                    "mac key_len={key_len} data_len={len}"
+                );
+            }
+        }
+        for key_len in [0usize, 1, 32, 63, 64, 65, 100] {
+            let key: Vec<u8> = (0..key_len).map(|i| (i * 17 + 3) as u8).collect();
+            for len in [0usize, 1, 32, 64, 128, 300] {
+                let data: Vec<u8> = (0..len).map(|i| (i * 29 + 7) as u8).collect();
+                assert_eq!(
+                    hmac(&key, &data),
+                    ref_hmac(&key, &data),
+                    "hmac key_len={key_len} data_len={len}"
+                );
+            }
+        }
+        let ck = [7u8; 32];
+        let input = b"wireguard-kdf-input";
+        let ref_t = ref_hmac(&ck, input);
+        assert_eq!(kdf1(&ck, input), ref_hmac(&ref_t, &[0x01]));
+        let (ref_t2, ref_t3) = {
+            let t1 = ref_hmac(&ref_t, &[0x01]);
+            let mut in2 = Vec::with_capacity(33);
+            in2.extend_from_slice(&t1);
+            in2.push(0x02);
+            (t1, ref_hmac(&ref_t, &in2))
+        };
+        let (p1, p2) = kdf2(&ck, input);
+        assert_eq!((p1, p2), (ref_t2, ref_t3));
+        let (c1, c2, c3) = kdf3(&ck, input);
+        assert_eq!((c1, c2), (ref_t2, ref_t3));
+        let mut in3 = Vec::with_capacity(33);
+        in3.extend_from_slice(&ref_t3);
+        in3.push(0x03);
+        assert_eq!(c3, ref_hmac(&ref_t, &in3));
     }
 }
