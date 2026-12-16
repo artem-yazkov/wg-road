@@ -2,6 +2,7 @@
 #include "wg.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <microhttpd.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -15,6 +16,11 @@ static volatile sig_atomic_t stop_requested = 0;
 static void on_signal(int sig) {
     (void)sig;
     stop_requested = 1;
+}
+
+static void secure_zero(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (p && n--) *v++ = 0;
 }
 
 static char *dup_str(const char *s) {
@@ -31,6 +37,9 @@ static char *dup_str(const char *s) {
 
 void cli_opts_free(cli_opts *o) {
     if (!o) return;
+    if (o->private_key) secure_zero(o->private_key, strlen(o->private_key));
+    if (o->preshared_key) secure_zero(o->preshared_key, strlen(o->preshared_key));
+    if (o->rest_token) secure_zero(o->rest_token, strlen(o->rest_token));
     free(o->private_key);
     free(o->peer_public_key);
     free(o->preshared_key);
@@ -143,7 +152,7 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             } else if (strcmp(a, "--persistent-keepalive") == 0) {
                 char *end = NULL;
                 long val = strtol(v, &end, 10);
-                if (!end || *end != '\0' || val < 0 || val > 65535) {
+                if (!end || end == v || *end != '\0' || val < 0 || val > 65535) {
                     fprintf(stderr, "invalid keepalive value: %s\n", v);
                     return -1;
                 }
@@ -165,7 +174,7 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             } else if (strcmp(a, "--workers") == 0) {
                 char *end = NULL;
                 long val = strtol(v, &end, 10);
-                if (!end || *end != '\0' || val <= 0 || val > 256) {
+                if (!end || end == v || *end != '\0' || val <= 0 || val > 256) {
                     fprintf(stderr, "invalid workers value: %s\n", v);
                     return -1;
                 }
@@ -173,7 +182,7 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             } else if (strcmp(a, "--mtu") == 0) {
                 char *end = NULL;
                 long val = strtol(v, &end, 10);
-                if (!end || *end != '\0' || val < 68 || val > 65535) {
+                if (!end || end == v || *end != '\0' || val < 68 || val > 65535) {
                     fprintf(stderr, "invalid mtu value: %s\n", v);
                     return -1;
                 }
@@ -251,8 +260,21 @@ static int token_equal(const char *a, const char *b) {
     return diff == 0;
 }
 
+static int parse_query_ulong(const char *v, unsigned long *out) {
+    if (!v || v[0] == '\0') return 0;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++) {
+        if (*p < '0' || *p > '9') return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long val = strtoul(v, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return 0;
+    *out = val;
+    return 1;
+}
+
 static int rest_request_authorized(struct MHD_Connection *connection, const char *token) {
-    if (!token || token[0] == '\0') return 1;
+    if (!token || token[0] == '\0') return 0;
     const char *auth = MHD_lookup_connection_value(connection, MHD_HEADER_KIND,
                                                    "Authorization");
     if (auth && strncmp(auth, "Bearer ", 7) == 0 && token_equal(auth + 7, token)) {
@@ -352,27 +374,24 @@ static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
     int peer_filter = -1;
     const char *v;
     if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "offset")) != NULL) {
-        char *end = NULL;
-        unsigned long val = strtoul(v, &end, 10);
-        if (!end || *end != '\0') {
+        unsigned long val = 0;
+        if (!parse_query_ulong(v, &val)) {
             return rest_send(connection, MHD_HTTP_BAD_REQUEST,
                              "{\"error\":\"invalid offset\"}");
         }
         offset = (size_t)val;
     }
     if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "limit")) != NULL) {
-        char *end = NULL;
-        unsigned long val = strtoul(v, &end, 10);
-        if (!end || *end != '\0') {
+        unsigned long val = 0;
+        if (!parse_query_ulong(v, &val)) {
             return rest_send(connection, MHD_HTTP_BAD_REQUEST,
                              "{\"error\":\"invalid limit\"}");
         }
         limit = (size_t)(val > 10000 ? 10000 : val);
     }
     if ((v = MHD_lookup_connection_value(connection, MHD_GET_ARGUMENT_KIND, "peer")) != NULL) {
-        char *end = NULL;
-        unsigned long val = strtoul(v, &end, 10);
-        if (!end || *end != '\0' || val > 0x7fffffffUL) {
+        unsigned long val = 0;
+        if (!parse_query_ulong(v, &val) || val > 0x7fffffffUL) {
             return rest_send(connection, MHD_HTTP_BAD_REQUEST,
                              "{\"error\":\"invalid peer\"}");
         }
@@ -459,6 +478,7 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
         ((struct sockaddr_in *)&ss)->sin_port = htons((uint16_t)port);
     } else if (ss.ss_family == AF_INET6) {
         ((struct sockaddr_in6 *)&ss)->sin6_port = htons((uint16_t)port);
+        flags |= MHD_USE_IPv6;
     } else {
         freeaddrinfo(res);
         fprintf(stderr, "unsupported --rest address family: %s\n", listen);
@@ -484,6 +504,11 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         char priv_b64[45] = {0};
         char pub_b64[45] = {0};
         wg_generate_keypair(priv_b64, pub_b64);
+        const char *err = wg_last_error();
+        if (err && err[0] != '\0') {
+            fprintf(stderr, "key generation failed: %s\n", err);
+            return 2;
+        }
         printf("%s %s\n", priv_b64, pub_b64);
         return 0;
     }
@@ -522,6 +547,17 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         fprintf(stderr, "wg_ctx_new failed: %s\n", wg_last_error());
         return 2;
     }
+    const char *rest_token = o->rest_token;
+    if (!rest_token || rest_token[0] == '\0') {
+        const char *env_token = getenv("WG_REST_TOKEN");
+        if (env_token && env_token[0] != '\0') rest_token = env_token;
+    }
+    if (rest_listen && (!rest_token || rest_token[0] == '\0')) {
+        fprintf(stderr, "REST API requires a non-empty --rest-token or WG_REST_TOKEN\n");
+        wg_ctx_free(ctx);
+        return 2;
+    }
+
     stop_requested = 0;
     struct sigaction sa = {0};
     sa.sa_handler = on_signal;
@@ -535,13 +571,8 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         return 2;
     }
     struct MHD_Daemon *mhd = NULL;
-    const char *rest_token = o->rest_token;
-    if (!rest_token || rest_token[0] == '\0') {
-        const char *env_token = getenv("WG_REST_TOKEN");
-        if (env_token && env_token[0] != '\0') rest_token = env_token;
-    }
     struct rest_ctx rctx = { .ctx = ctx, .token = rest_token };
-    if (rest_listen) {
+    if (rest_listen && !wg_ctx_is_secondary(ctx)) {
         mhd = start_rest_api(rest_listen, &rctx);
         if (!mhd) {
             fprintf(stderr, "failed to start REST API on %s\n", rest_listen);

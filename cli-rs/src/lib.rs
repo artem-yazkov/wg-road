@@ -6,9 +6,10 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -149,7 +150,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     Ok(o)
 }
 
-fn build_config(role: Role, o: CliOptions) -> Result<(RuntimeConfig, Option<String>), String> {
+fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<String>), String> {
     let cli_rest = o.rest.clone();
     if let Some(path) = &o.config {
         let conflicting = o.private_key.is_some()
@@ -180,17 +181,28 @@ fn build_config(role: Role, o: CliOptions) -> Result<(RuntimeConfig, Option<Stri
         return Ok((cfg, cli_rest.or(file_rest)));
     }
 
-    let private_key = parse_key_base64(
-        &o.private_key
-            .ok_or_else(|| "--private-key is required".to_string())?,
-    )?;
+    let private_key = {
+        let s = Zeroizing::new(
+            o.private_key
+                .take()
+                .ok_or_else(|| "--private-key is required".to_string())?,
+        );
+        parse_key_base64(&s)?
+    };
     let peer_public_key = parse_key_base64(
         &o.peer_public_key
             .ok_or_else(|| "--peer-public-key is required".to_string())?,
     )?;
-    let preshared_key = match o.preshared_key {
-        Some(s) if !s.is_empty() => Some(parse_key_base64(&s)?),
-        _ => None,
+    let preshared_key = match o.preshared_key.take() {
+        Some(s) if !s.is_empty() => {
+            let s = Zeroizing::new(s);
+            Some(parse_key_base64(&s)?)
+        }
+        Some(mut s) => {
+            s.zeroize();
+            None
+        }
+        None => None,
     };
     let endpoint: Option<SocketAddr> = match o.endpoint {
         Some(s) if !s.is_empty() => Some(s.parse().map_err(|e| format!("invalid endpoint: {e}"))?),
@@ -399,13 +411,20 @@ struct RestQueue {
     stopping: bool,
 }
 
+const REST_REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+
 fn handle_rest_stream(mut stream: TcpStream, analytics: &AnalyticsHandle, token: Option<&str>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let deadline = Instant::now() + REST_REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let mut too_large = false;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(500))));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -440,7 +459,7 @@ fn handle_rest_stream(mut stream: TcpStream, analytics: &AnalyticsHandle, token:
 fn rest_worker(
     queue: Arc<(Mutex<RestQueue>, Condvar)>,
     analytics: AnalyticsHandle,
-    token: Option<String>,
+    token: Option<Arc<Zeroizing<String>>>,
 ) {
     let (lock, cv) = &*queue;
     loop {
@@ -450,11 +469,11 @@ fn rest_worker(
                 Err(_) => return,
             };
             loop {
-                if let Some(stream) = q.streams.pop_front() {
-                    break stream;
-                }
                 if q.stopping {
                     return;
+                }
+                if let Some(stream) = q.streams.pop_front() {
+                    break stream;
                 }
                 q = match cv.wait(q) {
                     Ok(q) => q,
@@ -462,7 +481,7 @@ fn rest_worker(
                 };
             }
         };
-        handle_rest_stream(stream, &analytics, token.as_deref());
+        handle_rest_stream(stream, &analytics, token.as_ref().map(|t| t.as_str()));
     }
 }
 
@@ -479,6 +498,13 @@ impl RestServer {
         analytics: AnalyticsHandle,
         token: Option<String>,
     ) -> Result<Self, String> {
+        if token.as_deref().is_none_or(|t| t.is_empty()) {
+            return Err(
+                "REST server requires a non-empty token (--rest-token or WG_REST_TOKEN)"
+                    .to_string(),
+            );
+        }
+        let token = token.map(|t| Arc::new(Zeroizing::new(t)));
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
@@ -488,15 +514,26 @@ impl RestServer {
             .map_err(|e| format!("REST nonblocking: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let join = std::thread::Builder::new()
             .name("wg-rest-accept".to_string())
-            .spawn(move || serve_rest(listener, analytics, token, stop_thread))
+            .spawn(move || serve_rest(listener, analytics, token, stop_thread, ready_tx))
             .map_err(|e| format!("spawn REST server: {e}"))?;
-        Ok(Self {
-            stop,
-            join: Some(join),
-            local_addr,
-        })
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                join: Some(join),
+                local_addr,
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err("REST server exited during startup".to_string())
+            }
+        }
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -516,8 +553,9 @@ impl Drop for RestServer {
 fn serve_rest(
     listener: TcpListener,
     analytics: AnalyticsHandle,
-    token: Option<String>,
+    token: Option<Arc<Zeroizing<String>>>,
     stop: Arc<AtomicBool>,
+    ready: mpsc::Sender<Result<(), String>>,
 ) {
     let queue = Arc::new((
         Mutex::new(RestQueue {
@@ -527,6 +565,7 @@ fn serve_rest(
         Condvar::new(),
     ));
     let mut workers = Vec::new();
+    let mut spawn_err = None;
     for i in 0..REST_WORKERS {
         let q = queue.clone();
         let a = analytics.clone();
@@ -536,9 +575,24 @@ fn serve_rest(
             .spawn(move || rest_worker(q, a, t))
         {
             Ok(h) => workers.push(h),
-            Err(_) => break,
+            Err(e) => {
+                spawn_err = Some(e);
+                break;
+            }
         }
     }
+    if let Some(e) = spawn_err {
+        if let Ok(mut q) = queue.0.lock() {
+            q.stopping = true;
+        }
+        queue.1.notify_all();
+        for worker in workers {
+            let _ = worker.join();
+        }
+        let _ = ready.send(Err(format!("spawn REST worker: {e}")));
+        return;
+    }
+    let _ = ready.send(Ok(()));
     let listener_fd = listener.as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
@@ -579,6 +633,9 @@ fn serve_rest(
     }
     if let Ok(mut q) = queue.0.lock() {
         q.stopping = true;
+        // Drop queued but not-yet-started requests so shutdown is not delayed
+        // behind a backlog of slow clients.
+        q.streams.clear();
     }
     queue.1.notify_all();
     for worker in workers {
@@ -587,23 +644,30 @@ fn serve_rest(
 }
 
 pub fn run(role: Role, args: &[String]) -> Result<(), String> {
-    let opts = parse_args(args)?;
+    let mut opts = parse_args(args)?;
     if opts.help {
         print!("{}", usage(role));
         return Ok(());
     }
     if opts.genkey {
-        let (priv_b64, pub_b64) = keygen_b64();
+        let (priv_b64, pub_b64) = keygen_b64()?;
         println!("{priv_b64} {pub_b64}");
         return Ok(());
     }
     let print_stats = opts.print_stats;
-    let rest_token = opts.rest_token.clone().or_else(|| {
+    let rest_token = opts.rest_token.take().map(Zeroizing::new).or_else(|| {
         std::env::var("WG_REST_TOKEN")
             .ok()
             .filter(|s| !s.is_empty())
+            .map(Zeroizing::new)
     });
     let (config, rest) = build_config(role, opts)?;
+    if rest.is_some() && rest_token.as_deref().is_none_or(|t| t.is_empty()) {
+        return Err(
+            "REST API requires a non-empty --rest-token or WG_REST_TOKEN environment variable"
+                .to_string(),
+        );
+    }
 
     STOP.store(false, Ordering::SeqCst);
     unsafe {
@@ -612,8 +676,12 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     }
 
     let mut runtime = Runtime::start(config)?;
-    let rest_server = if let Some(addr) = rest {
-        match RestServer::start(&addr, runtime.analytics_handle(), rest_token.clone()) {
+    let rest_server = if let Some(addr) = rest.filter(|_| !runtime.is_secondary()) {
+        match RestServer::start(
+            &addr,
+            runtime.analytics_handle(),
+            rest_token.as_deref().map(|t| t.to_string()),
+        ) {
             Ok(server) => Some(server),
             Err(e) => {
                 let _ = runtime.stop();
@@ -634,13 +702,13 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn keygen_b64() -> (String, String) {
-    let priv_key = core_rs::generate_private_key();
+pub fn keygen_b64() -> Result<(String, String), String> {
+    let priv_key = core_rs::generate_private_key()?;
     let pub_key = core_rs::public_key(&priv_key);
-    (
+    Ok((
         core_rs::encode_key_base64(&priv_key),
         core_rs::encode_key_base64(&pub_key),
-    )
+    ))
 }
 
 pub fn public_from_private(private_b64: &str) -> Result<String, String> {
@@ -657,6 +725,7 @@ pub fn core_engine_type_available() -> bool {
 mod tests {
     use super::*;
     use core_rs::tcp::Analytics;
+    use std::sync::atomic::AtomicU64;
 
     fn sample_analytics() -> AnalyticsHandle {
         AnalyticsHandle::from_analytics(Analytics::new(vec!["KEY0".into(), "KEY1".into()]))
@@ -713,6 +782,11 @@ mod tests {
         assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(prom.contains("wg_tcp_connections_opened_total 0"));
         assert!(prom.contains("wg_peers_total 2"));
+        assert!(prom.contains("wg_handshakes_total 0"));
+        analytics.bind_runtime_counters(Arc::new(AtomicU64::new(7)), Arc::new(AtomicU64::new(3)));
+        let prom_bound = analytics.prometheus();
+        assert!(prom_bound.contains("wg_packets_dropped_total 7"));
+        assert!(prom_bound.contains("wg_cookies_sent_total 3"));
 
         let missing = http_response_for("GET /missing HTTP/1.1\r\n\r\n", &analytics, None);
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
@@ -762,6 +836,12 @@ mod tests {
         let mut out = String::new();
         stream.read_to_string(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn rest_server_requires_token() {
+        assert!(RestServer::start("127.0.0.1:0", sample_analytics(), None).is_err());
+        assert!(RestServer::start("127.0.0.1:0", sample_analytics(), Some(String::new())).is_err());
     }
 
     #[test]
@@ -815,9 +895,9 @@ mod tests {
 
     #[test]
     fn cli_loads_multi_peer_config_file() {
-        let (priv_b64, _) = keygen_b64();
-        let p1 = keygen_b64().1;
-        let p2 = keygen_b64().1;
+        let (priv_b64, _) = keygen_b64().unwrap();
+        let p1 = keygen_b64().unwrap().1;
+        let p2 = keygen_b64().unwrap().1;
         let path = "/tmp/cli-rs-test-multi-peer.conf";
         let text = format!(
             "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nWorkers=2\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
@@ -914,11 +994,11 @@ mod tests {
 
     #[test]
     fn cli_builds_runtime_config_and_keygen() {
-        let (priv_b64, pub_b64) = keygen_b64();
+        let (priv_b64, pub_b64) = keygen_b64().unwrap();
         assert_eq!(priv_b64.len(), 44);
         assert_eq!(pub_b64.len(), 44);
         assert_eq!(public_from_private(&priv_b64).unwrap(), pub_b64);
-        let server_key = keygen_b64().1;
+        let server_key = keygen_b64().unwrap().1;
 
         let args: Vec<String> = vec![
             "--private-key".into(),
@@ -942,9 +1022,9 @@ mod tests {
 
         let server_args: Vec<String> = vec![
             "--private-key".into(),
-            keygen_b64().0,
+            keygen_b64().unwrap().0,
             "--peer-public-key".into(),
-            keygen_b64().1,
+            keygen_b64().unwrap().1,
             "--address".into(),
             "10.99.0.2/24".into(),
             "--gateway".into(),
@@ -954,5 +1034,23 @@ mod tests {
         assert!(scfg.gateway);
         assert!(!scfg.redirect_gateway);
         assert_eq!(scfg.listen.port(), 51820);
+    }
+    #[test]
+    fn cli_rejects_rest_without_token() {
+        let (priv_b64, _) = keygen_b64().unwrap();
+        let pub_b64 = keygen_b64().unwrap().1;
+        let args: Vec<String> = vec![
+            "--private-key".into(),
+            priv_b64,
+            "--peer-public-key".into(),
+            pub_b64,
+            "--allowed-ips".into(),
+            "10.0.0.0/24".into(),
+            "--rest".into(),
+            "127.0.0.1:0".into(),
+        ];
+        std::env::remove_var("WG_REST_TOKEN");
+        let err = run(Role::Server, &args).expect_err("must reject missing token");
+        assert!(err.contains("rest-token"), "unexpected error: {err}");
     }
 }
