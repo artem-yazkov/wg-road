@@ -2,6 +2,7 @@ name: wg-road CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   unit-stress-conformance:
@@ -17,7 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: docker compose -f harness/docker-compose.yml build
       - run: bash harness/scripts/test-gateway.sh
+      - run: bash harness/scripts/test-rest-auth.sh
 
   kernel-interop:
     # Kernel WireGuard interop needs a host kernel with CONFIG_WIREGUARD.
