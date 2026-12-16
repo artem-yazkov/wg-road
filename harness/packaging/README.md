@@ -15,14 +15,17 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-road-client@client
 ```
 
-`ExecStart` uses `--config`; the runtime sets up routes/NAT and restores them on
-`SIGTERM`. `Restart=on-failure` keeps the service alive after crashes; stale
-route state left by `SIGKILL` is reconciled via `/run/wg-rs-net-state-<tun>` on the
+`ExecStart` uses `--config`; the runtime sets up routes/NAT/DNS and restores
+them on `SIGTERM`. `Restart=on-failure` keeps the service alive after crashes;
+stale network state left by `SIGKILL` (routes, DNS mode/backup, forwarding
+sysctls and NAT tables) is reconciled via `/run/wg-rs-net-state-<tun>` on the
 next start.
 
 `--dns IP` writes `/etc/resolv.conf` (with backup in `/run/wg-rs-resolv-backup-<tun>`)
 or, when systemd-resolved is active, uses `resolvectl dns <tun> <ip>` and
-`resolvectl revert <tun>` on cleanup.
+`resolvectl revert <tun>` on cleanup. The template units keep `ProtectSystem=full`
+and explicitly allow `/etc/resolv.conf` writes via `ReadWritePaths=`, and include
+`CAP_NET_BIND_SERVICE` so ports below 1024 can be configured.
 
 Structured JSON logging: set `WG_LOG_JSON=1` to emit runtime start/stop events
 with worker/peer/handshake/packet counters to stderr.
