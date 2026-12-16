@@ -28,14 +28,14 @@ struct Pair {
 
 impl Pair {
     fn new(under_load_server: bool, psk: Option<[u8; 32]>, persistent_ka: Option<u16>) -> Self {
-        let c_priv = random_key();
-        let s_priv = random_key();
+        let c_priv = random_key().unwrap();
+        let s_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
         let s_pub = public_key(&s_priv);
         let c_addr: SocketAddr = "127.0.0.1:51820".parse().unwrap();
         let s_addr: SocketAddr = "127.0.0.1:51821".parse().unwrap();
-        let mut c = Engine::new(c_priv, false);
-        let mut s = Engine::new(s_priv, under_load_server);
+        let mut c = Engine::new(c_priv, false).unwrap();
+        let mut s = Engine::new(s_priv, under_load_server).unwrap();
         c.add_peer(PeerConfig {
             public_key: s_pub,
             preshared_key: psk,
@@ -171,23 +171,23 @@ fn basic_handshake_and_bidirectional_data() {
 
 #[test]
 fn psk_handshake_and_wrong_psk_fails() {
-    let psk = random_key();
+    let psk = random_key().unwrap();
     let mut p = Pair::new(false, Some(psk), None);
     p.client_send(b"psk ok").unwrap();
     assert!(p.s.peer_is_established(0));
 
     // mismatched PSK: response fails at initiator
-    let c_priv = random_key();
-    let s_priv = random_key();
-    let mut c = Engine::new(c_priv, false);
-    let mut s = Engine::new(s_priv, false);
+    let c_priv = random_key().unwrap();
+    let s_priv = random_key().unwrap();
+    let mut c = Engine::new(c_priv, false).unwrap();
+    let mut s = Engine::new(s_priv, false).unwrap();
     let c_pub = public_key(&c_priv);
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:52000".parse().unwrap();
     let s_addr: SocketAddr = "127.0.0.1:52001".parse().unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
-        preshared_key: Some(random_key()),
+        preshared_key: Some(random_key().unwrap()),
         endpoint: Some(s_addr),
         allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
         persistent_keepalive_secs: None,
@@ -195,7 +195,7 @@ fn psk_handshake_and_wrong_psk_fails() {
     .unwrap();
     s.add_peer(PeerConfig {
         public_key: c_pub,
-        preshared_key: Some(random_key()),
+        preshared_key: Some(random_key().unwrap()),
         endpoint: None,
         allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
         persistent_keepalive_secs: None,
@@ -265,13 +265,13 @@ fn cookie_reply_under_load_and_retry() {
 
 #[test]
 fn handshake_initiation_replay_is_rejected() {
-    let c_priv = random_key();
-    let s_priv = random_key();
+    let c_priv = random_key().unwrap();
+    let s_priv = random_key().unwrap();
     let c_pub = public_key(&c_priv);
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:53000".parse().unwrap();
-    let mut c = Engine::new(c_priv, false);
-    let mut s = Engine::new(s_priv, false);
+    let mut c = Engine::new(c_priv, false).unwrap();
+    let mut s = Engine::new(s_priv, false).unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,

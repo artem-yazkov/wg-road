@@ -3,8 +3,8 @@
 
 use core_rs::crypto::{public_key, random_key};
 use core_rs::handshake::{
-    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply,
-    process_initiation, process_response,
+    create_initiation, create_response, decrypt_cookie_reply, process_initiation, process_response,
+    try_create_cookie_reply,
 };
 use core_rs::ipnet::AllowedIp;
 use core_rs::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
@@ -128,8 +128,8 @@ fn property_message_parsers_and_roundtrip() {
 fn property_session_encrypt_decrypt_tamper_replay() {
     let mut rng = Rng::new(0x5555_6666_7777_8888);
     for _ in 0..150 {
-        let ka = random_key();
-        let kb = random_key();
+        let ka = random_key().unwrap();
+        let kb = random_key().unwrap();
         let mut a = Session::new(1, 2, ka, kb, 0, true);
         let mut b = Session::new(2, 1, kb, ka, 0, false);
         let len = if rng.usize(10) == 0 {
@@ -154,8 +154,8 @@ fn property_session_encrypt_decrypt_tamper_replay() {
         assert_eq!(b.decrypt(&ct, 0).err(), Some(TransportError::Replay));
 
         // Wrong receiver index is rejected before crypto.
-        let ka2 = random_key();
-        let kb2 = random_key();
+        let ka2 = random_key().unwrap();
+        let kb2 = random_key().unwrap();
         let mut wrong = Session::new(99, 999, ka2, kb2, 0, true);
         let bad_idx = wrong.encrypt(b"x", 0).unwrap();
         let mut c = Session::new(1, 2, ka2, kb2, 0, false);
@@ -170,11 +170,15 @@ fn property_session_encrypt_decrypt_tamper_replay() {
 fn property_handshake_tamper_and_psk_cookie() {
     let mut rng = Rng::new(0x9999_aaaa_bbbb_cccc);
     for i in 0..80 {
-        let i_priv = random_key();
+        let i_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
-        let r_priv = random_key();
+        let r_priv = random_key().unwrap();
         let r_pub = public_key(&r_priv);
-        let psk = if i % 4 == 0 { [0u8; 32] } else { random_key() };
+        let psk = if i % 4 == 0 {
+            [0u8; 32]
+        } else {
+            random_key().unwrap()
+        };
         let mut ts = [0u8; 12];
         ts[4..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
         let cookie = if i % 3 == 0 {
@@ -219,7 +223,8 @@ fn property_handshake_tamper_and_psk_cookie() {
         // Cookie reply roundtrip and tamper property.
         let mac1: [u8; 16] = init_msg[116..132].try_into().unwrap();
         let cookie_val: [u8; 16] = rng.bytes(16).try_into().unwrap();
-        let reply = create_cookie_reply(&r_pub, init_state.sender_index, &mac1, &cookie_val);
+        let reply =
+            try_create_cookie_reply(&r_pub, init_state.sender_index, &mac1, &cookie_val).unwrap();
         assert_eq!(
             decrypt_cookie_reply(&r_pub, &mac1, &reply).unwrap(),
             cookie_val

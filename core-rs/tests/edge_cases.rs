@@ -1,7 +1,7 @@
 use core_rs::constants::REJECT_AFTER_MESSAGES;
 use core_rs::crypto::{public_key, random_key};
 use core_rs::engine::{Action, Engine, EngineError, PeerConfig};
-use core_rs::handshake::{create_cookie_reply, create_initiation};
+use core_rs::handshake::{create_initiation, try_create_cookie_reply};
 use core_rs::ipnet::AllowedIp;
 use core_rs::messages::{CookieReply, TransportData};
 use core_rs::runtime::{parse_runtime_peer, Runtime, RuntimeConfig, RuntimePeer};
@@ -63,14 +63,14 @@ impl Pair {
         both_endpoints: bool,
         keepalive: Option<u16>,
     ) -> Self {
-        let c_priv = random_key();
-        let s_priv = random_key();
+        let c_priv = random_key().unwrap();
+        let s_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
         let s_pub = public_key(&s_priv);
         let c_addr: SocketAddr = "127.0.0.1:51820".parse().unwrap();
         let s_addr: SocketAddr = "127.0.0.1:51821".parse().unwrap();
-        let mut c = Engine::new(c_priv, false);
-        let mut s = Engine::new(s_priv, under_load_server);
+        let mut c = Engine::new(c_priv, false).unwrap();
+        let mut s = Engine::new(s_priv, under_load_server).unwrap();
         c.add_peer(PeerConfig {
             public_key: s_pub,
             preshared_key: psk,
@@ -176,10 +176,10 @@ fn data_actions(actions: &[Action]) -> Vec<Vec<u8>> {
 
 #[test]
 fn timer_handshake_attempt_gives_up_and_queue_is_cleared() {
-    let c_priv = random_key();
-    let s_pub = public_key(&random_key());
+    let c_priv = random_key().unwrap();
+    let s_pub = public_key(&random_key().unwrap());
     let s_addr: SocketAddr = "127.0.0.1:52000".parse().unwrap();
-    let mut c = Engine::new(c_priv, false);
+    let mut c = Engine::new(c_priv, false).unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -379,14 +379,14 @@ fn cookie_expires_and_new_cookie_reply_is_issued() {
 
 #[test]
 fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
-    let c_priv = random_key();
+    let c_priv = random_key().unwrap();
     let c_pub = public_key(&c_priv);
-    let s_priv = random_key();
+    let s_priv = random_key().unwrap();
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:52100".parse().unwrap();
     let s_addr: SocketAddr = "127.0.0.1:52101".parse().unwrap();
 
-    let mut c = Engine::new(c_priv, false);
+    let mut c = Engine::new(c_priv, false).unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -412,7 +412,9 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
     let cookie = [0x33u8; 16];
 
     // Wrong receiver index -> UnknownPeer.
-    let wrong = create_cookie_reply(&s_pub, sender_index ^ 0xFFFF, &mac1, &cookie).encode();
+    let wrong = try_create_cookie_reply(&s_pub, sender_index ^ 0xFFFF, &mac1, &cookie)
+        .unwrap()
+        .encode();
     let mut out = Vec::new();
     assert_eq!(
         c.handle_datagram(100, s_addr, &wrong, &mut out),
@@ -420,7 +422,9 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
     );
 
     // Tampered encrypted cookie -> Handshake error.
-    let mut tampered = create_cookie_reply(&s_pub, sender_index, &mac1, &cookie).encode();
+    let mut tampered = try_create_cookie_reply(&s_pub, sender_index, &mac1, &cookie)
+        .unwrap()
+        .encode();
     tampered[40] ^= 0x80;
     assert_eq!(
         c.handle_datagram(100, s_addr, &tampered, &mut out),
@@ -441,7 +445,7 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
     );
 
     // Under-load server must reject bad mac1 silently (no cookie reply).
-    let mut s = Engine::new(s_priv, true);
+    let mut s = Engine::new(s_priv, true).unwrap();
     s.add_peer(PeerConfig {
         public_key: c_pub,
         preshared_key: None,
@@ -464,12 +468,12 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
 
 #[test]
 fn timestamp_stale_and_equal_are_rejected() {
-    let c_priv = random_key();
+    let c_priv = random_key().unwrap();
     let c_pub = public_key(&c_priv);
-    let s_priv = random_key();
+    let s_priv = random_key().unwrap();
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:52200".parse().unwrap();
-    let mut s = Engine::new(s_priv, false);
+    let mut s = Engine::new(s_priv, false).unwrap();
     s.add_peer(PeerConfig {
         public_key: c_pub,
         preshared_key: None,
@@ -699,8 +703,8 @@ fn ipv6_routing_padding_and_source_validation() {
 
     // Session-level IPv6 padding preserves the exact packet (including a trailing zero
     // inside the payload as declared by the IPv6 payload length).
-    let ka = random_key();
-    let kb = random_key();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
     let mut a = Session::new(1, 2, ka, kb, 0, true);
     let mut b = Session::new(2, 1, kb, ka, 0, false);
     let p6 = ipv6(
@@ -723,10 +727,10 @@ impl Ipv6Ext for Ipv6Addr {
 
 #[test]
 fn longest_prefix_routing_duplicate_peer_and_ipv6() {
-    let priv_key = random_key();
-    let mut e = Engine::new(priv_key, false);
+    let priv_key = random_key().unwrap();
+    let mut e = Engine::new(priv_key, false).unwrap();
     let p1 = PeerConfig {
-        public_key: public_key(&random_key()),
+        public_key: public_key(&random_key().unwrap()),
         preshared_key: None,
         endpoint: Some("127.0.0.1:61001".parse().unwrap()),
         allowed_ips: vec![AllowedIp::parse("10.0.0.0/8").unwrap()],
@@ -734,14 +738,14 @@ fn longest_prefix_routing_duplicate_peer_and_ipv6() {
     };
     let p1_key = p1.public_key;
     let p2 = PeerConfig {
-        public_key: public_key(&random_key()),
+        public_key: public_key(&random_key().unwrap()),
         preshared_key: None,
         endpoint: Some("127.0.0.1:61002".parse().unwrap()),
         allowed_ips: vec![AllowedIp::parse("10.1.0.0/16").unwrap()],
         persistent_keepalive_secs: None,
     };
     let p3 = PeerConfig {
-        public_key: public_key(&random_key()),
+        public_key: public_key(&random_key().unwrap()),
         preshared_key: None,
         endpoint: Some("127.0.0.1:61003".parse().unwrap()),
         allowed_ips: vec![AllowedIp::parse("fd00::/16").unwrap()],
@@ -782,17 +786,17 @@ fn longest_prefix_routing_duplicate_peer_and_ipv6() {
 
 #[test]
 fn multiple_peers_exchange_data_on_one_engine() {
-    let s_priv = random_key();
+    let s_priv = random_key().unwrap();
     let s_pub = public_key(&s_priv);
-    let c1_priv = random_key();
+    let c1_priv = random_key().unwrap();
     let c1_pub = public_key(&c1_priv);
-    let c2_priv = random_key();
+    let c2_priv = random_key().unwrap();
     let c2_pub = public_key(&c2_priv);
     let s_addr: SocketAddr = "127.0.0.1:52010".parse().unwrap();
     let c1_addr: SocketAddr = "127.0.0.1:52011".parse().unwrap();
     let c2_addr: SocketAddr = "127.0.0.1:52012".parse().unwrap();
 
-    let mut s = Engine::new(s_priv, false);
+    let mut s = Engine::new(s_priv, false).unwrap();
     s.add_peer(PeerConfig {
         public_key: c1_pub,
         preshared_key: None,
@@ -809,7 +813,7 @@ fn multiple_peers_exchange_data_on_one_engine() {
         persistent_keepalive_secs: None,
     })
     .unwrap();
-    let mut c1 = Engine::new(c1_priv, false);
+    let mut c1 = Engine::new(c1_priv, false).unwrap();
     c1.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -818,7 +822,7 @@ fn multiple_peers_exchange_data_on_one_engine() {
         persistent_keepalive_secs: None,
     })
     .unwrap();
-    let mut c2 = Engine::new(c2_priv, false);
+    let mut c2 = Engine::new(c2_priv, false).unwrap();
     c2.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -994,8 +998,8 @@ fn transport_unknown_receiver_and_previous_session_decrypt() {
 
 #[test]
 fn queue_overflow_drops_oldest_and_session_limits() {
-    let s_pub = public_key(&random_key());
-    let mut e = Engine::new(random_key(), false);
+    let s_pub = public_key(&random_key().unwrap());
+    let mut e = Engine::new(random_key().unwrap(), false).unwrap();
     e.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -1015,8 +1019,8 @@ fn queue_overflow_drops_oldest_and_session_limits() {
     assert_eq!(e.stats().dropped, 76);
 
     // Session payload/counter limits.
-    let ka = random_key();
-    let kb = random_key();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
     let mut a = Session::new(1, 2, ka, kb, 0, true);
     let mut b = Session::new(2, 1, kb, ka, 0, false);
     let too_big = vec![0x55u8; 65_520];
@@ -1035,7 +1039,7 @@ fn queue_overflow_drops_oldest_and_session_limits() {
 
 #[test]
 fn combined_psk_cookie_and_persistent_keepalive() {
-    let psk = random_key();
+    let psk = random_key().unwrap();
     let mut p = Pair::new_custom(
         true,
         Some(psk),
@@ -1069,7 +1073,7 @@ fn runtime_start_error_paths() {
     let holder = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = holder.local_addr().unwrap();
     let cfg = RuntimeConfig {
-        private_key: random_key(),
+        private_key: random_key().unwrap(),
         listen: addr,
         tun_name: "wgtest0".to_string(),
         peers: Vec::new(),
@@ -1089,7 +1093,7 @@ fn runtime_start_error_paths() {
 
     // Invalid TUN name fails during runtime setup.
     let cfg = RuntimeConfig {
-        private_key: random_key(),
+        private_key: random_key().unwrap(),
         listen: "127.0.0.1:0".parse().unwrap(),
         tun_name: "this_tun_name_is_too_long".to_string(),
         peers: Vec::new(),
@@ -1108,7 +1112,7 @@ fn runtime_start_error_paths() {
     assert!(!err.is_empty());
 
     // Peer config validation.
-    let key = random_key();
+    let key = random_key().unwrap();
     assert!(parse_runtime_peer(key, None, None, &[], None).is_err());
     assert!(parse_runtime_peer(key, None, None, &["bad-cidr".to_string()], None).is_err());
     let peer: RuntimePeer = parse_runtime_peer(

@@ -1,8 +1,8 @@
 use core_rs::crypto::{public_key, random_key, Key32};
 use core_rs::engine::{Action, Engine, PeerConfig};
 use core_rs::handshake::{
-    create_cookie_reply, create_initiation, create_response, process_initiation, process_response,
-    verify_mac2,
+    create_initiation, create_response, process_initiation, process_response,
+    try_create_cookie_reply, verify_mac2,
 };
 use core_rs::ipnet::AllowedIp;
 use core_rs::session::{Session, TransportError};
@@ -45,11 +45,15 @@ fn stress_handshake_500_random_sessions() {
     let mut rng = XorShift::new(0x1234_5678_9abc_def0);
     let rounds = if cfg!(debug_assertions) { 120 } else { 500 };
     for i in 0..rounds {
-        let i_priv = random_key();
-        let r_priv = random_key();
+        let i_priv = random_key().unwrap();
+        let r_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
         let r_pub = public_key(&r_priv);
-        let psk = if i % 3 == 0 { [0u8; 32] } else { random_key() };
+        let psk = if i % 3 == 0 {
+            [0u8; 32]
+        } else {
+            random_key().unwrap()
+        };
         let mut ts = [0u8; 12];
         let t = (i as u64) + 1;
         ts[4..12].copy_from_slice(&t.to_be_bytes());
@@ -106,8 +110,8 @@ fn stress_handshake_500_random_sessions() {
 
 #[test]
 fn stress_transport_5000_packets_reordered_and_replayed() {
-    let key_a = random_key();
-    let key_b = random_key();
+    let key_a = random_key().unwrap();
+    let key_b = random_key().unwrap();
     let mut a = Session::new(1, 2, key_a, key_b, 0, true);
     let mut b = Session::new(2, 1, key_b, key_a, 0, false);
     let mut rng = XorShift::new(0x0f0e_0d0c_0b0a_0908);
@@ -158,8 +162,8 @@ fn stress_transport_tamper_and_random_ciphertext() {
     let mut rng = XorShift::new(0xdead_beef_cafe_babe);
     let mut total_tamper = 0usize;
     for _ in 0..50 {
-        let key_a = random_key();
-        let key_b = random_key();
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
         let mut a = Session::new(1, 2, key_a, key_b, 0, true);
         let mut b = Session::new(2, 1, key_b, key_a, 0, false);
         let payload = vec![0x5Au8; 64];
@@ -185,14 +189,14 @@ fn stress_transport_tamper_and_random_ciphertext() {
 
 #[test]
 fn stress_engine_burst_bidirectional_1000_packets() {
-    let c_priv = random_key();
-    let s_priv = random_key();
+    let c_priv = random_key().unwrap();
+    let s_priv = random_key().unwrap();
     let c_pub = public_key(&c_priv);
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:54000".parse().unwrap();
     let s_addr: SocketAddr = "127.0.0.1:54001".parse().unwrap();
-    let mut c = Engine::new(c_priv, false);
-    let mut s = Engine::new(s_priv, false);
+    let mut c = Engine::new(c_priv, false).unwrap();
+    let mut s = Engine::new(s_priv, false).unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
@@ -317,11 +321,11 @@ fn stress_engine_burst_bidirectional_1000_packets() {
 fn stress_malformed_and_random_datagrams_do_not_crash_engine() {
     let mut rng = XorShift::new(0xabad_1dea_1234_5678);
     for under_load in [false, true] {
-        let s_priv = random_key();
-        let c_priv = random_key();
+        let s_priv = random_key().unwrap();
+        let c_priv = random_key().unwrap();
         let s_pub = public_key(&s_priv);
         let c_pub = public_key(&c_priv);
-        let mut s = Engine::new(s_priv, under_load);
+        let mut s = Engine::new(s_priv, under_load).unwrap();
         s.add_peer(PeerConfig {
             public_key: c_pub,
             preshared_key: None,
@@ -405,31 +409,31 @@ fn allocate_dummy_index() -> u32 {
 
 #[test]
 fn stress_cookie_reply_roundtrip_many() {
-    let r_priv = random_key();
+    let r_priv = random_key().unwrap();
     let r_pub = public_key(&r_priv);
     let cookie = [0xABu8; 16];
     for i in 0..100 {
         let mut mac1 = [0u8; 16];
         mac1[0] = i as u8;
-        let reply = create_cookie_reply(&r_pub, i, &mac1, &cookie);
+        let reply = try_create_cookie_reply(&r_pub, i, &mac1, &cookie).unwrap();
         let raw = reply.encode();
         let parsed = core_rs::messages::CookieReply::parse(&raw).unwrap();
         let got = core_rs::handshake::decrypt_cookie_reply(&r_pub, &mac1, &parsed).unwrap();
         assert_eq!(got, cookie);
     }
-    let _: Key32 = random_key();
+    let _: Key32 = random_key().unwrap();
 }
 
 #[test]
 fn stress_long_running_rekey_with_packet_loss_and_reordering() {
-    let c_priv = random_key();
-    let s_priv = random_key();
+    let c_priv = random_key().unwrap();
+    let s_priv = random_key().unwrap();
     let c_pub = public_key(&c_priv);
     let s_pub = public_key(&s_priv);
     let c_addr: SocketAddr = "127.0.0.1:56000".parse().unwrap();
     let s_addr: SocketAddr = "127.0.0.1:56001".parse().unwrap();
-    let mut c = Engine::new(c_priv, false);
-    let mut s = Engine::new(s_priv, false);
+    let mut c = Engine::new(c_priv, false).unwrap();
+    let mut s = Engine::new(s_priv, false).unwrap();
     c.add_peer(PeerConfig {
         public_key: s_pub,
         preshared_key: None,
