@@ -203,6 +203,7 @@ impl NetworkGuard {
                     .map_err(|e| format!("write /etc/resolv.conf: {e}"))?;
                 guard.dns_replaced = true;
             }
+            guard.write_state();
         }
 
         if config.redirect_gateway {
@@ -240,12 +241,14 @@ impl NetworkGuard {
                     }
                     ip(&args)?;
                     guard.endpoint_route = Some(route);
+                    guard.write_state();
                 }
             }
 
             let tun_arg = tun.to_string();
             ip(&["route", "replace", "default", "dev", &tun_arg])?;
             guard.redirect_default = true;
+            guard.write_state();
 
             if config.address6.is_some() {
                 let out6 = ip(&["-6", "route", "show", "default"])?;
@@ -280,12 +283,13 @@ impl NetworkGuard {
                         }
                         ip(&args)?;
                         guard.endpoint_route_v6 = Some(route);
+                        guard.write_state();
                     }
                 }
                 ip(&["-6", "route", "replace", "default", "dev", &tun_arg])?;
                 guard.redirect_default_v6 = true;
+                guard.write_state();
             }
-            guard.write_state();
         }
 
         if config.gateway {
@@ -306,6 +310,7 @@ impl NetworkGuard {
                 std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
                     .map_err(|e| format!("enable ip_forward: {e}"))?;
                 guard.forwarding_old = Some(old_fwd);
+                guard.write_state();
             }
 
             let defaults = ip(&["-4", "route", "show", "default"])?;
@@ -349,6 +354,7 @@ impl NetworkGuard {
                     std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1")
                         .map_err(|e| format!("enable ipv6 forwarding: {e}"))?;
                     guard.forwarding_v6_old = Some(old_fwd6);
+                    guard.write_state();
                 }
                 let out6 = ip(&["-6", "route", "show", "default"])?;
                 if let Some(egress6) = out6
@@ -362,11 +368,11 @@ impl NetworkGuard {
                 }
             }
             let _ = run_cmd("nft", &["delete", "table", "ip6", &table6]);
+            let has_v6_table = script.contains(&format!("table ip6 {table6}"));
             run_nft_stdin(&script)?;
             guard.nft_table = true;
-            if config.address6.is_some() {
-                guard.nft_table_v6 = true;
-            }
+            guard.nft_table_v6 = has_v6_table;
+            guard.write_state();
         }
 
         Ok(guard)
@@ -392,6 +398,24 @@ impl NetworkGuard {
             "route6={}\n",
             self.endpoint_route_v6.clone().unwrap_or_default()
         ));
+        let dns_mode = if self.dns_systemd {
+            "systemd"
+        } else if self.dns_replaced {
+            "resolv"
+        } else {
+            ""
+        };
+        s.push_str(&format!("dns={dns_mode}\n"));
+        s.push_str(&format!(
+            "fwd4={}\n",
+            self.forwarding_old.clone().unwrap_or_default()
+        ));
+        s.push_str(&format!(
+            "fwd6={}\n",
+            self.forwarding_v6_old.clone().unwrap_or_default()
+        ));
+        s.push_str(&format!("nft4={}\n", self.nft_table as u8));
+        s.push_str(&format!("nft6={}\n", self.nft_table_v6 as u8));
         if std::fs::write(&path, s).is_ok() {
             self.state_file = Some(path);
         }
@@ -406,6 +430,11 @@ impl NetworkGuard {
         let mut route4 = String::new();
         let mut orig6 = String::new();
         let mut route6 = String::new();
+        let mut dns_mode = String::new();
+        let mut fwd4 = String::new();
+        let mut fwd6 = String::new();
+        let mut nft4 = false;
+        let mut nft6 = false;
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k {
@@ -413,9 +442,29 @@ impl NetworkGuard {
                     "route4" => route4 = v.to_string(),
                     "orig6" => orig6 = v.to_string(),
                     "route6" => route6 = v.to_string(),
+                    "dns" => dns_mode = v.to_string(),
+                    "fwd4" => fwd4 = v.to_string(),
+                    "fwd6" => fwd6 = v.to_string(),
+                    "nft4" => nft4 = v == "1",
+                    "nft6" => nft6 = v == "1",
                     _ => {}
                 }
             }
+        }
+        if nft4 {
+            let table = self.nft_table_v4();
+            let _ = run_cmd("nft", &["delete", "table", "ip", &table]);
+        }
+        if nft6 {
+            let table = self.nft_table_v6();
+            let _ = run_cmd("nft", &["delete", "table", "ip6", &table]);
+        }
+        let other_gateway = self.other_gateway_tables_present();
+        if !fwd4.is_empty() && !other_gateway {
+            let _ = std::fs::write("/proc/sys/net/ipv4/ip_forward", fwd4);
+        }
+        if !fwd6.is_empty() && !other_gateway {
+            let _ = std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", fwd6);
         }
         if !orig4.is_empty() {
             let toks: Vec<&str> = orig4.split_whitespace().collect();
@@ -434,6 +483,19 @@ impl NetworkGuard {
         }
         if !route6.is_empty() {
             let _ = ip(&["-6", "route", "del", &route6]);
+        }
+        match dns_mode.as_str() {
+            "systemd" => {
+                let _ = run_cmd("resolvectl", &["revert", &self.tun]);
+            }
+            "resolv" => {
+                let backup = self.resolv_backup_path();
+                if std::path::Path::new(&backup).exists() {
+                    let _ = std::fs::copy(&backup, "/etc/resolv.conf");
+                    let _ = std::fs::remove_file(&backup);
+                }
+            }
+            _ => {}
         }
         let _ = std::fs::remove_file(&path);
     }

@@ -127,10 +127,15 @@ for client in c rust; do
         ok=0
       fi
 
-      # 2. Client default route must point to wg0.
+      # 2. Client default routes must point to wg0 (IPv4, and IPv6 with --address6).
       if ! "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
           'ip -4 route show default | grep -q "dev wg0"'; then
-        echo "[FAIL] $combo: client default route does not use wg0"
+        echo "[FAIL] $combo: client IPv4 default route does not use wg0"
+        ok=0
+      fi
+      if ! "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+          'ip -6 route show default | grep -q "dev wg0"'; then
+        echo "[FAIL] $combo: client IPv6 default route does not use wg0"
         ok=0
       fi
 
