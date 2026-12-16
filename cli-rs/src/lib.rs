@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Public `Role` enum.
 pub enum Role {
+    /// Client role (initiates outbound endpoint connections).
     Client,
+    /// Server role (listens for peer connections).
     Server,
 }
 
@@ -618,10 +621,12 @@ pub struct RestServer {
 }
 
 impl RestServer {
+    /// Start the REST server and return a handle for shutdown.
     pub fn start(
         addr: &str,
         analytics: AnalyticsHandle,
         token: Option<String>,
+        allow_non_loopback: bool,
     ) -> Result<Self, String> {
         if token.as_deref().is_none_or(|t| t.is_empty()) {
             return Err(
@@ -674,6 +679,7 @@ impl RestServer {
         }
     }
 
+    /// Return the bound local address of the server.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
@@ -733,6 +739,7 @@ fn serve_rest(
     let _ = ready.send(Ok(()));
     let listener_fd = listener.as_raw_fd();
     let mut pending: Vec<PendingConn> = Vec::new();
+    let mut rate_limits: HashMap<IpAddr, (Instant, u32)> = HashMap::new();
     let mut chunk = [0u8; 1024];
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = Vec::with_capacity(1 + pending.len());
@@ -876,6 +883,7 @@ fn read_token_file(path: &str) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(token))
 }
 
+/// Run the Rust client or server CLI in all-in-one single-peer mode.
 pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     let mut opts = parse_args(args)?;
     if opts.help {
@@ -1288,12 +1296,14 @@ pub fn keygen_b64() -> Result<(String, String), String> {
     ))
 }
 
+/// Derive a base64 public key from a base64 private key.
 pub fn public_from_private(private_b64: &str) -> Result<String, String> {
     let k = parse_key_base64(private_b64)?;
     Ok(core_rs::encode_key_base64(&core_rs::public_key(&k)))
 }
 
 // Keep the Engine re-export referenced so downstream doc/tests can find it.
+/// Compatibility helper exposing the core Engine type.
 pub fn core_engine_type_available() -> bool {
     std::any::type_name::<Engine>().contains("Engine")
 }
@@ -1465,6 +1475,7 @@ mod tests {
             "127.0.0.1:0",
             sample_analytics(),
             Some("secret".to_string()),
+            false,
         )
         .unwrap();
         let addr = server.local_addr();
@@ -1514,6 +1525,7 @@ mod tests {
             "127.0.0.1:0",
             sample_analytics(),
             Some("secret".to_string()),
+            false,
         )
         .unwrap();
         let addr = server.local_addr();

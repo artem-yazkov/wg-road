@@ -1,0 +1,12 @@
+pid=4242
+starttime=123456
+tun=wg0
+orig4=default via 192.0.2.1 dev eth0
+fallback4=default via 192.0.2.1 dev eth0
+route4=198.51.100.1/32
+route4_attrs=v6=0;dst=198.51.100.1;prefix=32;via=192.0.2.1;dev=eth0;table=;metric=;src=;proto=;scope=
+dns=resolv
+dns_server=1.1.1.1
+nft4=1
+redirect4=1
+order=7

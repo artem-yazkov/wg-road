@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 core-rs = { path = "../../core-rs" }
+cli-rs = { path = "../../cli-rs" }
 
 [[bin]]
 name = "parse_datagram"
@@ -38,5 +39,35 @@ doc = false
 [[bin]]
 name = "engine_datagram"
 path = "fuzz_targets/engine_datagram.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "network_state"
+path = "fuzz_targets/network_state.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "uapi_set"
+path = "fuzz_targets/uapi_set.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rest_request"
+path = "fuzz_targets/rest_request.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "cli_args"
+path = "fuzz_targets/cli_args.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ffi_config"
+path = "fuzz_targets/ffi_config.rs"
 test = false
 doc = false

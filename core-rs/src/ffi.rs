@@ -57,38 +57,67 @@ unsafe fn cstr_optional(p: *const c_char, name: &str) -> Result<Option<String>, 
 }
 
 #[repr(C)]
+/// C ABI single-peer tunnel configuration (see `wg.h`).
 pub struct WgConfig {
+    /// Local Curve25519 private key (zeroized on drop).
     pub private_key: *const c_char,
+    /// UDP listen address (string).
     pub listen_addr: *const c_char,
+    /// TUN interface name.
     pub tun_name: *const c_char,
+    /// Remote peer static public key (base64 string).
     pub peer_public_key: *const c_char,
+    /// Optional pre-shared symmetric key.
     pub preshared_key: *const c_char,
+    /// Optional remote UDP endpoint.
     pub endpoint: *const c_char,
+    /// Allowed IP prefixes routed to this peer.
     pub allowed_ips: *const c_char,
+    /// Persistent keepalive interval in seconds (0/None disables).
     pub persistent_keepalive_secs: u16,
+    /// Always require valid MAC2 cookie replies.
     pub under_load: c_int,
+    /// Optional IPv4 CIDR assigned to the TUN interface.
     pub address: *const c_char,
+    /// Optional TUN MTU.
     pub mtu: u16,
+    /// Redirect the IPv4 (and optional IPv6) default route through the tunnel.
     pub redirect_gateway: c_int,
+    /// Enable IP forwarding and NAT to the egress interface.
     pub gateway: c_int,
+    /// Number of protocol worker shards.
     pub workers: u32,
+    /// Optional IPv6 TUN address.
     pub address6: *const c_char,
+    /// Optional DNS resolver configured while running.
     pub dns: *const c_char,
+    /// Automatically enable cookie replies under handshake load.
     pub auto_under_load: c_int,
+    /// Optional UAPI Unix socket path.
     pub uapi_path: *const c_char,
 }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
+/// C ABI runtime statistics (see `wg.h`).
 pub struct WgStats {
+    /// Transmitted packets.
     pub tx_packets: u64,
+    /// Received packets.
     pub rx_packets: u64,
+    /// Transmitted bytes.
     pub tx_bytes: u64,
+    /// Received bytes.
     pub rx_bytes: u64,
+    /// Completed handshakes.
     pub handshakes: u64,
+    /// Completed rekeys.
     pub rekeys: u64,
+    /// Cookie replies sent.
     pub cookies_sent: u64,
+    /// Dropped packets.
     pub dropped: u64,
+    /// Packets currently queued waiting for a session.
     pub queued: u64,
 }
 
@@ -115,16 +144,19 @@ struct WgCtxInner {
     last_analytics: AnalyticsSnapshot,
 }
 
+/// Opaque C ABI tunnel context.
 pub struct WgCtx {
     inner: Mutex<WgCtxInner>,
 }
 
 #[no_mangle]
+/// Return the C ABI version.
 pub extern "C" fn wg_abi_version() -> u32 {
     1
 }
 
 #[no_mangle]
+/// Return a static library version string.
 pub extern "C" fn wg_version() -> *const c_char {
     // Static NUL-terminated version string derived from Cargo metadata.
     const VERSION: &[u8] = concat!("core-rs ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
@@ -132,6 +164,7 @@ pub extern "C" fn wg_version() -> *const c_char {
 }
 
 #[no_mangle]
+/// Return the thread-local last error message.
 pub extern "C" fn wg_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
@@ -387,7 +420,9 @@ pub unsafe extern "C" fn wg_ctx_free(ctx: *mut WgCtx) {
         Err(poisoned) => poisoned.into_inner(),
     };
     if let Some(mut rt) = inner.runtime.take() {
-        let _ = rt.stop();
+        if let Err(e) = rt.stop() {
+            set_last_error(format!("stop runtime: {e}"));
+        }
     }
 }
 

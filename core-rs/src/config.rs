@@ -14,21 +14,39 @@ use std::os::unix::fs::PermissionsExt;
 use zeroize::Zeroize;
 
 #[derive(Clone)]
+/// Parsed configuration-file values before runtime construction.
 pub struct ParsedConfig {
+    /// Local Curve25519 private key (zeroized on drop).
     pub private_key: Option<Key32>,
+    /// UDP listen address.
     pub listen: Option<SocketAddr>,
+    /// TUN interface name.
     pub tun_name: Option<String>,
+    /// Optional IPv4 CIDR assigned to the TUN interface.
     pub address: Option<String>,
+    /// Optional IPv6 TUN address.
     pub address6: Option<String>,
+    /// Optional TUN MTU.
     pub mtu: Option<u16>,
+    /// Optional DNS resolver configured while running.
     pub dns: Option<std::net::IpAddr>,
+    /// Always require valid MAC2 cookie replies.
     pub under_load: bool,
+    /// Automatically enable cookie replies under handshake load.
     pub auto_under_load: bool,
+    /// Optional UAPI Unix socket path.
     pub uapi_path: Option<String>,
+    /// Redirect the IPv4 (and optional IPv6) default route through the tunnel.
     pub redirect_gateway: bool,
+    /// Enable IP forwarding and NAT to the egress interface.
     pub gateway: bool,
+    /// Optional REST listen address.
     pub rest: Option<String>,
+    /// Number of protocol worker shards.
     pub workers: Option<usize>,
+    /// Preferred link/address/route network backend.
+    pub network_backend: NetworkBackendKind,
+    /// Configured peers.
     pub peers: Vec<RuntimePeer>,
 }
 
@@ -117,6 +135,7 @@ enum Section {
     Peer,
 }
 
+/// Parse a multi-peer WireGuard-style INI configuration string (resolving DNS endpoints).
 pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
     parse_config_str_inner(text, true)
 }
@@ -324,6 +343,7 @@ impl Drop for ParsedConfig {
     }
 }
 
+/// Read and parse a permission-checked configuration file.
 pub fn parse_config_file(path: &str) -> Result<ParsedConfig, String> {
     #[cfg(unix)]
     {
@@ -345,6 +365,7 @@ pub fn parse_config_file(path: &str) -> Result<ParsedConfig, String> {
 }
 
 impl ParsedConfig {
+    /// Convert the parsed configuration into runtime configuration and optional REST address.
     pub fn into_runtime_config(mut self) -> Result<(RuntimeConfig, Option<String>), String> {
         let private_key = self
             .private_key

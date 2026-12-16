@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Idle timeout before a tracked TCP connection is closed.
 pub const TCP_IDLE_TIMEOUT_MS: u64 = 120_000;
 /// Upper bound on tracked TCP flows per peer to keep SYN floods bounded.
 pub const MAX_TRACKED_FLOWS_PER_PEER: usize = 262_144;
@@ -18,19 +19,30 @@ pub const MAX_TRACKED_FLOWS_PER_SHARD: usize = 524_288;
 const MIN_FLOOD_CLEANUP_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Per-peer traffic/handshake counters.
 pub struct TrafficStats {
+    /// Transmitted packets.
     pub tx_packets: u64,
+    /// Transmitted bytes.
     pub tx_bytes: u64,
+    /// Received packets.
     pub rx_packets: u64,
+    /// Received bytes.
     pub rx_bytes: u64,
+    /// Completed handshakes.
     pub handshakes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Aggregate TCP connection statistics.
 pub struct TcpStats {
+    /// TCP connections opened.
     pub opened: u64,
+    /// TCP connections closed.
     pub closed: u64,
+    /// Currently active tracked TCP connections.
     pub active: u64,
+    /// TCP handshakes that failed or were reset.
     pub failed: u64,
 }
 
@@ -61,6 +73,7 @@ struct Flow {
 }
 
 #[derive(Clone, Debug)]
+/// Parsed TCP packet metadata for analytics.
 pub struct TcpPacket {
     src: Endpoint,
     dst: Endpoint,
@@ -209,6 +222,7 @@ impl Default for TcpTracker {
 }
 
 impl TcpTracker {
+    /// Implements `new`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -223,10 +237,12 @@ impl TcpTracker {
         }
     }
 
+    /// Implements `stats`.
     pub fn stats(&self) -> TcpStats {
         self.stats
     }
 
+    /// Implements `active_flows`.
     pub fn active_flows(&self) -> usize {
         self.flows.len()
     }
@@ -366,19 +382,28 @@ impl TcpTracker {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// TCP and traffic statistics for a peer.
 pub struct PeerTcpStats {
+    /// Owning peer index, or None for packets not associated with a peer.
     pub peer: usize,
+    /// Peer Curve25519 public key.
     pub public_key: String,
+    /// Public API item `tcp`.
     pub tcp: TcpStats,
+    /// Public API item `traffic`.
     pub traffic: TrafficStats,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Serializable analytics snapshot.
 pub struct AnalyticsSnapshot {
+    /// Public API item `tcp`.
     pub tcp: TcpStats,
+    /// Configured peers.
     pub peers: Vec<PeerTcpStats>,
 }
 
+/// Single-shard TCP/traffic analytics tracker.
 pub struct Analytics {
     peer_keys: Vec<String>,
     stats: Vec<TcpStats>,
@@ -402,6 +427,7 @@ fn merge_delta(dst: &mut TcpStats, before: &TcpStats, after: &TcpStats) {
 }
 
 impl Analytics {
+    /// Implements `new`.
     pub fn new(peer_keys: Vec<String>) -> Self {
         let n = peer_keys.len();
         Self {
@@ -413,16 +439,19 @@ impl Analytics {
         }
     }
 
+    /// Implements `peer_count`.
     pub fn peer_count(&self) -> usize {
         self.peer_keys.len()
     }
 
+    /// Implements `push_peer_key`.
     pub fn push_peer_key(&mut self, key: String) {
         self.peer_keys.push(key);
         self.stats.push(TcpStats::default());
         self.traffic.push(TrafficStats::default());
     }
 
+    /// Implements `record_tx`.
     pub fn record_tx(&mut self, peer: usize, bytes: usize) {
         if let Some(t) = self.traffic.get_mut(peer) {
             t.tx_packets += 1;
@@ -430,6 +459,7 @@ impl Analytics {
         }
     }
 
+    /// Implements `record_rx`.
     pub fn record_rx(&mut self, peer: usize, bytes: usize) {
         if let Some(t) = self.traffic.get_mut(peer) {
             t.rx_packets += 1;
@@ -437,12 +467,14 @@ impl Analytics {
         }
     }
 
+    /// Implements `set_peer_handshakes`.
     pub fn set_peer_handshakes(&mut self, peer: usize, handshakes: u64) {
         if let Some(t) = self.traffic.get_mut(peer) {
             t.handshakes = handshakes;
         }
     }
 
+    /// Implements `totals`.
     pub fn totals(&self) -> TcpStats {
         self.total
     }
@@ -504,6 +536,7 @@ impl Analytics {
         }
     }
 
+    /// Implements `peer_stats`.
     pub fn peer_stats(&self, peer: usize) -> Option<PeerTcpStats> {
         let tcp = *self.stats.get(peer)?;
         Some(PeerTcpStats {
@@ -514,6 +547,7 @@ impl Analytics {
         })
     }
 
+    /// Implements `snapshot_range`.
     pub fn snapshot_range(&self, offset: usize, limit: usize) -> AnalyticsSnapshot {
         let n = self.stats.len();
         let start = offset.min(n);
@@ -533,10 +567,12 @@ impl Analytics {
         }
     }
 
+    /// Implements `snapshot`.
     pub fn snapshot(&self) -> AnalyticsSnapshot {
         self.snapshot_range(0, self.peer_count())
     }
 
+    /// Implements `json_page`.
     pub fn json_page(&self, offset: usize, limit: usize, peer_filter: Option<usize>) -> String {
         let total_peers = self.peer_count();
         if let Some(peer) = peer_filter {
@@ -585,6 +621,7 @@ impl Default for AnalyticsShard {
 }
 
 impl AnalyticsShard {
+    /// Implements `new`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -597,6 +634,7 @@ impl AnalyticsShard {
         }
     }
 
+    /// Implements `totals`.
     pub fn totals(&self) -> TcpStats {
         self.total
     }
@@ -682,18 +720,21 @@ impl AnalyticsShard {
         }
     }
 
+    /// Implements `record_tx`.
     pub fn record_tx(&mut self, peer: usize, bytes: usize) {
         let t = self.traffic.entry(peer).or_default();
         t.tx_packets += 1;
         t.tx_bytes += bytes as u64;
     }
 
+    /// Implements `record_rx`.
     pub fn record_rx(&mut self, peer: usize, bytes: usize) {
         let t = self.traffic.entry(peer).or_default();
         t.rx_packets += 1;
         t.rx_bytes += bytes as u64;
     }
 
+    /// Implements `set_peer_handshakes`.
     pub fn set_peer_handshakes(&mut self, peer: usize, handshakes: u64) {
         if handshakes == 0 {
             if let Some(t) = self.traffic.get_mut(&peer) {
@@ -707,6 +748,7 @@ impl AnalyticsShard {
         }
     }
 
+    /// Implements `peer_stats`.
     pub fn peer_stats(&self, peer: usize, public_key: String) -> PeerTcpStats {
         PeerTcpStats {
             peer,
@@ -728,6 +770,7 @@ impl AnalyticsShard {
         }
     }
 
+    /// Implements `set_peer_traffic`.
     pub fn set_peer_traffic(&mut self, peer: usize, traffic: TrafficStats) {
         if traffic == TrafficStats::default() {
             self.traffic.remove(&peer);
@@ -791,6 +834,7 @@ fn tcp_json(t: &TcpStats) -> String {
     )
 }
 
+/// Implements `analytics_json_page`.
 pub fn analytics_json_page(
     snapshot: &AnalyticsSnapshot,
     total_peers: usize,
@@ -824,6 +868,7 @@ pub fn analytics_json_page(
     )
 }
 
+/// Implements `prometheus_metrics`.
 pub fn prometheus_metrics(totals: &TcpStats, total_peers: usize, peers: &[PeerTcpStats]) -> String {
     let total_handshakes: u64 = peers.iter().map(|p| p.traffic.handshakes).sum();
     format!(
@@ -855,6 +900,7 @@ wg_peer_tcp_active{{peer=\"{}\",public_key=\"{}\"}} {}\n",
         .collect::<String>()
 }
 
+/// Implements `analytics_json`.
 pub fn analytics_json(snapshot: &AnalyticsSnapshot) -> String {
     analytics_json_page(snapshot, snapshot.peers.len(), 0, snapshot.peers.len())
 }
@@ -1229,7 +1275,8 @@ mod tests {
         t.observe(&build(41000, 443, ACK, false, false), 2);
         assert_eq!(t.stats().opened, 1);
         assert_eq!(t.stats().active, 1);
-        // A non-atomic fragment must be ignored.
+        // A malformed non-atomic fragment (M=1 with a payload that is not a
+        // multiple of 8 bytes) is rejected and not observed.
         t.observe(&build(41001, 443, SYN, false, true), 3);
         assert_eq!(t.stats().opened, 1);
         assert_eq!(t.stats().active, 1);

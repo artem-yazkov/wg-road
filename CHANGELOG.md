@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased] - fuzzing, coverage, rustdoc and module split
+
+### Added / changed
+
+- Modularized large modules with explicit interfaces and dedicated test files:
+  `engine/`, `runtime/uapi/`, `runtime/network/` (added `reconcile.rs` and
+  `rollback.rs`), and `runtime/workers/` (`readers.rs`, `shard.rs`,
+  `control.rs`). Public APIs and behavior are preserved.
+- Added libFuzzer targets and seed corpora for `NetworkState::parse`,
+  UAPI `set=1` parsing, REST request parsing, CLI/config parsing and the C ABI
+  config/key helpers (`network_state`, `uapi_set`, `rest_request`, `cli_args`,
+  `ffi_config`); pure parser modules (`uapi/parser.rs`, `network/state.rs`)
+  are shared between production, tests and fuzz entry points.
+- Added deterministic property tests for rollback-journal cleanup invariants
+  and fail-safe/idempotent reconcile transitions across generated states.
+- Added `check-coverage.sh` + CI line-coverage floor (`COVERAGE_MIN_LINES=65`,
+  measured baseline 69.92%) and LCOV artifact upload. CI/unit now verifies
+  rustdoc with `RUSTDOCFLAGS="-D warnings"`.
+- Added rustdoc for public APIs (`#![warn(missing_docs)]` in both library
+  crates), architecture diagrams (`docs/ARCHITECTURE.md`) and ADRs
+  (`docs/adr/0001`..`0004`).
+- Audited best-effort paths: propagate/log state and peer-persistence fsync,
+  temp-file, cleanup, rollback, UAPI socket I/O and FFI stop errors instead of
+  silently discarding them; documented expected cleanup-only ignores.
+
+
 ## [Unreleased] - rtnetlink network backend
 
 ### Added

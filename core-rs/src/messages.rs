@@ -1,34 +1,56 @@
 //! WireGuard wire message formats (protocol v1).
 
+/// WireGuard handshake initiation message type.
 pub const MSG_HANDSHAKE_INIT: u8 = 1;
+/// WireGuard handshake response message type.
 pub const MSG_HANDSHAKE_RESPONSE: u8 = 2;
+/// WireGuard cookie reply message type.
 pub const MSG_COOKIE_REPLY: u8 = 3;
+/// WireGuard transport data message type.
 pub const MSG_TRANSPORT_DATA: u8 = 4;
 
+/// WireGuard handshake initiation length.
 pub const HANDSHAKE_INIT_LEN: usize = 148;
+/// WireGuard handshake response length.
 pub const HANDSHAKE_RESPONSE_LEN: usize = 92;
+/// WireGuard cookie reply length.
 pub const COOKIE_REPLY_LEN: usize = 64;
+/// WireGuard transport header length.
 pub const TRANSPORT_HEADER_LEN: usize = 16;
 
+/// Offset of MAC1 in a handshake initiation.
 pub const MAC1_OFFSET_INIT: usize = 116;
+/// Offset of MAC2 in a handshake initiation.
 pub const MAC2_OFFSET_INIT: usize = 132;
+/// Offset of MAC1 in a handshake response.
 pub const MAC1_OFFSET_RESPONSE: usize = 60;
+/// Offset of MAC2 in a handshake response.
 pub const MAC2_OFFSET_RESPONSE: usize = 76;
 
+/// Maximum outer transport packet size.
 pub const MAX_TRANSPORT_PACKET: usize = 65535;
+/// Maximum inner IP packet size.
 pub const MAX_INNER_PACKET: usize = 65535;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// WireGuard handshake initiation message.
 pub struct HandshakeInit {
+    /// Sender receiver index.
     pub sender_index: u32,
+    /// Ephemeral public key.
     pub ephemeral: [u8; 32],
+    /// Encrypted initiator static key.
     pub encrypted_static: [u8; 48],
+    /// Encrypted timestamp.
     pub encrypted_timestamp: [u8; 28],
+    /// Message authentication code 1.
     pub mac1: [u8; 16],
+    /// Message authentication code 2.
     pub mac2: [u8; 16],
 }
 
 impl HandshakeInit {
+    /// Implements `parse`.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() != HANDSHAKE_INIT_LEN
             || data[0] != MSG_HANDSHAKE_INIT
@@ -56,6 +78,7 @@ impl HandshakeInit {
         })
     }
 
+    /// Implements `encode_without_macs`.
     pub fn encode_without_macs(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HANDSHAKE_INIT_LEN);
         out.push(MSG_HANDSHAKE_INIT);
@@ -68,6 +91,7 @@ impl HandshakeInit {
         out
     }
 
+    /// Implements `encode`.
     pub fn encode(&self, mac1: [u8; 16], mac2: [u8; 16]) -> Vec<u8> {
         let mut out = self.encode_without_macs();
         out.extend_from_slice(&mac1);
@@ -78,16 +102,24 @@ impl HandshakeInit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// WireGuard handshake response message.
 pub struct HandshakeResponse {
+    /// Sender receiver index.
     pub sender_index: u32,
+    /// Receiver session index.
     pub receiver_index: u32,
+    /// Ephemeral public key.
     pub ephemeral: [u8; 32],
+    /// Encrypted empty confirmation payload.
     pub encrypted_nothing: [u8; 16],
+    /// Message authentication code 1.
     pub mac1: [u8; 16],
+    /// Message authentication code 2.
     pub mac2: [u8; 16],
 }
 
 impl HandshakeResponse {
+    /// Implements `parse`.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() != HANDSHAKE_RESPONSE_LEN
             || data[0] != MSG_HANDSHAKE_RESPONSE
@@ -113,6 +145,7 @@ impl HandshakeResponse {
         })
     }
 
+    /// Implements `encode_without_macs`.
     pub fn encode_without_macs(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(HANDSHAKE_RESPONSE_LEN);
         out.push(MSG_HANDSHAKE_RESPONSE);
@@ -125,6 +158,7 @@ impl HandshakeResponse {
         out
     }
 
+    /// Implements `encode`.
     pub fn encode(&self, mac1: [u8; 16], mac2: [u8; 16]) -> Vec<u8> {
         let mut out = self.encode_without_macs();
         out.extend_from_slice(&mac1);
@@ -135,13 +169,18 @@ impl HandshakeResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// WireGuard cookie reply message.
 pub struct CookieReply {
+    /// Receiver session index.
     pub receiver_index: u32,
+    /// XChaCha20-Poly1305 nonce.
     pub nonce: [u8; 24],
+    /// Encrypted cookie payload.
     pub encrypted_cookie: [u8; 32],
 }
 
 impl CookieReply {
+    /// Implements `parse`.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() != COOKIE_REPLY_LEN || data[0] != MSG_COOKIE_REPLY || data[1..4] != [0, 0, 0]
         {
@@ -158,6 +197,7 @@ impl CookieReply {
         })
     }
 
+    /// Implements `encode`.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(COOKIE_REPLY_LEN);
         out.push(MSG_COOKIE_REPLY);
@@ -170,13 +210,18 @@ impl CookieReply {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Borrowed WireGuard transport data message.
 pub struct TransportData<'a> {
+    /// Receiver session index.
     pub receiver_index: u32,
+    /// Transport counter.
     pub counter: u64,
+    /// Transport ciphertext bytes.
     pub encrypted_packet: &'a [u8],
 }
 
 impl<'a> TransportData<'a> {
+    /// Implements `parse`.
     pub fn parse(data: &'a [u8]) -> Option<Self> {
         if data.len() < TRANSPORT_HEADER_LEN + 16 || data[0] != MSG_TRANSPORT_DATA {
             return None;
@@ -191,6 +236,7 @@ impl<'a> TransportData<'a> {
         })
     }
 
+    /// Implements `encode_header`.
     pub fn encode_header(receiver_index: u32, counter: u64, ciphertext: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + ciphertext.len());
         out.push(MSG_TRANSPORT_DATA);
@@ -202,6 +248,7 @@ impl<'a> TransportData<'a> {
     }
 }
 
+/// Implements `message_type`.
 pub fn message_type(data: &[u8]) -> Option<u8> {
     if data.is_empty() {
         None

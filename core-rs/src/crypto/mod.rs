@@ -10,13 +10,19 @@ use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
+/// 32-byte WireGuard key alias.
 pub type Key32 = [u8; 32];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Public `CryptoError` enum.
 pub enum CryptoError {
+    /// Invalid key material.
     InvalidKey,
+    /// `Aead` variant.
     Aead,
+    /// `LowOrderPoint` variant.
     LowOrderPoint,
+    /// OS randomness is unavailable.
     Random,
 }
 
@@ -46,6 +52,7 @@ pub fn mac(key: &[u8], input: &[u8]) -> [u8; 16] {
     out
 }
 
+/// Compute HMAC-BLAKE2s-256.
 pub fn hmac(key: &[u8], input: &[u8]) -> Key32 {
     let mut k = [0u8; 64];
     if key.len() > 64 {
@@ -82,6 +89,7 @@ pub fn kdf1(key: &[u8; 32], input: &[u8]) -> Key32 {
     hmac(&*t, &[0x01])
 }
 
+/// WireGuard KDF2.
 pub fn kdf2(key: &[u8; 32], input: &[u8]) -> (Key32, Key32) {
     let t = Zeroizing::new(hmac(key, input));
     let t1 = Zeroizing::new(hmac(&*t, &[0x01]));
@@ -92,6 +100,7 @@ pub fn kdf2(key: &[u8; 32], input: &[u8]) -> (Key32, Key32) {
     (*t1, t2)
 }
 
+/// WireGuard KDF3.
 pub fn kdf3(key: &[u8; 32], input: &[u8]) -> (Key32, Key32, Key32) {
     let t = Zeroizing::new(hmac(key, input));
     let t1 = Zeroizing::new(hmac(&*t, &[0x01]));
@@ -106,21 +115,25 @@ pub fn kdf3(key: &[u8; 32], input: &[u8]) -> (Key32, Key32, Key32) {
     (*t1, *t2, t3)
 }
 
+/// Fill a buffer using the OS random source, returning an error on failure.
 pub fn try_random_bytes(out: &mut [u8]) -> Result<(), CryptoError> {
     getrandom::getrandom(out).map_err(|_| CryptoError::Random)
 }
 
+/// Generate a random 32-byte key.
 pub fn random_key() -> Result<Key32, CryptoError> {
     let mut k = [0u8; 32];
     try_random_bytes(&mut k)?;
     Ok(k)
 }
 
+/// Derive the X25519 public key for a private key.
 pub fn public_key(private: &Key32) -> Key32 {
     let secret = StaticSecret::from(*private);
     PublicKey::from(&secret).to_bytes()
 }
 
+/// Perform X25519 Diffie-Hellman and reject low-order/all-zero shared secrets.
 pub fn dh(private: &Key32, public: &Key32) -> Result<Key32, CryptoError> {
     let secret = StaticSecret::from(*private);
     let pk = PublicKey::from(*public);
@@ -132,6 +145,7 @@ pub fn dh(private: &Key32, public: &Key32) -> Result<Key32, CryptoError> {
     Ok(bytes)
 }
 
+/// Compare two byte slices in constant time.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -145,6 +159,7 @@ fn nonce12(counter: u64) -> [u8; 12] {
     n
 }
 
+/// Encrypt with ChaCha20-Poly1305 AEAD.
 pub fn aead_encrypt(
     key: &Key32,
     counter: u64,
@@ -164,6 +179,7 @@ pub fn aead_encrypt(
         .map_err(|_| CryptoError::Aead)
 }
 
+/// Decrypt with ChaCha20-Poly1305 AEAD.
 pub fn aead_decrypt(
     key: &Key32,
     counter: u64,
@@ -236,6 +252,7 @@ pub fn xaead_encrypt(
         .map_err(|_| CryptoError::Aead)
 }
 
+/// Decrypt with XChaCha20-Poly1305 AEAD.
 pub fn xaead_decrypt(
     key: &Key32,
     nonce: &[u8; 24],

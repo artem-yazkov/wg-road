@@ -10,16 +10,24 @@ pub const REPLAY_WINDOW_SIZE: u64 = 2048;
 const REPLAY_WORDS: usize = (REPLAY_WINDOW_SIZE as usize) / 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Public `TransportError` enum.
 pub enum TransportError {
+    /// Malformed or invalid packet.
     InvalidPacket,
+    /// Authenticated decryption failed.
     Decrypt,
+    /// Replayed or stale packet/counter.
     Replay,
+    /// Packet counter is older than the replay window.
     TooOld,
+    /// Session message limit exceeded.
     TooManyMessages,
+    /// Packet exceeds protocol size limits.
     TooLarge,
 }
 
 #[derive(Clone)]
+/// Sliding anti-replay window for transport counters.
 pub struct ReplayWindow {
     max: Option<u64>,
     bits: [u64; REPLAY_WORDS],
@@ -32,6 +40,7 @@ impl Default for ReplayWindow {
 }
 
 impl ReplayWindow {
+    /// Create a new session with local/remote indices and directional keys.
     pub fn new() -> Self {
         Self {
             max: None,
@@ -39,6 +48,7 @@ impl ReplayWindow {
         }
     }
 
+    /// Implements `max`.
     pub fn max(&self) -> Option<u64> {
         self.max
     }
@@ -122,20 +132,33 @@ impl ReplayWindow {
     }
 }
 
+/// Transport session state (keys, counters, replay window and timestamps).
 pub struct Session {
+    /// Local session receiver index.
     pub local_index: u32,
+    /// Remote session receiver index.
     pub remote_index: u32,
+    /// Transport send key.
     pub send_key: Key32,
+    /// Transport receive key.
     pub recv_key: Key32,
+    /// Next transport send counter.
     pub send_counter: u64,
+    /// Receive anti-replay window.
     pub replay: ReplayWindow,
+    /// Session creation time in engine milliseconds.
     pub created_ms: u64,
+    /// Whether the local side initiated this session.
     pub is_initiator: bool,
     /// Responder sessions become usable for sending only after key confirmation.
     pub confirmed: bool,
+    /// Packets sent on this session.
     pub send_packets: u64,
+    /// Packets received on this session.
     pub recv_packets: u64,
+    /// Plaintext bytes sent on this session.
     pub send_bytes: u64,
+    /// Plaintext bytes received on this session.
     pub recv_bytes: u64,
 }
 
@@ -147,6 +170,7 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// Create a new session with local/remote indices and directional keys.
     pub fn new(
         local_index: u32,
         remote_index: u32,
@@ -172,10 +196,12 @@ impl Session {
         }
     }
 
+    /// Return session age at the given time.
     pub fn age_ms(&self, now_ms: u64) -> u64 {
         now_ms.saturating_sub(self.created_ms)
     }
 
+    /// Return whether the session has reached its reject-after time.
     pub fn is_expired(&self, now_ms: u64) -> bool {
         self.age_ms(now_ms) >= REJECT_AFTER_TIME_MS
     }

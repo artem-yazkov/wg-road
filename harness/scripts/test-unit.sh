@@ -18,6 +18,13 @@ else
     echo "clippy not installed; skipping clippy check" >&2
 fi
 
+echo "== rustdoc check =="
+if cargo doc --version >/dev/null 2>&1; then
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+else
+    echo "rustdoc not installed; skipping rustdoc check" >&2
+fi
+
 echo "== CLI parity checks =="
 bash harness/scripts/test-cli.sh
 
@@ -38,6 +45,9 @@ cargo test --release -p core-rs --test edge_cases
 
 echo "== core-rs property tests =="
 cargo test --release -p core-rs --test properties
+
+echo "== core-rs data-path allocation test =="
+cargo test --release -p core-rs --test allocation_path
 
 echo "== cli-rs tests =="
 cargo test --release -p cli-rs

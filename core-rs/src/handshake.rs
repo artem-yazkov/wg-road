@@ -10,23 +10,37 @@ use crate::messages::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+/// Noise protocol construction name.
 pub const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+/// WireGuard protocol identifier.
 pub const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
+/// BLAKE2s MAC1 key derivation label.
 pub const LABEL_MAC1: &[u8; 8] = b"mac1----";
+/// BLAKE2s cookie key derivation label.
 pub const LABEL_COOKIE: &[u8; 8] = b"cookie--";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Public `HandshakeError` enum.
 pub enum HandshakeError {
+    /// Malformed or unexpected message.
     InvalidMessage,
+    /// MAC1 authentication failed.
     InvalidMac1,
+    /// MAC2 authentication failed.
     InvalidMac2,
+    /// Invalid key material.
     InvalidKey,
+    /// Authenticated decryption failed.
     Decrypt,
+    /// Replayed or stale packet/counter.
     Replay,
+    /// Operation is invalid for the current handshake state.
     InvalidState,
+    /// OS randomness is unavailable.
     Random,
 }
 
+/// Implements `mac1_key`.
 pub fn mac1_key(local_public: &Key32) -> Key32 {
     let mut buf = [0u8; 40];
     buf[..8].copy_from_slice(LABEL_MAC1);
@@ -34,6 +48,7 @@ pub fn mac1_key(local_public: &Key32) -> Key32 {
     hash(&buf)
 }
 
+/// Implements `cookie_key`.
 pub fn cookie_key(local_public: &Key32) -> Key32 {
     let mut buf = [0u8; 40];
     buf[..8].copy_from_slice(LABEL_COOKIE);
@@ -41,10 +56,12 @@ pub fn cookie_key(local_public: &Key32) -> Key32 {
     hash(&buf)
 }
 
+/// Implements `compute_mac1`.
 pub fn compute_mac1(local_public: &Key32, msg_without_macs: &[u8]) -> [u8; 16] {
     mac(&mac1_key(local_public), msg_without_macs)
 }
 
+/// Implements `verify_mac1`.
 pub fn verify_mac1(local_public: &Key32, data: &[u8], mac_offset: usize) -> bool {
     if data.len() < mac_offset + 16 {
         return false;
@@ -53,10 +70,12 @@ pub fn verify_mac1(local_public: &Key32, data: &[u8], mac_offset: usize) -> bool
     constant_time_eq(&expect, &data[mac_offset..mac_offset + 16])
 }
 
+/// Implements `compute_mac2`.
 pub fn compute_mac2(cookie: &[u8; 16], msg_without_mac2: &[u8]) -> [u8; 16] {
     mac(cookie, msg_without_mac2)
 }
 
+/// Implements `verify_mac2`.
 pub fn verify_mac2(cookie: &[u8; 16], data: &[u8], mac2_offset: usize) -> bool {
     if data.len() < mac2_offset + 16 {
         return false;
@@ -65,11 +84,17 @@ pub fn verify_mac2(cookie: &[u8; 16], data: &[u8], mac2_offset: usize) -> bool {
     constant_time_eq(&expect, &data[mac2_offset..mac2_offset + 16])
 }
 
+/// Pending initiator handshake state.
 pub struct InitiatorState {
+    /// Noise chaining key.
     pub chaining_key: Key32,
+    /// Noise transcript hash.
     pub hash: Key32,
+    /// Initiator ephemeral private key.
     pub ephemeral_private: Key32,
+    /// Sender receiver index.
     pub sender_index: u32,
+    /// Encoded initiation message.
     pub message: Vec<u8>,
 }
 
@@ -81,12 +106,19 @@ impl Drop for InitiatorState {
     }
 }
 
+/// Processed responder handshake state awaiting a response/confirmation.
 pub struct ResponderState {
+    /// Noise chaining key.
     pub chaining_key: Key32,
+    /// Noise transcript hash.
     pub hash: Key32,
+    /// Initiator ephemeral public key.
     pub initiator_ephemeral: Key32,
+    /// Initiator static public key.
     pub initiator_static: Key32,
+    /// TAI64N timestamp.
     pub timestamp: [u8; 12],
+    /// Sender receiver index.
     pub sender_index: u32,
 }
 
@@ -97,11 +129,17 @@ impl Drop for ResponderState {
     }
 }
 
+/// Negotiated transport session keys and indices.
 pub struct SessionKeys {
+    /// Local session receiver index.
     pub local_index: u32,
+    /// Remote session receiver index.
     pub remote_index: u32,
+    /// Transport send key.
     pub send_key: Key32,
+    /// Transport receive key.
     pub recv_key: Key32,
+    /// Whether the local side initiated this session.
     pub is_initiator: bool,
 }
 

@@ -5,12 +5,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// IPv4 or IPv6 network prefix used for WireGuard AllowedIPs.
 pub struct AllowedIp {
+    /// IP address of the prefix.
     pub addr: IpAddr,
+    /// Prefix length in bits.
     pub prefix: u8,
 }
 
 impl AllowedIp {
+    /// Create/validate an IP prefix.
     pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, String> {
         let max = match addr {
             IpAddr::V4(_) => 32,
@@ -22,6 +26,7 @@ impl AllowedIp {
         Ok(Self { addr, prefix })
     }
 
+    /// Parse an IPv4/IPv6 CIDR or address.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
         let (ip_str, prefix) = match s.split_once('/') {
@@ -39,6 +44,7 @@ impl AllowedIp {
         Self::new(addr, prefix)
     }
 
+    /// Return whether an IP address falls within this prefix.
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -227,6 +233,7 @@ impl Default for RouteTable {
 }
 
 impl RouteTable {
+    /// Create/validate an IP prefix.
     pub fn new() -> Self {
         Self {
             v4: Trie::new(),
@@ -234,6 +241,7 @@ impl RouteTable {
         }
     }
 
+    /// Insert a prefix-to-peer mapping in the LPM route table.
     pub fn insert(&mut self, net: &AllowedIp, peer: usize) {
         match net.addr {
             IpAddr::V4(a) => self.v4.insert(&a.octets(), net.prefix, peer),
@@ -241,6 +249,7 @@ impl RouteTable {
         }
     }
 
+    /// Remove a prefix mapping owned by the given peer.
     pub fn remove(&mut self, net: &AllowedIp, peer: usize) {
         match net.addr {
             IpAddr::V4(a) => self.v4.remove(&a.octets(), net.prefix, peer),
@@ -248,6 +257,7 @@ impl RouteTable {
         }
     }
 
+    /// Parse and insert a CIDR mapping.
     pub fn insert_cidr(&mut self, cidr: &str, peer: usize) -> Result<(), String> {
         let net = AllowedIp::parse(cidr)?;
         self.insert(&net, peer);
@@ -262,6 +272,7 @@ impl RouteTable {
         }
     }
 
+    /// Find the peer owning the longest matching prefix for an IP.
     pub fn lookup(&self, ip: IpAddr) -> Option<usize> {
         match ip {
             IpAddr::V4(a) => self.v4.lookup(&a.octets(), 32),
@@ -270,10 +281,12 @@ impl RouteTable {
     }
 }
 
+/// Return the default IPv4 address.
 pub fn default_v4() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
 }
 
+/// Return the default IPv6 address.
 pub fn default_v6() -> Ipv6Addr {
     Ipv6Addr::UNSPECIFIED
 }

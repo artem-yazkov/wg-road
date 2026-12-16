@@ -9,3 +9,7 @@ harness/fuzz/artifacts/
 
 # Local logs
 *.log
+
+# Local benchmark outputs
+bench-results/
+lcov.info

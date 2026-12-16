@@ -20,11 +20,17 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
 #[derive(Clone)]
+/// Runtime peer configuration (keys, endpoint, routes, keepalive).
 pub struct RuntimePeer {
+    /// Peer Curve25519 public key.
     pub public_key: Key32,
+    /// Optional pre-shared symmetric key.
     pub preshared_key: Option<Key32>,
+    /// Optional remote UDP endpoint.
     pub endpoint: Option<SocketAddr>,
+    /// Allowed IP prefixes routed to this peer.
     pub allowed_ips: Vec<AllowedIp>,
+    /// Persistent keepalive interval in seconds (0/None disables).
     pub persistent_keepalive_secs: Option<u16>,
 }
 
@@ -279,6 +285,7 @@ struct RuntimeCounters {
 type RuntimeCountersSlot = Arc<Mutex<Option<RuntimeCounters>>>;
 
 #[derive(Clone)]
+/// Thread-safe analytics facade used by the runtime and REST server.
 pub struct AnalyticsHandle {
     registry: Arc<RwLock<Vec<Option<String>>>>,
     shards: Arc<Vec<Arc<Mutex<AnalyticsShard>>>>,
@@ -287,6 +294,7 @@ pub struct AnalyticsHandle {
 }
 
 impl AnalyticsHandle {
+    /// Create an analytics handle with a peer-key registry and sharded trackers.
     pub fn new(workers: usize, peer_keys: Vec<String>) -> Self {
         let worker_count = workers.max(1);
         let shards = (0..worker_count)
@@ -300,6 +308,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Create an analytics handle from an existing single-shard Analytics instance.
     pub fn from_analytics(analytics: Analytics) -> Self {
         let (keys, shard) = analytics.into_shard_parts();
         Self {
@@ -310,6 +319,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Return cloned handles to the per-worker analytics shards.
     pub fn shard_handles(&self) -> Vec<Arc<Mutex<AnalyticsShard>>> {
         self.shards.as_ref().clone()
     }
@@ -322,6 +332,7 @@ impl AnalyticsHandle {
         &self.shards[peer % self.shard_count()]
     }
 
+    /// Bind shared runtime drop/cookie counters for Prometheus export.
     pub fn bind_runtime_counters(
         &self,
         queue_drops: Arc<AtomicU64>,
@@ -337,14 +348,17 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Set runtime readiness state.
     pub fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
     }
 
+    /// Return whether the runtime is ready.
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
 
+    /// Return the shared readiness flag.
     pub fn ready_flag(&self) -> Arc<AtomicBool> {
         self.ready.clone()
     }
@@ -363,6 +377,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Advance TTL/idle timers for all analytics shards.
     pub fn tick(&self, now_ms: u64) {
         for shard in self.shards.iter() {
             if let Ok(mut a) = shard.lock() {
@@ -371,6 +386,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Return aggregated TCP statistics across shards.
     pub fn totals(&self) -> crate::tcp::TcpStats {
         let mut total = crate::tcp::TcpStats::default();
         for s in self.shards.iter() {
@@ -385,6 +401,7 @@ impl AnalyticsHandle {
         total
     }
 
+    /// Return the number of registered peers.
     pub fn peer_count(&self) -> usize {
         self.registry
             .read()
@@ -428,6 +445,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Capture a full analytics snapshot (TCP totals and all peers).
     pub fn snapshot(&self) -> AnalyticsSnapshot {
         let (_, selected) = self.selected_peers(0, usize::MAX / 2);
         let peers = selected
@@ -455,6 +473,7 @@ impl AnalyticsHandle {
         )
     }
 
+    /// Serialize a paginated analytics JSON response.
     pub fn json_page(&self, offset: usize, limit: usize, peer_filter: Option<usize>) -> String {
         let total_peers = self.peer_count();
         if let Some(peer) = peer_filter {
@@ -480,6 +499,7 @@ impl AnalyticsHandle {
         crate::tcp::analytics_json_page(&snap, total_peers, offset, limit)
     }
 
+    /// Render Prometheus exposition text for TCP/peer/runtime metrics.
     pub fn prometheus(&self) -> String {
         let snap = self.snapshot();
         let mut out = crate::tcp::prometheus_metrics(&snap.tcp, snap.peers.len(), &snap.peers);
@@ -499,6 +519,7 @@ impl AnalyticsHandle {
         out
     }
 
+    /// Append a peer key to the analytics registry.
     pub fn add_peer_key(&self, key: String) {
         if let Ok(mut reg) = self.registry.write() {
             reg.push(Some(key));
@@ -517,6 +538,7 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Remove a peer slot and its analytics state.
     pub fn remove_peer_key(&self, peer: usize) {
         let existed = self
             .registry
@@ -533,6 +555,7 @@ impl AnalyticsHandle {
 }
 
 // Helper used by tests / diagnostics to build a peer from strings.
+/// Build a RuntimePeer from parsed key/endpoint/CIDR fields.
 pub fn parse_runtime_peer(
     public_key: Key32,
     preshared_key: Option<Key32>,
@@ -556,8 +579,22 @@ pub fn parse_runtime_peer(
     })
 }
 
+/// Return the default persistent keepalive setting (disabled).
 pub fn default_keepalive(_: Option<u16>) -> Option<u16> {
     None
 }
 
+/// Exported keepalive interval compatibility constant.
 pub const _KEEPALIVE_MS: u64 = KEEPALIVE_MS;
+
+/// Unstable fuzz/test entry point for the network state parser.
+#[doc(hidden)]
+pub fn fuzz_network_state_parse(text: &str) {
+    network::fuzz_parse_state(text);
+}
+
+/// Unstable fuzz/test entry point for the UAPI `set=1` parser.
+#[doc(hidden)]
+pub fn fuzz_uapi_set_lines(lines: &[String]) {
+    let _ = uapi::parse_set_lines(lines);
+}

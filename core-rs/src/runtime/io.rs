@@ -119,6 +119,7 @@ pub(super) fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
             &one as *const _ as *const _,
             std::mem::size_of_val(&one) as _,
         );
+        // Optional socket-buffer tuning; kernel defaults apply if rejected.
         let bufsize: libc::c_int = 4 * 1024 * 1024;
         let _ = libc::setsockopt(
             fd,

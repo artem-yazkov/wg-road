@@ -8,8 +8,11 @@ A Linux userspace implementation of the WireGuard protocol in Rust, with:
 - a sharded, multi-threaded runtime with TUN multiqueue, `SO_REUSEPORT`,
   `recvmmsg`/`sendmmsg`, bounded queues and cookie/mac2 pre-check gate;
 - transparent gateway support (IPv4, IPv6 with `--address6`, NAT, DNS,
-  cleanup and crash-state reconciliation);
-- WireGuard-compatible UAPI Unix socket with dynamic peers;
+  transactional cleanup and crash-state reconciliation) with a synchronous
+  rtnetlink backend for link/address/route (CLI `ip` fallback/selection);
+- WireGuard-compatible UAPI Unix socket with dynamic peers, runtime
+  private-key/listen-port/fwmark updates and `wg-quick` interface mode
+  (`wg-road <interface>`);
 - per-peer TCP analytics, traffic counters and Prometheus metrics over REST;
 - conformance, gateway, kernel interop, stress, fuzz, load and benchmark
   suites, Debian/RPM packaging, static musl builds, systemd units and Docker.
@@ -19,10 +22,12 @@ This is a userspace implementation only; it does not contain a kernel module.
 ## Contents
 
 - [Project layout](#project-layout)
+- [Architecture and ADRs](#architecture-and-adrs)
 - [Building locally](#building-locally)
 - [Quick usage](#quick-usage)
 - [Configuration and interfaces](#configuration-and-interfaces)
   - [CLI utilities](#cli-utilities)
+  - [wg-quick interface mode](#wg-quick-interface-mode)
   - [Multi-peer config file](#multi-peer-config-file)
   - [C API](#c-api)
   - [UAPI socket](#uapi-socket)
@@ -50,6 +55,8 @@ This is a userspace implementation only; it does not contain a kernel module.
   - [Fast local and unit suite](#fast-local-and-unit-suite)
   - [Stress and protocol suites](#stress-and-protocol-suites)
   - [Network namespace conformance](#network-namespace-conformance)
+  - [wg-quick lifecycle tests](#wg-quick-lifecycle-tests)
+  - [Netlink backend tests](#netlink-backend-tests)
   - [Gateway, REST, UAPI and cleanup matrix](#gateway-rest-uapi-and-cleanup-matrix)
   - [Kernel WireGuard interoperability](#kernel-wireguard-interoperability)
   - [Load and benchmarks](#load-and-benchmarks)
@@ -59,9 +66,18 @@ This is a userspace implementation only; it does not contain a kernel module.
 - [Verification results](#verification-results)
   - [Local verification 2026-12-16](#local-verification-2026-12-16)
   - [Production hardening verification 2026-12-16](#production-hardening-verification-2026-12-16)
+  - [Production hardening pass 2 verification 2026-12-16](#production-hardening-pass-2-verification-2026-12-16)
+  - [Production readiness pass 1.0.0 (2026-12-16)](#production-readiness-pass-100-2026-12-16)
   - [Production hardening pass 3 verification 2026-12-16](#production-hardening-pass-3-verification-2026-12-16)
   - [Production hardening pass 4 verification 2026-12-16](#production-hardening-pass-4-verification-2026-12-16)
   - [Production hardening pass 5 verification 2026-12-16](#production-hardening-pass-5-verification-2026-12-16)
+  - [Crypto and audit preparation verification 2026-12-16](#crypto-and-audit-preparation-verification-2026-12-16)
+  - [Privilege separation verification 2026-12-16](#privilege-separation-verification-2026-12-16)
+  - [Data-path optimization verification 2026-12-16](#data-path-optimization-verification-2026-12-16)
+  - [wg-quick and dynamic UAPI verification 2026-12-17](#wg-quick-and-dynamic-uapi-verification-2026-12-17)
+  - [Netlink network backend verification 2026-12-17](#netlink-network-backend-verification-2026-12-17)
+  - [Fuzzing, coverage and modularity verification 2026-12-17](#fuzzing-coverage-and-modularity-verification-2026-12-17)
+  - [IPv6 fragment reassembly verification 2026-12-17](#ipv6-fragment-reassembly-verification-2026-12-17)
   - [What to record for future runs](#what-to-record-for-future-runs)
 - [Limitations and known gaps](#limitations-and-known-gaps)
   - [Implemented and tested](#implemented-and-tested)
@@ -77,22 +93,25 @@ wg-road/
 │   ├── include/wg.h         # public C ABI header
 │   ├── benches/core.rs      # Criterion microbenchmarks
 │   ├── src/
-│   │   ├── crypto/          # BLAKE2s, HMAC/KDF, X25519, ChaCha20/XChaCha20, TAI64N
+│   │   ├── crypto/          # BLAKE2s (RustCrypto), HMAC/KDF, X25519, ChaCha20/XChaCha20, TAI64N
 │   │   ├── messages.rs      # WireGuard v1 wire message formats
 │   │   ├── handshake.rs     # Noise_IKpsk2, MAC1/MAC2, cookie replies
 │   │   ├── session.rs       # transport encryption, padding, replay window
 │   │   ├── ipnet.rs         # AllowedIPs CIDR matching + LPM RouteTable
-│   │   ├── tcp.rs           # per-peer TCP tracker and analytics serialization
+│   │   ├── tcp.rs           # per-peer TCP tracker, IPv6 fragment reassembly, analytics
 │   │   ├── config.rs        # multi-peer INI configuration parser
-│   │   ├── engine.rs        # peer/session/timer state machine
+│   │   ├── engine/          # peer/session/timer state machine (mod, protocol, cookie, peer, types)
 │   │   ├── runtime.rs       # runtime facade, config types, analytics handle
 │   │   ├── runtime/io.rs    # TUN / UDP helpers, multiqueue, recvmmsg/sendmmsg
-│   │   ├── runtime/network.rs # route/NAT/DNS guard and reconciliation
-│   │   ├── runtime/network/state.rs # state/ownership model
-│   │   ├── runtime/network/commands.rs # ip/nft command helpers
-│   │   ├── runtime/uapi.rs  # UAPI socket, dynamic peer state and persistence
+│   │   ├── runtime/network/ # route/NAT/DNS guard (mod, reconcile, rollback)
+│   │   │   ├── netlink.rs   # synchronous rtnetlink backend
+│   │   │   ├── backend.rs   # NetworkBackend trait, CLI/fake backends
+│   │   │   ├── route.rs     # structured RouteSpec attributes/serialization
+│   │   │   ├── state.rs     # state/ownership model
+│   │   │   └── commands.rs  # trusted ip/nft/resolvectl helpers
+│   │   ├── runtime/uapi/    # UAPI socket, parser, dynamic peer state and persistence
 │   │   ├── runtime/handshake.rs # handshake gate, queue and frontend
-│   │   ├── runtime/workers.rs # shards, handshake pool, helper mode, event loop
+│   │   ├── runtime/workers/ # shards, readers, handshake pool, control, event loop
 │   │   ├── runtime/log.rs   # structured WG_LOG_LEVEL/WG_LOG_JSON logger
 │   │   └── ffi.rs           # C ABI wrapper exported from libcore_rs.so
 │   └── tests/               # integration, edge-case, property, stress tests
@@ -104,6 +123,16 @@ wg-road/
 ├── LICENSE
 └── README.md
 ```
+
+## Architecture and ADRs
+
+High-level component and sequence diagrams live in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); architecture decisions are
+recorded in [`docs/adr/`](docs/adr/README.md) (runtime/module boundaries,
+transactional UAPI + wg-quick mode, netlink backend/state compatibility,
+quality gates and bounded IPv6 fragment reassembly). Public Rust APIs are documented with `rustdoc`
+(`cargo doc --workspace --no-deps`) and `missing_docs` is enabled for the
+library crates.
 
 ## Building locally
 
@@ -117,7 +146,7 @@ cmake --build build --parallel
 ```
 
 Final artifacts in `build/`: `libcore_rs.so`, `wg-client-rust`,
-`wg-server-rust`, `test-conformance`, `wg-client-c`, `wg-server-c`,
+`wg-server-rust`, `wg-road`, `test-conformance`, `wg-client-c`, `wg-server-c`,
 `wg-loadgen`, `test-c-api`. Static musl binaries go to `build/static/` and
 packages to `dist/`. If Cargo is absent at CMake configure time, Rust targets
 are skipped and C targets can link a prebuilt `build/libcore_rs.so`.
@@ -154,12 +183,27 @@ Multi-peer config (`--config FILE`) supports `[Interface]` and repeated
 `[Peer]` sections; see [Multi-peer config file](#multi-peer-config-file).
 Standard `wg show/showconf/set/setconf/remove` work through `--uapi PATH`.
 
+To run a standard WireGuard configuration through `wg-quick`, use the
+interface-name mode of `wg-road`:
+
+```sh
+sudo WG_QUICK_USERSPACE_IMPLEMENTATION=/usr/bin/wg-road wg-quick up wg0
+sudo WG_QUICK_USERSPACE_IMPLEMENTATION=/usr/bin/wg-road wg-quick down wg0
+```
+
+This creates only the TUN interface and UAPI socket; `wg-quick` handles
+Address, MTU, routes, DNS and hooks itself. The all-in-one
+`wg-client-rust`/`wg-server-rust` mode with gateway/REST remains available for
+config-file and systemd deployments.
+
 ## Configuration and interfaces
 
 ### CLI utilities
 
 Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
-`wg-server-c`. In single-peer mode they accept equivalent options:
+`wg-server-c`. The `wg-road` binary is the `wg-quick` userspace entrypoint
+(interface-name mode, see below). The client/server binaries accept equivalent
+single-peer options:
 
 ```text
 --private-key BASE64            local private key (required unless --config/--genkey)
@@ -180,11 +224,13 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --redirect-gateway              client: redirect IPv4 default route (and IPv6 with --address6)
 --gateway                       server: forwarding + NAT to egress interface
 --dns IP                        configure DNS while running; restore on exit
---rest IP:PORT                  analytics/REST HTTP server (IPv4 or [IPv6]:PORT)
+--rest IP:PORT                  analytics/REST HTTP server (loopback IP:PORT or [::1]:PORT by default)
+--rest-allow-non-loopback       allow plain-HTTP REST on a non-loopback address (use a TLS proxy)
 --rest-token-file PATH          read required REST token from a 0600 file (preferred)
 --rest-token TOKEN              required with --rest: Bearer/X-API-Key token (deprecated: visible in ps)
                                 (or WG_REST_TOKEN_FILE / WG_REST_TOKEN env)
 --uapi PATH                     WireGuard UAPI Unix socket path
+--network-backend auto|netlink|cli  link/address/route backend (default auto: prefer netlink)
 --config FILE                   multi-peer INI config
 --stats / --print-stats         print JSON stats to stderr on exit
 --genkey                        print "private public" base64 keypair
@@ -195,6 +241,52 @@ Config-file mode cannot be combined with other tunnel options; `--rest`,
 `--rest-token`, `--rest-token-file`, `--stats` and `--help` may accompany `--config`. The config file
 must contain `[Interface]` and one or more `[Peer]` sections and must not be
 accessible by group/other (`chmod 600`).
+
+### wg-quick interface mode
+
+`wg-road <interface>` implements the standard Linux userspace WireGuard
+implementation contract used by `wg-quick` and `wireguard-go`/`boringtun-cli`:
+
+```text
+wg-road <interface> [--foreground] [--uapi PATH] [--workers N]
+wg-road --genkey
+```
+
+- Creates the TUN device and UAPI socket `/run/wireguard/<interface>.sock`
+  (override the directory with `WG_UAPI_DIR`; `--uapi PATH` overrides the full
+  path) and accepts a standard WireGuard config via `wg setconf`/`wg addconf`
+  with no private key or peer required on the command line.
+- Daemonizes by default and returns only after the TUN device and UAPI socket
+  are ready, so `wg-quick` can immediately run `wg setconf`, `ip address`,
+  `ip route` and `wg set fwmark`. Startup errors are reported synchronously to
+  `wg-quick` through a readiness pipe. Use `--foreground` or
+  `WG_ROAD_FOREGROUND=1` for foreground execution/logs.
+- Does not assign addresses, routes, MTU, DNS or firewall rules and does not
+  load/persist dynamic peer deltas; `wg-quick` owns all host network state for
+  standard configs (`Address`, `MTU`, `DNS`, `Table`, `FwMark`, `AllowedIPs`,
+  hooks). Existing config-file/gateway/REST mode is unchanged and remains a
+  separate `wg-client-rust`/`wg-server-rust` scenario.
+- Supports dynamic UAPI updates from `wg set`/`wg setconf`: `private_key`
+  replaces the identity and flushes sessions/handshakes/queued packets across
+  all shards and the handshake gate; `listen_port` rebinds the
+  `SO_REUSEPORT` UDP socket set and reader threads (preserving fwmark, with the
+  old socket left active on bind failure); `fwmark` applies `SO_MARK` to all
+  UDP sockets (requires `CAP_NET_ADMIN`). Changes are serialized with peer
+  transactions and rolled back if the same `set=1` request fails.
+- When the TUN interface is deleted (`wg-quick down` runs
+  `ip link delete dev <interface>`) or the process receives `SIGTERM`/`SIGINT`,
+  the runtime stops threads, removes the UAPI socket and exits; a stale socket
+  from a dead process is reclaimed on the next start.
+
+Example with the standard fallback (`/sys/module/wireguard` must be absent or
+`ip link add ... type wireguard` must fail for `wg-quick` to invoke the
+userspace implementation):
+
+```sh
+sudo WG_QUICK_USERSPACE_IMPLEMENTATION=/usr/bin/wg-road wg-quick up wg0
+sudo wg show wg0
+sudo WG_QUICK_USERSPACE_IMPLEMENTATION=/usr/bin/wg-road wg-quick down wg0
+```
 
 ### Multi-peer config file
 
@@ -210,6 +302,7 @@ than silently ignored. `AutoUnderLoad` defaults to `true`.
 - `Tun`/`TunName`, `MTU` (>= 68)
 - `UnderLoad`, `AutoUnderLoad` (default `true`), `Gateway`, `RedirectGateway`
 - `Rest`, `Uapi`, `Workers` (1..64)
+- `NetworkBackend` (`auto`, `netlink`, `cli`; default `auto`)
 
 `[Peer]`:
 
@@ -257,8 +350,8 @@ buffers must be at least 45 bytes.
 
 ### UAPI socket
 
-`--uapi PATH` (config `Uapi = PATH`, C field `uapi_path`) serves standard
-`wg` tooling:
+`--uapi PATH` (config `Uapi = PATH`, C field `uapi_path`, or
+`WG_UAPI_DIR/<interface>.sock` in interface mode) serves standard `wg` tooling:
 
 - `get=1`: private key (hex), actual listen port, fwmark, peers with PSK,
   endpoint, allowed IPs, persistent keepalive, last handshake time, rx/tx
@@ -266,9 +359,12 @@ buffers must be at least 45 bytes.
 - `set=1`: add/update peers, `allowed_ip=...`, `replace_allowed_ips=true`,
   `endpoint=` (empty clears), `persistent_keepalive_interval=...`,
   `preshared_key=...` (zero clears), `remove=true`, `replace_peers=true`;
-- `private_key` and `listen_port` changes are rejected with `errno=-1`;
-  non-zero `fwmark`, `update_only=true`, unknown keys and non-v1
-  `protocol_version` are rejected instead of being silently ignored;
+- runtime `private_key` (non-zero key change flushes sessions/handshakes/queued
+  packets; all-zero clears identity), `listen_port` (rebinds UDP sockets and
+  readers; `0` selects a fresh ephemeral port) and `fwmark` (`SO_MARK` on all
+  UDP sockets; `0` clears);
+- `update_only=true`, unknown keys and non-v1 `protocol_version` are rejected
+  instead of being silently ignored;
 - the request limit is 128 MiB / 4M lines with a 30 s connection deadline so
   large `showconf`/`setconf` operations can complete;
 - socket mode `0600`; a newly created parent directory gets `0700`.
@@ -315,9 +411,13 @@ Authentication: when `--rest` is configured, a non-empty token from
 `--rest-token TOKEN` is mandatory; startup fails without it. Prefer token files
 or environment variables because `--rest-token` is visible in process arguments.
 Clients must send `Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`;
-unauthenticated requests receive 401. The server speaks plain HTTP and prints a
-warning for any non-loopback bind: bind it to loopback or put it behind a TLS
-reverse proxy (see `SECURITY.md` for an nginx example).
+unauthenticated requests receive 401. REST binds to loopback by default; binding
+to a non-loopback address over plain HTTP requires the explicit
+`--rest-allow-non-loopback` flag and emits a warning. Put non-loopback REST
+behind a TLS reverse proxy (see `SECURITY.md` for an nginx example). The Rust
+server additionally applies a per-IP connection rate limit (100/s) and
+non-blocking slow-client handling; the C server relies on libmicrohttpd
+connection/memory/timeout/per-IP limits.
 
 Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,failed}_total`,
 `wg_peers_total`, `wg_handshakes_total`, `wg_packets_dropped_total`,
@@ -346,6 +446,10 @@ Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,fail
 - `WG_STATE_DIR` overrides the directory for persistent UAPI peer deltas
   (default `/var/lib/wg-road`; directory must be mode 0700, file
   `<encoded-tun>.peers` mode 0600).
+- `WG_RUNTIME_DIR` (or systemd `RUNTIME_DIRECTORY`) overrides the base directory
+  for `/run`-style runtime state; systemd units set
+  `WG_RUNTIME_DIR=/run/wg-road` with `RuntimeDirectory=wg-road` so the service
+  can run as the unprivileged `wg-road` user.
 
 ## Architecture
 
@@ -460,8 +564,13 @@ provides:
 - Local session/handshake indices embed the shard ID in the high byte so
   transport/response/cookie datagrams route directly to the owning shard.
 - UDP sockets bound with `SO_REUSEADDR`/`SO_REUSEPORT` share the configured port
-  (including an ephemeral `:0` port); dedicated reader threads reuse large
-  packet buffers across `recvmmsg` batches and workers send with `sendmmsg`.
+  (including an ephemeral `:0` port); dedicated reader threads reuse packet
+  buffers and `RecvBatchScratch` across `recvmmsg` batches, while workers reuse
+  `SendBatchScratch` for `sendmmsg`. Transport packets are decrypted/encrypted
+  in place (`Session::decrypt_in_place` / `encrypt_into`); the runtime uses the
+  owned-datagram path so delivered packets are moved, not copied. The
+  allocation budget (0 allocations per transport encrypt/decrypt pair with
+  reused buffers) is enforced by `core-rs/tests/allocation_path.rs`.
 - TUN opens with `IFF_MULTI_QUEUE` and per-queue reader threads, falling back
   to fewer queues if extra queues cannot be opened.
 - Bounded shard task queues (`4096`) and handshake queue (`1024`) drop on
@@ -483,18 +592,42 @@ provides:
 
 #### Network guard
 
-`runtime/network.rs` manages per-TUN state with RAII cleanup. All host
-mutations go through the `NetworkBackend` trait (`SystemBackend` in production,
-`FakeBackend` with scripted failures in tests). Every applied mutation is
-recorded as an inverse `RollbackStep` in a transaction journal; on any apply
-error the journal is replayed in reverse order, and if rollback itself fails the
-incomplete steps remain in the journal and the crash-reconciliation state file
-is retained for the next start. Normal shutdown replays the same journal.
-Stale-state reconciliation uses the same fail-safe principle: every step is
-executed with checked results, operations are idempotent for retry (route
-existence check, nft table-already-absent handling, backup retained until DNS
-restore succeeds), and the state file is removed only when every step succeeded;
-any failure returns an error and preserves the state for the next run.
+`runtime/network/` manages per-TUN state with RAII cleanup. All host
+mutations go through the `NetworkBackend` trait. Production has two backends:
+
+- `NetlinkBackend` uses a synchronous rtnetlink socket (`netlink-sys` +
+  `netlink-packet-route`/`netlink-packet-core`) for link up/MTU, address add and
+  route defaults/add/replace/delete/existence checks. It does not spawn `ip`
+  for these operations; `nft`/`resolvectl`/file operations are delegated to the
+  CLI backend.
+- `SystemBackend` is the CLI fallback using the trusted absolute-path `ip`
+  binary for link/address/route operations.
+
+Selection is controlled by `--network-backend auto|netlink|cli`, config
+`NetworkBackend = ...`, or `WG_NETWORK_BACKEND`; `auto` (default) probes
+rtnetlink and falls back to the CLI backend with a
+`network_backend_fallback` warning if netlink is unavailable. Explicit
+`netlink` fails closed when netlink cannot be used. The selected backend is
+logged as `network_backend` (`backend=netlink|cli`). `FakeBackend` with
+scripted failures covers unit fault injection.
+
+Routes are represented structurally as `RouteSpec` (family, destination/prefix,
+gateway, dev, table, metric, pref-src, proto, scope). State files keep the
+legacy text fields (`orig4`, `fallback4`, `route4`, ...) for compatibility and
+add structured `*_attrs` fields; parsers prefer structured fields and fall back
+to parsing legacy fields, while malformed structured fields fall back to legacy
+route strings.
+
+Every applied mutation is recorded as an inverse `RollbackStep` in a
+transaction journal; on any apply error the journal is replayed in reverse
+order, and if rollback itself fails the incomplete steps remain in the journal
+and the crash-reconciliation state file is retained for the next start. Normal
+shutdown replays the same journal. Stale-state reconciliation uses the same
+fail-safe principle: every step is executed with checked results, operations
+are idempotent for retry (route existence check, nft table-already-absent
+handling, backup retained until DNS restore succeeds), and the state file is
+removed only when every step succeeded; any failure returns an error and
+preserves the state for the next run.
 
 - IPv4 TUN address/MTU/up; optional IPv6 address;
 - `--redirect-gateway`: IPv4 default route always, IPv6 default route when
@@ -515,9 +648,10 @@ any failure returns an error and preserves the state for the next run.
   and parent directory, and fail startup if persistence fails (previously
   errors were silently ignored); rollback command failures emit
   `network_cleanup_failed` warnings and keep the state file when reconciliation
-  is still needed. `ip`, `nft` and
-  `resolvectl` are resolved only from trusted absolute directories and fail
-  closed if absent (no `PATH` fallback).
+  is still needed. In the default netlink backend link/address/route operations
+  do not depend on `ip`; the CLI fallback and `nft`/`resolvectl` helpers are
+  resolved only from trusted absolute directories and fail closed if absent (no
+  `PATH` fallback).
 - Resource ownership is computed by kind (`ResourceOwners`: gateway NAT/
   forwarding, IPv4/IPv6 redirect, resolv DNS) from active TUN state files, not
   from parsing `nft list tables`; each cleanup/reconcile step only skips the
@@ -531,14 +665,18 @@ any failure returns an error and preserves the state for the next run.
 
 #### UAPI implementation
 
-`runtime/uapi.rs` serves a WireGuard-compatible Unix socket (`0600`, parent
+`runtime/uapi/` serves a WireGuard-compatible Unix socket (`0600`, parent
 directory `0700`). It handles `get=1` and `set=1` for `wg show`, `showconf`,
 `set`, `setconf`, `remove` and `replace_peers`. Connections are accepted via
 `poll` and handled by up to 16 worker threads (finished handlers are joined
 before checking the limit); each connection has bounded line/total request
 size and an overall deadline so slow or oversized clients cannot pin handlers
-or delay shutdown. `private_key` and `listen_port` changes are rejected;
-`get=1` reports the actual bound UDP port. Dynamic peer IDs are reused from a
+or delay shutdown. Dynamic `private_key`, `listen_port` and `fwmark` updates are
+applied through a runtime control channel in the event loop: private-key
+changes are broadcast to every shard engine and followed by a barrier, port
+changes bind a new socket set (applying the current fwmark), start replacement
+readers and only then stop the old set, and fwmark changes apply `SO_MARK` to
+all active sockets. `get=1` reports the actual bound UDP port. Dynamic peer IDs are reused from a
 free list so repeated add/remove/replace cycles do not grow state unboundedly.
 `set=1` operations are serialized by an operation lock, staged in a cloned
 `DynamicState`, enqueued to the owning shards and acknowledged via a shard
@@ -659,7 +797,9 @@ runtime reconciles a stale state file left by `SIGKILL`/crash:
 
 ### Systemd template units
 
-Installed units: `wg-road-client@.service`, `wg-road-server@.service`.
+Installed units: `wg-road-client@.service`, `wg-road-server@.service`; the
+package installs a `sysusers.d` entry (`u wg-road`) so the dedicated service
+user/group `wg-road` is created on supported distributions.
 
 ```sh
 sudo install -m 0644 harness/packaging/wg-road-client@.service /etc/systemd/system/
@@ -668,35 +808,55 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-road-client@client
 ```
 
-- `ExecStart=/usr/bin/wg-client-rust --config /etc/wg-road/%i.conf`
-  (server analog), optional `EnvironmentFile=-/etc/wg-road/%i.env`,
-  `Restart=on-failure`, `TimeoutStopSec=10s`, `KillSignal=SIGTERM`.
-- Capabilities: `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` (for
-  configured ports below 1024).
-- `ProtectSystem=full` with `ReadWritePaths=-/etc/resolv.conf` so the
-  `--dns` fallback can write the resolver file; `/run` remains writable for
-  state/backup files.
+- Runs as `User=wg-road` / `Group=wg-road`, not root.
+- Config is read via `LoadCredential=%i.conf:/etc/wg-road/%i.conf` and passed
+  as `ExecStart=/usr/bin/wg-client-rust --config %d/%i.conf` (server analog);
+  optional `EnvironmentFile=-/etc/wg-road/%i.env`, `Restart=on-failure`,
+  `TimeoutStopSec=10s`, `KillSignal=SIGTERM`.
+- Capabilities are bounded to `CAP_NET_ADMIN`, `CAP_NET_RAW`,
+  `CAP_NET_BIND_SERVICE` (for configured ports below 1024) via both
+  `AmbientCapabilities` and `CapabilityBoundingSet`; `NoNewPrivileges=true`.
+- `RuntimeDirectory=wg-road` (`0700`, `RuntimeDirectoryPreserve=yes`) and
+  `StateDirectory=wg-road` (`0700`) provide service-user-owned runtime/state
+  directories; `Environment=WG_RUNTIME_DIR=/run/wg-road` directs runtime files
+  there. `ProtectSystem=full` with `ReadWritePaths=-/etc/resolv.conf` allows the
+  `--dns` fallback only when the service user can write it; systemd-resolved
+  deployments should use `resolvectl`/D-Bus policy that permits the `wg-road`
+  user.
+- Non-root network commands (`ip`/`nft`) rely on the ambient
+  `CAP_NET_ADMIN`/`CAP_NET_RAW` capabilities. If DNS fallback to
+  `/etc/resolv.conf` is needed without write permission, run a privileged DNS
+  helper or grant that capability deliberately; startup fails safely and rolls
+  back when permission is denied.
+- If REST is enabled, the token file must be readable by `wg-road` (owned by
+  `wg-road`, mode `0600`) or supplied via `WG_REST_TOKEN`/`WG_REST_TOKEN_FILE`
+  in the root-readable EnvironmentFile; REST binds to loopback by default.
 - `test-systemd-units.sh` validates unit structure and runs
-  `systemd-analyze verify` when available.
+  `systemd-analyze verify` when available; `test-nonroot.sh` runs container
+  checks for permission denial/allowed CAP_NET_ADMIN startup.
 
 ### Packaging and Docker
 
-- `build-deb.sh` builds `dist/wg-road_<version>_<arch>.deb` with Rust/C CLIs,
-  `libcore_rs.so`, `wg.h`, units and `/etc/wg-road`.
+- `build-deb.sh` builds `dist/wg-road_<version>_<arch>.deb` with Rust/C CLIs
+  (including `wg-road`), `libcore_rs.so`, `wg.h`, units and `/etc/wg-road`.
 - `wg-road.spec` + `build-rpm.sh` run `rpmbuild` into `dist/`.
 - C binaries embed `$ORIGIN` and `$ORIGIN/../lib/wg-road` RPATH entries.
 - `build-static.sh` builds static-pie `x86_64-unknown-linux-musl` Rust CLIs.
-- `build-release.sh` builds static CLIs, packages, `dist/sbom.json`
-  (CycloneDX-style Rust dependency SBOM) and `dist/SHA256SUMS`, optionally
-  signing the checksums when `WG_SIGN_KEY` is set; the tag-triggered
-  `release.yml` workflow uploads these artifacts.
-- `test-packaging.sh` verifies package/static/RPATH artifacts.
+- `build-release.sh` builds static CLIs (copied into `dist/` as
+  `wg-client-rust-linux-musl` / `wg-server-rust-linux-musl` /
+  `wg-road-linux-musl`), packages,
+  `dist/sbom.json` (CycloneDX Rust dependency SBOM with commit metadata) and
+  `dist/SHA256SUMS` covering all release files, optionally signing checksums
+  when `WG_SIGN_KEY` is set.
+- `test-packaging.sh` verifies package/static/RPATH artifacts;
+  `test-package-install.sh` installs the `.deb` in clean Debian bookworm and
+  the `.rpm` in Fedora 41 containers and runs CLI/package smoke checks.
 - `harness/Dockerfile` (rust:1.86-bookworm) installs build/test/rpm/musl
   dependencies, builds the unified CMake project, static CLIs and RPM during
   image build.
-- `docker compose -f harness/docker-compose.yml run --rm unit|stress|conformance`
-  runs the respective suites; `conformance` needs `privileged: true` and
-  `/dev/net/tun`.
+- `docker compose -f harness/docker-compose.yml run --rm
+  unit|stress|conformance|wg-quick` runs the respective suites; `conformance`
+  and `wg-quick` need `privileged: true` and `/dev/net/tun`.
 - `harness/docker-compose.gateway.yml` defines Rust/C clients and servers and
   kernel WireGuard reference peers on underlay/egress networks;
   `test-gateway.sh`, `test-interop.sh`, `test-load-100k.sh` and
@@ -763,17 +923,24 @@ This runs, in order:
    numeric values, `--config` conflict handling);
 5. `harness/scripts/test-c-sanitizers.sh` — rebuilds the C CLI with
    ASan/UBSan and runs parser/keygen paths;
-6. `harness/scripts/test-rust-sanitizers.sh` — runs `core-rs` unit tests under
+6. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` — verifies public
+   API rustdoc (crates enable `missing_docs`);
+7. `harness/scripts/test-rust-sanitizers.sh` — runs `core-rs` unit tests under
    nightly AddressSanitizer and, when `rust-src` is installed, ThreadSanitizer
    (`-Zbuild-std`); skipped with a message when the toolchain is unavailable;
-7. `cargo test --release -p core-rs --lib` (protocol/crypto/config/tcp/runtime
+8. `cargo test --release -p core-rs --lib` (protocol/crypto/config/tcp/runtime
    unit tests including 100k-peer routing/config/analytics, route-trie churn,
    TCP flood-cleanup throttle, bounded auto-under-load state, UAPI size limits
    and TUN/UDP helpers);
-8. `core-rs` integration, edge-case and property tests;
-9. `clippy`/tests for `cli-rs` (CLI parsing, REST response builder, fixed REST
-   pool auth/concurrency/shutdown);
-10. `./build/test-c-api` (C ABI lifecycle/error/analytics smoke test).
+9. `core-rs` integration, edge-case and property tests (including rollback
+   journal and reconcile-transition property matrices);
+10. `clippy`/tests for `cli-rs` (CLI parsing including wg-quick interface
+   mode, REST response builder, fixed REST pool auth/concurrency/shutdown);
+11. `./build/test-c-api` (C ABI lifecycle/error/analytics smoke test).
+
+The wg-quick userspace lifecycle test requires a privileged container with
+`/dev/net/tun`, `wireguard-tools`, `nftables` and `iproute2`; it is run by
+`docker compose -f harness/docker-compose.yml run --rm wg-quick`.
 
 ### Stress and protocol suites
 
@@ -801,6 +968,61 @@ The conformance binary creates two netns + veth, starts any client binary
 scenarios × 4 combinations = 32 cases: `basic`, `psk`, `cookie`, `flood`,
 `ipv6`, `mtu`, `impairment` (netem loss/reordering/delay), `combined`.
 Stats JSON is collected from `--stats` and validated.
+
+### wg-quick lifecycle tests
+
+`harness/scripts/test-wg-quick.sh` exercises the real `wg-quick` binary from
+`wireguard-tools` inside two network namespaces (client + server veth) with
+`WG_QUICK_USERSPACE_IMPLEMENTATION` pointing at `build/wg-road`. Because the
+test host may have the kernel WireGuard module loaded, the script uses a
+controlled `ip` wrapper that makes `ip link add ... type wireguard` fail and
+hides `/sys/module/wireguard` in a private mount namespace, forcing
+`wg-quick`'s standard userspace fallback path. It verifies:
+
+- `wg-quick up`/`down` with a split-tunnel standard config, `wg show`,
+  `wg showconf`, handshake and overlay ping; UAPI socket and TUN cleanup;
+- dynamic UAPI `listen_port` rebind, `private_key` rotation (with peer
+  replacement on the server) and `fwmark`/`SO_MARK` updates, each followed by
+  traffic;
+- a full-tunnel config (`AllowedIPs = 0.0.0.0/0`) where `wg-quick` itself calls
+  `wg set <if> fwmark <table>`, adds policy routing/nft rules, and tears them
+  down on `down`.
+
+Run locally in the privileged test container:
+
+```sh
+docker compose -f harness/docker-compose.yml run --rm wg-quick
+```
+
+CI runs the same service in the `unit-stress-conformance` job.
+
+### Netlink backend tests
+
+`harness/scripts/test-netlink.sh` runs the runtime in an isolated netns/veth
+with IPv4 and IPv6 default routes and `--redirect-gateway`, exercising both
+`--network-backend cli` and `--network-backend netlink`. The netlink run hides
+all `ip` binaries behind `/dev/null` in a private mount namespace for the
+runtime process, proving link/address/route setup and cleanup work without
+`ip`. It verifies and compares:
+
+- IPv4/IPv6 TUN link up/MTU/address setup, endpoint host route, default route
+  override, state file contents (including structured `*_attrs` fields) and
+  clean shutdown restoration for both backends;
+- crash reconciliation after `SIGKILL` and reconcile fault injection (invalid
+  device in stale state) with state preservation, non-zero startup failure and
+  successful retry after restoring the state;
+- cleanup with no pre-existing default route (default route deletion);
+- strict diff of normalized state files, address/link output and routes between
+  CLI and netlink backends.
+
+Run locally:
+
+```sh
+docker compose -f harness/docker-compose.yml run --rm netlink
+```
+
+The existing gateway/conformance suites use the default `auto` backend, which
+selects rtnetlink when available while still delegating nft/resolvectl to CLI.
 
 ### Gateway, REST, UAPI and cleanup matrix
 
@@ -855,7 +1077,14 @@ LOAD_CONNECTIONS=1000 LOAD_CLIENT=c LOAD_SERVER=c bash harness/scripts/test-load
 
 cargo bench -p core-rs --bench core
 bash harness/scripts/bench-interop.sh
+bash harness/scripts/bench-compare.sh           # Criterion + baseline gate + iperf3 matrix
+WIREGUARD_GO_BIN=/path/to/wireguard-go BORINGTUN_BIN=/path/to/boringtun-cli   bash harness/scripts/bench-compare.sh         # optional reference comparison
 ```
+
+See [PERFORMANCE.md](PERFORMANCE.md) for the data-path allocation budget,
+regression threshold, benchmark environment record and reference-comparison
+methodology. `bench-reference.sh` runs wireguard-go/boringtun in a two-container
+iperf3 setup with the same MTU/stream count for apples-to-apples comparisons.
 
 `cli-c/src/loadgen.c` is an epoll TCP sink/client used for simultaneous active
 connection tests (default target ports 18081..18088 to avoid 4-tuple
@@ -886,27 +1115,59 @@ FUZZ_RUNS=10000 docker compose -f harness/docker-compose.fuzz.yml run --rm --bui
 Targets in `harness/fuzz/fuzz_targets/`: `parse_datagram` (all wire parsers),
 `session_decrypt`, `config_parse`, `handshake_fuzz` (mutated valid
 initiation/response/cookie paths), `engine_datagram` (engine datagram + tick
-path). Persistent seed files live in `harness/fuzz/seeds/` and are copied into
-each target corpus before a run.
+path), `network_state` (`NetworkState::parse` + format/re-parse),
+`uapi_set` (UAPI `set=1` request line parser), `rest_request` (REST request
+line/query/auth parser), `cli_args` (Rust CLI/config parser) and `ffi_config`
+(C ABI config/key helpers). Persistent seed files live in
+`harness/fuzz/seeds/` and are copied into each target corpus before a run.
+Deterministic property tests cover rollback-journal invariants and
+reconcile-transition retry/idempotency in addition to fuzzing.
 
 ### CI gating vs manual and nightly
 
-Gating on push/PR (`.github/workflows/ci.yml`):
+All GitHub-hosted gates live in `.github/workflows/` and use SHA-pinned actions:
 
-- Docker image build + `unit` (includes fmt/clippy/CLI parity/C sanitizers),
-  `stress`, `conformance`;
-- `gateway` matrix + REST auth + crash reconcile checks;
-- `rust-sanitizers` nightly ASan job for `core-rs`;
-- `packaging` (static/RPM/deb checks);
-- `fuzz` (10,000 runs per target);
-- kernel interop probe — runs when available, otherwise explicitly skipped with
-  warning.
+Gating on push/PR and reusable `workflow_call` (`.github/workflows/ci.yml`):
 
-Manual / release / self-hosted checks:
+- `unit-stress-conformance`: Docker image build + `unit` (fmt/clippy/CLI
+  parity/C sanitizers), `stress`, `conformance`, `wg-quick` real-`wg-quick`
+  lifecycle test, `netlink` CLI-vs-netlink netns tests, and non-root privilege
+  checks;
+- `rust-sanitizers`: nightly ASan/TSan for `core-rs`;
+- `coverage`: `check-coverage.sh` runs `cargo-llvm-cov --workspace --release`,
+  enforces `COVERAGE_MIN_LINES=65` line coverage (current measured ~70.8%)
+  and uploads the LCOV report;
+- `gateway`: gateway matrix, REST auth and crash reconciliation checks;
+- `kernel-interop`: probe — runs when the hosted kernel exposes WireGuard,
+  otherwise explicitly skips with a warning (mandatory coverage intentionally
+  requires a self-hosted runner and is not part of GitHub-hosted CI);
+- `packaging`: systemd checks, release artifact build, checksum/SBOM/metadata
+  validation, clean Debian + Fedora package installation smoke tests, artifact
+  upload;
+- `supply-chain`: `cargo audit` for root and fuzz locks + `cargo deny`;
+- `fuzz`: 10,000 runs per fuzz target (10 targets, including network state, UAPI, REST, CLI/config and FFI parsers).
 
-- kernel interop without graceful skip;
-- 100k connection load runs (both Rust/Rust and C/C);
-- Criterion microbenchmarks and iperf3 interop benchmark.
+Nightly (`.github/workflows/nightly.yml`):
+
+- extended fuzz campaign (default 50,000 runs per target, overridable via
+  `workflow_dispatch` input).
+
+Release (`.github/workflows/release.yml`):
+
+- calls `ci.yml` as a mandatory reusable-workflow gate;
+- builds release artifacts without `SKIP_TESTS` (full tests run both in the CI
+  gate and inside `build-release.sh`);
+- verifies tag ↔ workspace version, checksums, SBOM;
+- optionally signs `SHA256SUMS` with GPG secrets
+  (`GPG_PRIVATE_KEY`/`GPG_PASSPHRASE`);
+- attests build provenance for public repositories via
+  `actions/attest-build-provenance`;
+- uploads artifacts and publishes a GitHub Release for `v*` tags.
+
+Consciously out of scope for GitHub-hosted CI (requires self-hosted runners /
+dedicated hardware or external audit): mandatory kernel interop without skip,
+multi-hour soak, 100k-connection load, reproducible performance benchmarks and
+independent security audit.
 
 ## Verification results
 
@@ -1401,6 +1662,51 @@ Verification results:
 - Packaging/build-release/clean Debian+Fedora install — passed with new
   crates included in the SBOM/checksums.
 
+### Fuzzing, coverage and modularity verification 2026-12-17
+
+Environment: Linux x86_64, Rust 1.86, nightly toolchain + cargo-fuzz 0.13.2,
+cargo-llvm-cov 0.6.21, Docker 29.10.1.
+
+Implemented and verified:
+
+- Split large modules into explicit submodules while keeping public APIs
+  unchanged: `engine/{mod,protocol,cookie,peer,types,tests}.rs`,
+  `runtime/uapi/{mod,parser,persist,tests}.rs`,
+  `runtime/network/{mod,backend,netlink,route,state,reconcile,rollback,commands,tests}.rs`,
+  `runtime/workers/{mod,readers,shard,control,tests}.rs`.
+- New libFuzzer targets: `network_state`, `uapi_set`, `rest_request`,
+  `cli_args`, `ffi_config` plus seeds and `test-fuzz.sh` wiring; smoke runs
+  (100 runs each) and `cargo +nightly check --manifest-path
+  harness/fuzz/Cargo.toml --bins` passed. Existing five targets retained.
+- Deterministic property tests for rollback-journal invariants across
+  redirect/DNS/gateway failure matrices and for reconcile-transition
+  fail-safe/retry/idempotency across generated state combinations.
+- Coverage gate: `harness/scripts/check-coverage.sh` enforces
+  `COVERAGE_MIN_LINES=65` with `cargo-llvm-cov --workspace --release` and
+  writes `lcov.info`; measured local baseline is **69.92%** line coverage
+  (9,585 regions / 60.58%; 17,085 lines). CI coverage job uses the script.
+- Public API rustdoc: `#![warn(missing_docs)]` in `core-rs` and `cli-rs`, doc
+  comments on public items/fields, and `RUSTDOCFLAGS="-D warnings" cargo doc
+  --workspace --no-deps` passes. Architecture diagrams and ADRs are in
+  `docs/ARCHITECTURE.md` and `docs/adr/`.
+- Best-effort audit: state/persist directory fsync and temp-file failures are
+  now propagated or logged; DNS backup/NFT stale-table cleanup, rollback
+  field errors, UAPI timeout/write failures, state-lock failures and FFI stop
+  errors are logged/returned; only expected cleanup paths remain best-effort.
+
+Verification results:
+
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` — clean.
+- `cargo test --release --workspace` — **192 tests** passed (core lib 131,
+  allocation_path 1, engine 10, edge 23, property 4, stress 7, cli-rs 16).
+- `check-coverage.sh` — **69.92%** line coverage >= 65% floor.
+- New fuzz targets smoke-run 100 iterations each with no crashes; fuzz crate
+  compiles under nightly.
+- Docker `unit`, `netlink`, `wg-quick`, conformance **32/32**, gateway
+  **4/4**, kernel interop **10/10**, `test-nonroot.sh` and packaging/build
+  checks re-run after the refactor.
+
 ### What to record for future runs
 
 For each release include:
@@ -1449,7 +1755,10 @@ For each release include:
   startup config) stored per TUN as `/var/lib/wg-road/<sanitized-tun>.<netns-inode>.peers` (override
   directory with `WG_STATE_DIR`), written atomically with mode 0600 and merged
   over configured peers on startup; persistence failures are logged and do not
-  abort the live runtime;
+  abort the live runtime; disabled in `wg-quick` interface mode;
+- `wg-road <interface>` userspace mode for `wg-quick`
+  (`WG_QUICK_USERSPACE_IMPLEMENTATION`), with daemonized readiness, TUN + UAPI
+  lifecycle and dynamic `private_key`/`listen_port`/`fwmark` UAPI updates;
 - same-TUN multi-instance in primary plus secondary TUN-queue helper mode: the
   primary owns UDP/UAPI/network/peer state, additional processes attach extra
   TUN queues and forward packets to the primary, and exit when it stops.
@@ -1458,8 +1767,10 @@ For each release include:
 
 - other operating systems (macOS, BSD, Windows);
 - kernel module mode (userspace TUN/UDP runtime only);
-- netlink kernel API and `wg-quick` integration (use CLI/config/C API; standard
-  `wg` works through the UAPI socket);
+- WireGuard kernel netlink API (WireGuard device management; standard `wg`
+  tooling works through the UAPI socket and `wg-quick` through
+  `wg-road <interface>` interface mode; rtnetlink is used only for host
+  link/address/route configuration);
 - wire-level DSCP/ECN marking/copying behavior (RFC 6040);
 - log file output/rotation is delegated to journald or host logrotate;
   structured stderr events support `WG_LOG_JSON=1` and `WG_LOG_LEVEL`;
@@ -1476,10 +1787,13 @@ For each release include:
 - independent protocol engines with separate peer sets on one TUN (one TUN
   represents one peer/routing namespace; use different TUN names for
   independent tunnels);
-- route/NAT/DNS setup still invokes `ip`/`nft`/`resolvectl` via trusted
-  absolute paths (fails closed if missing; 10 s timeout); resource ownership
-  and state are tracked in `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-*` instead of parsing
-  `nft list tables`, but route setup itself remains CLI-based (no netlink);
+- link/address/route setup uses rtnetlink by default (`--network-backend
+  netlink` fails closed if unavailable; `cli` provides the `ip` fallback), while
+  NAT (`nft`) and DNS (`resolvectl`/`/etc/resolv.conf`) remain CLI/filesystem
+  based via trusted absolute paths (fails closed if missing; 10 s timeout).
+  Resource ownership and state are tracked in
+  `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-*` instead of parsing
+  `nft list tables`;
 - a legacy state file that has lost both its original device and fallback
   information cannot reconstruct an unknown host default route, but the parser
   remains backward compatible for valid legacy state files;
@@ -1502,8 +1816,17 @@ For each release include:
 - `/run/wg-rs-netns-<inode>` must be owned by the daemon's effective uid, mode
   `0700`, and must not be a symlink; the daemon refuses an unsafe runtime
   directory instead of following attacker-controlled paths.
-- UAPI `private_key` and `listen_port` are read-only at runtime; report an
-  error on attempted change and `get=1` returns the actual bound port.
+- UAPI `private_key`, `listen_port` and `fwmark` are mutable at runtime (used
+  by `wg set`/`wg setconf`/`wg-quick`); `get=1` reports the actual bound port
+  and current fwmark, and failed multi-field updates roll back applied control
+  changes. Port rebinding and `SO_MARK` require permission to bind the port and
+  `CAP_NET_ADMIN` for non-zero fwmark.
+- In `wg-quick` interface mode `wg-road` runs as a daemon with stdio redirected
+  to `/dev/null`; use `--foreground`/`WG_ROAD_FOREGROUND=1` for logs and
+  debugging. The daemon only owns TUN + UAPI and does not touch addresses,
+  routes, DNS or firewall rules; `wg-quick` (normally root) owns those. The
+  UAPI socket directory defaults to `/run/wireguard` (override with
+  `WG_UAPI_DIR`) and must be writable by the user running `wg-road`.
 - Crash reconciliation skips restoring shared default routes, `/etc/resolv.conf`
   and forwarding sysctls when another active instance (its TUN interface exists)
   is detected; per-TUN state/NAT and endpoint routes are still cleaned up.

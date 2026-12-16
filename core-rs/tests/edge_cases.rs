@@ -1110,6 +1110,9 @@ fn runtime_start_error_paths() {
         workers: 1,
         auto_under_load: false,
         uapi_path: None,
+        manage_network: true,
+        persist_peers: true,
+        network_backend: Default::default(),
     };
     let err = Runtime::start(cfg).err().expect("bind error expected");
     assert!(err.contains("bind UDP"), "unexpected error: {err}");
@@ -1130,6 +1133,9 @@ fn runtime_start_error_paths() {
         workers: 1,
         auto_under_load: false,
         uapi_path: None,
+        manage_network: true,
+        persist_peers: true,
+        network_backend: Default::default(),
     };
     let err = Runtime::start(cfg).err().expect("tun name error expected");
     assert!(!err.is_empty());
