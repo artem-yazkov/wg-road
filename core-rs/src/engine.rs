@@ -563,6 +563,9 @@ impl Engine {
         } else {
             self.peers[idx] = peer;
         }
+        // Schedule initial timers; peers with persistent keepalive and an
+        // endpoint become due immediately and start their first handshake.
+        self.schedule_peer(idx, 0);
         Ok(idx)
     }
 
@@ -674,7 +677,8 @@ impl Engine {
                 peer.give_up = false;
                 peer.last_init_sent_ms = None;
             }
-            let endpoint_resume = endpoint_changed && queue_pending;
+            let endpoint_resume =
+                endpoint_changed && (queue_pending || peer.persistent_keepalive_ms.is_some());
             if endpoint_resume && !psk_changed {
                 peer.retry_at_ms = None;
                 peer.last_init_sent_ms = None;
@@ -762,6 +766,7 @@ impl Engine {
                 add(sess.created_ms.saturating_add(REJECT_AFTER_TIME_MS));
             }
         }
+        let persistent = peer.persistent_keepalive_ms.is_some();
         let usable = peer
             .current
             .as_ref()
@@ -779,12 +784,21 @@ impl Engine {
                 add(base.saturating_add(ka));
             }
             if peer.attempt_started_ms.is_none() {
+                if let Some(cur) = peer.current.as_ref() {
+                    if !peer.give_up && (cur.is_initiator || persistent) {
+                        add(cur.created_ms.saturating_add(REKEY_AFTER_TIME_MS));
+                    }
+                }
                 if let (Some(sent), Some(recv)) = (peer.last_sent_ms, peer.last_recv_ms) {
                     if sent > recv {
                         add(sent.saturating_add(KEEPALIVE_MS + REKEY_TIMEOUT_MS));
                     }
                 }
             }
+        } else if persistent && peer.endpoint.is_some() && peer.attempt_started_ms.is_none() {
+            // Idle peers with persistent keepalive must keep trying to bring
+            // the tunnel up (including after a previous 90 s attempt cycle).
+            add(now_ms);
         }
         best
     }
@@ -1394,6 +1408,8 @@ impl Engine {
         let mut do_retry = false;
         let mut do_keepalive = false;
         let mut do_norecv_handshake = false;
+        let mut do_rekey = false;
+        let mut do_reconnect = false;
         {
             let peer = &mut self.peers[idx];
             for slot in [
@@ -1452,12 +1468,20 @@ impl Engine {
                     }
                 }
             }
+            let persistent = peer.persistent_keepalive_ms.is_some();
             let usable = peer
                 .current
                 .as_ref()
                 .map(|s| s.confirmed && !s.is_expired(now_ms))
                 .unwrap_or(false);
+            if !usable && persistent && peer.endpoint.is_some() && peer.attempt_started_ms.is_none()
+            {
+                do_reconnect = true;
+            }
             if usable {
+                if persistent && peer.give_up && peer.attempt_started_ms.is_none() {
+                    do_reconnect = true;
+                }
                 if let Some(recv) = peer.last_recv_ms {
                     let last_sent = peer.last_sent_ms.unwrap_or(0);
                     if last_sent < recv && now_ms.saturating_sub(recv) >= KEEPALIVE_TIMEOUT_MS {
@@ -1471,7 +1495,14 @@ impl Engine {
                         do_keepalive = true;
                     }
                 }
-                if peer.attempt_started_ms.is_none() {
+                if peer.attempt_started_ms.is_none() && !peer.give_up {
+                    if let Some(cur) = peer.current.as_ref() {
+                        if (cur.is_initiator || persistent)
+                            && cur.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
+                        {
+                            do_rekey = true;
+                        }
+                    }
                     if let (Some(sent), Some(recv)) = (peer.last_sent_ms, peer.last_recv_ms) {
                         if sent > recv
                             && now_ms.saturating_sub(sent) >= KEEPALIVE_MS + REKEY_TIMEOUT_MS
@@ -1482,11 +1513,18 @@ impl Engine {
                 }
             }
         }
-        if do_retry {
-            self.trigger_handshake(idx, now_ms, out, false);
-        }
-        if do_norecv_handshake {
-            self.trigger_handshake(idx, now_ms, out, false);
+        if do_reconnect {
+            self.trigger_handshake(idx, now_ms, out, true);
+        } else {
+            if do_retry {
+                self.trigger_handshake(idx, now_ms, out, false);
+            }
+            if do_rekey {
+                self.trigger_handshake(idx, now_ms, out, false);
+            }
+            if do_norecv_handshake {
+                self.trigger_handshake(idx, now_ms, out, false);
+            }
         }
         if do_keepalive {
             self.send_keepalive(idx, now_ms, out);

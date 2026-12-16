@@ -1068,6 +1068,29 @@ fn combined_psk_cookie_and_persistent_keepalive() {
 }
 
 #[test]
+fn persistent_keepalive_reconnects_after_idle_session_expiry() {
+    let mut p = Pair::new_custom(false, None, "10.99.0.0/24", "10.99.0.0/24", false, Some(25));
+    p.client_send(b"established");
+    assert!(p.c.peer_is_established(0));
+    assert!(p.s.peer_is_established(0));
+
+    // Simulate 200 s of complete silence (past REJECT_AFTER_TIME).
+    p.now = 200_000;
+    let mut client_actions = Vec::new();
+    p.c.tick(200_000, &mut client_actions);
+    assert!(
+        client_actions.iter().any(|a| matches!(
+            a,
+            Action::SendDatagram { data, .. } if data.first() == Some(&1)
+        )),
+        "persistent keepalive must re-initiate handshake after session expiry"
+    );
+    p.pump(true, client_actions);
+    assert!(p.c.peer_is_established(0));
+    assert!(p.s.peer_is_established(0));
+}
+
+#[test]
 fn runtime_start_error_paths() {
     // Busy UDP port fails before touching TUN.
     let holder = UdpSocket::bind("127.0.0.1:0").unwrap();

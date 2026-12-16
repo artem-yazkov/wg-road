@@ -335,6 +335,28 @@ fn persistent_keepalive_keeps_session_alive() {
 }
 
 #[test]
+fn idle_persistent_keepalive_starts_and_rekeys_indefinitely() {
+    let mut p = Pair::new(false, None, Some(25));
+    // No application traffic: persistent keepalive itself must bring the
+    // tunnel up on the first timer tick.
+    p.tick_both(1_000);
+    assert!(p.c.peer_is_established(0));
+    assert!(p.s.peer_is_established(0));
+
+    for t in (2_000..=400_000).step_by(1_000) {
+        p.tick_both(t);
+    }
+    assert!(p.c.peer_is_established(0));
+    assert!(p.s.peer_is_established(0));
+    assert!(
+        p.c.stats().rekeys >= 2,
+        "idle persistent keepalive must rekey repeatedly, got {}",
+        p.c.stats().rekeys
+    );
+    assert!(p.s.stats().handshakes >= 3);
+}
+
+#[test]
 fn rekey_after_time_produces_new_session() {
     let mut p = Pair::new(false, None, None);
     p.client_send(b"first").unwrap();
