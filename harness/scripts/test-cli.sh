@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Non-privileged CLI parity and argument-parsing checks for Rust and C CLIs.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+bins=(
+    build/wg-client-rust
+    build/wg-server-rust
+    build/wg-client-c
+    build/wg-server-c
+)
+
+for bin in "${bins[@]}"; do
+    if [ ! -x "$bin" ]; then
+        echo "missing binary: $bin (run cmake build first)" >&2
+        exit 1
+    fi
+done
+
+value_flags=(
+    --private-key --peer-public-key --preshared-key --endpoint --listen --tun
+    --allowed-ips --persistent-keepalive --address --address6 --mtu --dns
+    --rest --rest-token --uapi --config --workers
+)
+bool_flags=(
+    --under-load --auto-under-load --redirect-gateway --gateway
+    --stats --print-stats --help -h
+)
+
+run_ok_help() {
+    local bin="$1"
+    shift
+    if ! "$bin" "$@" --help >/dev/null 2>&1; then
+        echo "[FAIL] $bin rejected documented options: $*" >&2
+        return 1
+    fi
+}
+
+for bin in "${bins[@]}"; do
+    for flag in "${value_flags[@]}"; do
+        case "$flag" in
+            --private-key|--peer-public-key|--preshared-key)
+                value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                ;;
+            --endpoint) value="127.0.0.1:51820" ;;
+            --listen) value="127.0.0.1:51820" ;;
+            --persistent-keepalive) value="25" ;;
+            --address) value="10.99.0.1/24" ;;
+            --address6) value="fd00:99::1/64" ;;
+            --mtu) value="1420" ;;
+            --dns) value="1.1.1.1" ;;
+            --rest) value="127.0.0.1:9090" ;;
+            --rest-token) value="secret" ;;
+            --uapi) value="/tmp/wg-road-cli-test.sock" ;;
+            --config) value="/tmp/wg-road-cli-test.conf" ;;
+            --workers) value="2" ;;
+            --tun) value="wg-test" ;;
+            --allowed-ips) value="0.0.0.0/0" ;;
+        esac
+        run_ok_help "$bin" "$flag" "$value"
+    done
+    for flag in "${bool_flags[@]}"; do
+        run_ok_help "$bin" "$flag"
+    done
+
+    # --genkey prints a base64 private/public pair (same format in Rust and C).
+    out="$("$bin" --genkey)"
+    if ! grep -Eq '^[A-Za-z0-9+/]{43}= [A-Za-z0-9+/]{43}=$' <<<"$out"; then
+        echo "[FAIL] $bin --genkey produced unexpected output: $out" >&2
+        exit 1
+    fi
+
+    # Unknown options and invalid numeric values must be rejected.
+    if "$bin" --bogus >/dev/null 2>&1; then
+        echo "[FAIL] $bin accepted unknown option --bogus" >&2
+        exit 1
+    fi
+    if "$bin" --mtu 10 >/dev/null 2>&1; then
+        echo "[FAIL] $bin accepted invalid --mtu 10" >&2
+        exit 1
+    fi
+    if "$bin" --workers 0 >/dev/null 2>&1; then
+        echo "[FAIL] $bin accepted invalid --workers 0" >&2
+        exit 1
+    fi
+done
+
+# Config-file mode must not silently ignore conflicting tunnel options.
+conf="$(mktemp)"
+trap 'rm -f "$conf"' EXIT
+cat >"$conf" <<'EOF'
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Listen = 0.0.0.0:51820
+[Peer]
+PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+AllowedIPs = 10.99.0.1/32
+EOF
+for bin in "${bins[@]}"; do
+    if out="$("$bin" --config "$conf" --workers 2 2>&1)"; then
+        echo "[FAIL] $bin accepted --config with --workers" >&2
+        exit 1
+    fi
+    if ! grep -qi 'config-file' <<<"$out"; then
+        echo "[FAIL] $bin: unexpected --config conflict error: $out" >&2
+        exit 1
+    fi
+done
+
+echo "CLI parity checks OK"

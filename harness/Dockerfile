@@ -25,7 +25,8 @@ COPY . .
 # build context, install a local workspace manifest for the wg-road crates.
 COPY harness/docker-workspace.toml Cargo.toml
 
-RUN rustup target add x86_64-unknown-linux-musl
+RUN rustup target add x86_64-unknown-linux-musl \
+    && rustup component add rustfmt clippy
 
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build --parallel \

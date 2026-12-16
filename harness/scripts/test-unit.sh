@@ -6,6 +6,24 @@ echo "== building Rust workspace and C CLIs with CMake =="
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
+echo "== formatting and clippy =="
+if cargo fmt --version >/dev/null 2>&1; then
+    cargo fmt --all -- --check
+else
+    echo "rustfmt not installed; skipping cargo fmt check" >&2
+fi
+if cargo clippy --version >/dev/null 2>&1; then
+    cargo clippy --workspace --all-targets -- -D warnings
+else
+    echo "clippy not installed; skipping clippy check" >&2
+fi
+
+echo "== CLI parity checks =="
+bash harness/scripts/test-cli.sh
+
+echo "== C sanitizer checks =="
+bash harness/scripts/test-c-sanitizers.sh
+
 echo "== core-rs unit tests =="
 cargo test --release -p core-rs --lib
 
