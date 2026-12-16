@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use zeroize::Zeroize;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ParsedConfig {
     pub private_key: Option<Key32>,
     pub listen: Option<SocketAddr>,
@@ -30,6 +30,30 @@ pub struct ParsedConfig {
     pub rest: Option<String>,
     pub workers: Option<usize>,
     pub peers: Vec<RuntimePeer>,
+}
+
+impl Default for ParsedConfig {
+    fn default() -> Self {
+        Self {
+            private_key: None,
+            listen: None,
+            tun_name: None,
+            address: None,
+            address6: None,
+            mtu: None,
+            dns: None,
+            under_load: false,
+            // Cookie/auto-under-load rate limiting is enabled by default so a
+            // valid-MAC1 initiation flood cannot force unbounded DH/AEAD work.
+            auto_under_load: true,
+            uapi_path: None,
+            redirect_gateway: false,
+            gateway: false,
+            rest: None,
+            workers: None,
+            peers: Vec::new(),
+        }
+    }
 }
 
 fn parse_bool(v: &str, key: &str) -> Result<bool, String> {
@@ -93,6 +117,16 @@ enum Section {
 }
 
 pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
+    parse_config_str_inner(text, true)
+}
+
+/// Parser variant that does not perform DNS resolution for peer endpoints.
+/// Used by fuzzing so arbitrary input cannot trigger blocking resolver calls.
+pub fn parse_config_str_no_dns(text: &str) -> Result<ParsedConfig, String> {
+    parse_config_str_inner(text, false)
+}
+
+fn parse_config_str_inner(text: &str, resolve_endpoints: bool) -> Result<ParsedConfig, String> {
     let mut cfg = ParsedConfig::default();
     let mut section = Section::None;
     let mut current_peer: Option<PeerBuilder> = None;
@@ -208,10 +242,14 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
                     }
                     "presharedkey" => peer.preshared_key = Some(parse_key_base64(val)?),
                     "endpoint" => {
-                        peer.endpoint = Some(
+                        let addr = if resolve_endpoints {
+                            crate::parse_or_resolve_endpoint(val)
+                                .map_err(|e| format!("invalid Endpoint at line {line_no}: {e}"))?
+                        } else {
                             val.parse::<SocketAddr>()
-                                .map_err(|e| format!("invalid Endpoint at line {line_no}: {e}"))?,
-                        )
+                                .map_err(|e| format!("invalid Endpoint at line {line_no}: {e}"))?
+                        };
+                        peer.endpoint = Some(addr);
                     }
                     "allowedips" => {
                         for part in val.split(',') {
@@ -434,6 +472,63 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(parse_config_file(path.to_str().unwrap()).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auto_under_load_defaults_on_and_can_be_disabled() {
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        let base = format!(
+            "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n"
+        );
+        let cfg = parse_config_str(&base).unwrap();
+        assert!(cfg.auto_under_load, "auto-under-load must default to on");
+        let cfg = parse_config_str(&format!(
+            "[Interface]\nPrivateKey={priv_b64}\nAutoUnderLoad=false\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n"
+        ))
+        .unwrap();
+        assert!(
+            !cfg.auto_under_load,
+            "explicit AutoUnderLoad=false must work"
+        );
+    }
+
+    #[test]
+    fn config_endpoint_supports_dns_hostnames() {
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        let text = format!(
+            "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\nEndpoint=localhost:51820\n"
+        );
+        let cfg = parse_config_str(&text).unwrap();
+        let ep = cfg.peers[0].endpoint.unwrap();
+        assert_eq!(ep.port(), 51820);
+        assert!(ep.ip().is_loopback());
+        let unresolved = parse_config_str_no_dns(&text).unwrap_err();
+        assert!(unresolved.contains("Endpoint"), "{unresolved}");
+        let direct = crate::parse_or_resolve_endpoint("127.0.0.1:1234").unwrap();
+        assert_eq!(direct, "127.0.0.1:1234".parse::<SocketAddr>().unwrap());
+        assert!(crate::parse_or_resolve_endpoint("").is_err());
+        assert!(crate::parse_or_resolve_endpoint("no-port").is_err());
+    }
+
+    #[test]
+    fn wg_quick_only_keys_are_rejected_not_silently_ignored() {
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        for (key, val) in [
+            ("PostUp", "ip link set up"),
+            ("PostDown", "true"),
+            ("SaveConfig", "true"),
+            ("FwMark", "51820"),
+            ("Table", "auto"),
+        ] {
+            let text = format!(
+                "[Interface]\nPrivateKey={priv_b64}\n{key}={val}\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n"
+            );
+            let err = parse_config_str(&text).unwrap_err();
+            assert!(err.contains("unknown Interface key"), "key {key}: {err}");
+        }
     }
 
     #[test]

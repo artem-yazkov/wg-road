@@ -23,7 +23,7 @@ value_flags=(
     --rest --rest-token --rest-token-file --uapi --config --workers
 )
 bool_flags=(
-    --under-load --auto-under-load --redirect-gateway --gateway
+    --under-load --auto-under-load --no-auto-under-load --redirect-gateway --gateway
     --stats --print-stats --help -h
 )
 

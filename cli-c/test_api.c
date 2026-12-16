@@ -97,6 +97,11 @@ int main(void) {
     bad.endpoint = "not-an-endpoint";
     CHECK(wg_ctx_new(&bad) == NULL, "invalid endpoint rejected");
     bad = cfg;
+    bad.endpoint = "localhost:12345";
+    wg_ctx *resolved_ctx = wg_ctx_new(&bad);
+    CHECK(resolved_ctx != NULL, "DNS hostname endpoint accepted");
+    wg_ctx_free(resolved_ctx);
+    bad = cfg;
     bad.allowed_ips = "not-a-cidr";
     CHECK(wg_ctx_new(&bad) == NULL, "invalid allowed_ips rejected");
     bad = cfg;

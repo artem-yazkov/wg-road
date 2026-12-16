@@ -24,7 +24,9 @@ typedef struct cli_opts {
     int persistent_keepalive;
     unsigned int workers;
     int under_load;
+    /* 1 = enabled, -1 = explicitly disabled, 0 = default (enabled). */
     int auto_under_load;
+    int auto_under_load_set;
     int redirect_gateway;
     int gateway;
     int print_stats;

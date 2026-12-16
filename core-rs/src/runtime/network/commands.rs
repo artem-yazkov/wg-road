@@ -3,6 +3,7 @@
 use crate::ipnet::AllowedIp;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,16 +14,27 @@ use std::time::{Duration, Instant};
 const NET_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolve well-known system binaries to absolute paths so a manipulated PATH
-/// cannot substitute a different executable when running as root. Falls back
-/// to the bare name for non-standard installations.
-fn resolve_program(name: &str) -> PathBuf {
+/// cannot substitute a different executable when running as root.
+///
+/// Deliberately does NOT fall back to a bare program name: if none of the
+/// trusted absolute directories contains the binary, fail closed instead of
+/// letting execvp search an attacker-controlled PATH entry.
+fn resolve_program(name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains('/') {
+        return Err(format!("invalid helper program name {name:?}"));
+    }
     for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(name);
-        if candidate.is_file() {
-            return candidate;
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+            return Ok(candidate);
         }
     }
-    PathBuf::from(name)
+    Err(format!(
+        "required helper executable {name:?} not found in /usr/sbin, /sbin, /usr/bin or /bin"
+    ))
 }
 
 fn run_with_timeout(
@@ -31,7 +43,7 @@ fn run_with_timeout(
     stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let resolved = resolve_program(program);
+    let resolved = resolve_program(program)?;
     let mut cmd = Command::new(&resolved);
     cmd.args(args);
     if stdin_data.is_some() {
@@ -182,12 +194,6 @@ pub(super) fn route_dev(line: &str) -> Option<&str> {
         .and_then(|i| toks.get(i + 1).copied())
 }
 
-pub(super) fn route_dev_exists(line: &str) -> bool {
-    route_dev(line)
-        .map(|dev| Path::new("/sys/class/net").join(dev).exists())
-        .unwrap_or(false)
-}
-
 /// Validate an interface name before it is embedded into an nftables script.
 /// Linux allows quotes and semicolons in interface names, so trusting route
 /// output verbatim would allow nft syntax injection. Dots/dashes/underscores
@@ -256,5 +262,31 @@ mod tests {
         let res = run_with_timeout("sh", &["-c", "sleep 5"], None, Duration::from_millis(50));
         assert!(res.is_err(), "stuck command must time out");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn resolve_program_uses_only_trusted_absolute_dirs() {
+        let sh = resolve_program("sh").unwrap();
+        assert!(sh.is_absolute() && sh.ends_with("sh"));
+        assert!(resolve_program("/bin/sh").is_err());
+        assert!(resolve_program("").is_err());
+        // A unique name that cannot exist in the trusted directories must fail
+        // closed even if an executable with that name exists in PATH.
+        let name = format!("wg-road-path-test-{}", std::process::id());
+        let base = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fake = base.join(&name);
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH");
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", base.display()));
+        let err = resolve_program(&name).unwrap_err();
+        match old_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(err.contains("not found"), "unexpected error: {err}");
     }
 }

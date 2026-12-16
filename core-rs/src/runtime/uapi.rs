@@ -12,7 +12,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -181,6 +181,14 @@ impl PersistentPeers {
                         return Err(format!(
                             "peer state path {} is not a directory",
                             parent.display()
+                        ));
+                    }
+                    let euid = unsafe { libc::geteuid() };
+                    if pm.uid() != euid {
+                        return Err(format!(
+                            "peer state dir {} is owned by uid {} (expected {euid})",
+                            parent.display(),
+                            pm.uid()
                         ));
                     }
                     if pm.permissions().mode() & 0o077 != 0 {
@@ -373,6 +381,14 @@ impl PersistentPeers {
                             parent.display()
                         ));
                     }
+                    let euid = unsafe { libc::geteuid() };
+                    if meta.uid() != euid {
+                        return Err(format!(
+                            "peer state dir {} is owned by uid {} (expected {euid})",
+                            parent.display(),
+                            meta.uid()
+                        ));
+                    }
                     if meta.permissions().mode() & 0o077 != 0 {
                         return Err(format!(
                             "peer state dir {} is accessible by group/other; chmod 700 it or set WG_STATE_DIR to a private directory",
@@ -382,14 +398,27 @@ impl PersistentPeers {
                 }
             }
         }
-        let tmp = format!("{path}.tmp.{}", std::process::id());
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "peer state {path} must be a regular file (not a symlink)"
+                ));
+            }
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!(
+            "{path}.tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         let data = Zeroizing::new(self.format());
         let res = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&tmp)?;
             f.write_all(data.as_bytes())?;
             f.sync_all()?;

@@ -38,9 +38,11 @@ pub enum Action {
         peer: Option<usize>,
         dest: SocketAddr,
         data: Vec<u8>,
-        /// Plaintext inner packet when this datagram carries transport data
-        /// (used by the runtime for TCP analytics on actual sends).
-        plaintext: Option<Vec<u8>>,
+        /// Length of the original inner IP packet (0 for keepalives/handshakes).
+        plaintext_len: usize,
+        /// Parsed TCP metadata when this datagram carries inner TCP data,
+        /// used by the runtime for analytics without copying the full packet.
+        tcp: Option<crate::tcp::TcpPacket>,
     },
     DeliverPacket {
         peer: usize,
@@ -405,15 +407,17 @@ fn send_transport_packet(
         peer.tx_packets += 1;
         peer.tx_bytes += plaintext.len() as u64;
     }
+    let tcp = if plaintext.is_empty() {
+        None
+    } else {
+        crate::tcp::parse_tcp(plaintext)
+    };
     out.push(Action::SendDatagram {
         peer: Some(peer_idx),
         dest,
         data,
-        plaintext: if plaintext.is_empty() {
-            None
-        } else {
-            Some(plaintext.to_vec())
-        },
+        plaintext_len: plaintext.len(),
+        tcp,
     });
     Ok(())
 }
@@ -947,7 +951,8 @@ impl Engine {
                     peer: Some(peer_idx),
                     dest: endpoint,
                     data: msg,
-                    plaintext: None,
+                    plaintext_len: 0,
+                    tcp: None,
                 });
             }
             Err(_) => {
@@ -1077,7 +1082,8 @@ impl Engine {
                     peer: None,
                     dest: src,
                     data: reply.encode(),
-                    plaintext: None,
+                    plaintext_len: 0,
+                    tcp: None,
                 });
                 return Ok(());
             }
@@ -1170,7 +1176,8 @@ impl Engine {
             peer: Some(peer_idx),
             dest: src,
             data: resp,
-            plaintext: None,
+            plaintext_len: 0,
+            tcp: None,
         });
         Ok(())
     }

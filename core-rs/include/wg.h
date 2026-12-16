@@ -26,7 +26,7 @@ typedef struct wg_config {
     const char *tun_name;               /* TUN interface name, NULL/"" -> "wg0" */
     const char *peer_public_key;        /* remote static public key (base64, required) */
     const char *preshared_key;          /* optional base64 PSK, NULL/"" -> none */
-    const char *endpoint;               /* remote UDP endpoint "ip:port", optional for server */
+    const char *endpoint;               /* remote UDP endpoint "ip:port" or "host:port", optional for server */
     const char *allowed_ips;            /* comma-separated CIDR list, e.g. "0.0.0.0/0" */
     uint16_t persistent_keepalive_secs; /* 0 -> disabled */
     int under_load;                     /* non-zero enables cookie replies */
@@ -37,7 +37,7 @@ typedef struct wg_config {
     uint32_t workers;                   /* protocol worker shards, 0 -> default */
     const char *address6;               /* optional IPv6 TUN CIDR */
     const char *dns;                    /* optional DNS resolver IP written while running */
-    int auto_under_load;                /* automatically enable cookies under handshake flood */
+    int auto_under_load;                /* 0 = default (enabled), 1 = enabled, -1 = disabled */
     const char *uapi_path;              /* optional UAPI Unix socket path */
 } wg_config;
 

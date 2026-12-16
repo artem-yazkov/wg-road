@@ -1,6 +1,6 @@
 use core_rs::engine::Stats;
 use core_rs::runtime::{parse_runtime_peer, AnalyticsHandle, Runtime, RuntimeConfig, RuntimePeer};
-use core_rs::{parse_key_base64, Engine};
+use core_rs::{parse_key_base64, parse_or_resolve_endpoint, Engine};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -25,7 +25,7 @@ extern "C" fn signal_handler(_: libc::c_int) {
 
 fn usage(role: Role) -> &'static str {
     match role {
-        Role::Client => "wg-client-rust --private-key BASE64 --peer-public-key BASE64 --endpoint IP:PORT [options]\n",
+        Role::Client => "wg-client-rust --private-key BASE64 --peer-public-key BASE64 --endpoint HOST:PORT [options]\n",
         Role::Server => "wg-server-rust --private-key BASE64 --peer-public-key BASE64 [--listen IP:PORT] [options]\n",
     }
 }
@@ -52,6 +52,7 @@ struct CliOptions {
     redirect_gateway: bool,
     gateway: bool,
     auto_under_load: bool,
+    auto_under_load_set: bool,
     uapi: Option<String>,
     print_stats: bool,
     genkey: bool,
@@ -80,7 +81,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         under_load: false,
         redirect_gateway: false,
         gateway: false,
-        auto_under_load: false,
+        auto_under_load: true,
+        auto_under_load_set: false,
         uapi: None,
         print_stats: false,
         genkey: false,
@@ -101,7 +103,14 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--under-load" => o.under_load = true,
             "--redirect-gateway" => o.redirect_gateway = true,
             "--gateway" => o.gateway = true,
-            "--auto-under-load" => o.auto_under_load = true,
+            "--auto-under-load" => {
+                o.auto_under_load = true;
+                o.auto_under_load_set = true;
+            }
+            "--no-auto-under-load" => {
+                o.auto_under_load = false;
+                o.auto_under_load_set = true;
+            }
             "--uapi" => o.uapi = Some(need("--uapi")?),
             "--genkey" => o.genkey = true,
             "--print-stats" | "--stats" => o.print_stats = true,
@@ -186,7 +195,7 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
             || o.mtu.is_some()
             || o.persistent_keepalive.is_some()
             || o.under_load
-            || o.auto_under_load
+            || o.auto_under_load_set
             || o.uapi.is_some()
             || o.redirect_gateway
             || o.gateway
@@ -226,7 +235,7 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
         None => None,
     };
     let endpoint: Option<SocketAddr> = match o.endpoint.take() {
-        Some(s) if !s.is_empty() => Some(s.parse().map_err(|e| format!("invalid endpoint: {e}"))?),
+        Some(s) if !s.is_empty() => Some(parse_or_resolve_endpoint(&s)?),
         _ => {
             if role == Role::Client {
                 return Err("--endpoint is required for client".to_string());
@@ -439,44 +448,63 @@ fn http_response_for(request: &str, analytics: &AnalyticsHandle, token: Option<&
 
 const REST_WORKERS: usize = 8;
 const MAX_REST_QUEUE: usize = 1024;
+const MAX_REST_PENDING: usize = 1024;
 const MAX_REST_REQUEST: usize = 16 * 1024;
 
+struct RestRequest {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    too_large: bool,
+}
+
 struct RestQueue {
-    streams: VecDeque<TcpStream>,
+    requests: VecDeque<RestRequest>,
     stopping: bool,
+}
+
+struct PendingConn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    deadline: Instant,
+}
+
+enum PendingStatus {
+    Open,
+    Complete { too_large: bool },
+    Closed,
 }
 
 const REST_REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
-fn handle_rest_stream(mut stream: TcpStream, analytics: &AnalyticsHandle, token: Option<&str>) {
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let deadline = Instant::now() + REST_REQUEST_DEADLINE;
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let mut too_large = false;
+fn read_pending_conn(p: &mut PendingConn, chunk: &mut [u8]) -> PendingStatus {
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(500))));
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
+        match p.stream.read(chunk) {
+            Ok(0) => return PendingStatus::Closed,
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
+                p.buf.extend_from_slice(&chunk[..n]);
+                if p.buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    return PendingStatus::Complete { too_large: false };
                 }
-                if buf.len() >= MAX_REST_REQUEST {
-                    too_large = true;
-                    break;
+                if p.buf.len() >= MAX_REST_REQUEST {
+                    return PendingStatus::Complete { too_large: true };
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => return PendingStatus::Closed,
         }
     }
-    let resp = if too_large {
+    if Instant::now() >= p.deadline {
+        return PendingStatus::Complete { too_large: false };
+    }
+    PendingStatus::Open
+}
+
+fn handle_rest_request(mut req: RestRequest, analytics: &AnalyticsHandle, token: Option<&str>) {
+    let _ = req
+        .stream
+        .set_write_timeout(Some(Duration::from_millis(500)));
+    let resp = if req.too_large {
         let body = "{\"error\":\"request too large\"}";
         format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -484,11 +512,11 @@ fn handle_rest_stream(mut stream: TcpStream, analytics: &AnalyticsHandle, token:
             body
         )
     } else {
-        let req = String::from_utf8_lossy(&buf);
-        http_response_for(&req, analytics, token)
+        let req_str = String::from_utf8_lossy(&req.buf);
+        http_response_for(&req_str, analytics, token)
     };
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
+    let _ = req.stream.write_all(resp.as_bytes());
+    let _ = req.stream.flush();
 }
 
 fn rest_worker(
@@ -498,7 +526,7 @@ fn rest_worker(
 ) {
     let (lock, cv) = &*queue;
     loop {
-        let stream = {
+        let req = {
             let mut q = match lock.lock() {
                 Ok(q) => q,
                 Err(_) => return,
@@ -507,8 +535,8 @@ fn rest_worker(
                 if q.stopping {
                     return;
                 }
-                if let Some(stream) = q.streams.pop_front() {
-                    break stream;
+                if let Some(req) = q.requests.pop_front() {
+                    break req;
                 }
                 q = match cv.wait(q) {
                     Ok(q) => q,
@@ -516,7 +544,7 @@ fn rest_worker(
                 };
             }
         };
-        handle_rest_stream(stream, &analytics, token.as_ref().map(|t| t.as_str()));
+        handle_rest_request(req, &analytics, token.as_ref().map(|t| t.as_str()));
     }
 }
 
@@ -600,7 +628,7 @@ fn serve_rest(
 ) {
     let queue = Arc::new((
         Mutex::new(RestQueue {
-            streams: VecDeque::new(),
+            requests: VecDeque::new(),
             stopping: false,
         }),
         Condvar::new(),
@@ -635,48 +663,104 @@ fn serve_rest(
     }
     let _ = ready.send(Ok(()));
     let listener_fd = listener.as_raw_fd();
+    let mut pending: Vec<PendingConn> = Vec::new();
+    let mut chunk = [0u8; 1024];
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
+        let mut pfds = Vec::with_capacity(1 + pending.len());
+        pfds.push(libc::pollfd {
             fd: listener_fd,
             events: libc::POLLIN,
             revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if ready < 0 {
+        });
+        for p in &pending {
+            pfds.push(libc::pollfd {
+                fd: p.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let ready_count = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 25) };
+        if ready_count < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if ready == 0 {
-            continue;
+        if pfds[0].revents & libc::POLLIN != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if pending.len() >= MAX_REST_PENDING {
+                            continue;
+                        }
+                        if stream.set_nonblocking(true).is_err() {
+                            continue;
+                        }
+                        pending.push(PendingConn {
+                            stream,
+                            buf: Vec::with_capacity(256),
+                            deadline: Instant::now() + REST_REQUEST_DEADLINE,
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
         }
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let mut q = match queue.0.lock() {
-                        Ok(q) => q,
-                        Err(_) => break,
+        // Drive all pending connections non-blocking in the accept thread. Slow
+        // or trickling clients therefore never occupy the small worker pool;
+        // workers only write prepared responses for fully received requests.
+        let mut i = 0;
+        while i < pending.len() {
+            let status = read_pending_conn(&mut pending[i], &mut chunk);
+            match status {
+                PendingStatus::Open => {
+                    i += 1;
+                }
+                PendingStatus::Closed => {
+                    let conn = pending.swap_remove(i);
+                    if conn.buf.is_empty() {
+                        continue;
+                    }
+                    let _ = conn.stream.set_nonblocking(false);
+                    let req = RestRequest {
+                        stream: conn.stream,
+                        buf: conn.buf,
+                        too_large: false,
                     };
-                    if q.streams.len() < MAX_REST_QUEUE {
-                        q.streams.push_back(stream);
-                        drop(q);
-                        queue.1.notify_one();
+                    if let Ok(mut q) = queue.0.lock() {
+                        if q.requests.len() < MAX_REST_QUEUE {
+                            q.requests.push_back(req);
+                            drop(q);
+                            queue.1.notify_one();
+                        }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                PendingStatus::Complete { too_large } => {
+                    let conn = pending.swap_remove(i);
+                    let _ = conn.stream.set_nonblocking(false);
+                    let req = RestRequest {
+                        stream: conn.stream,
+                        buf: conn.buf,
+                        too_large,
+                    };
+                    if let Ok(mut q) = queue.0.lock() {
+                        if q.requests.len() < MAX_REST_QUEUE {
+                            q.requests.push_back(req);
+                            drop(q);
+                            queue.1.notify_one();
+                        }
+                    }
+                }
             }
         }
     }
+    pending.clear();
     if let Ok(mut q) = queue.0.lock() {
         q.stopping = true;
-        // Drop queued but not-yet-started requests so shutdown is not delayed
-        // behind a backlog of slow clients.
-        q.streams.clear();
+        q.requests.clear();
     }
     queue.1.notify_all();
     for worker in workers {
@@ -998,6 +1082,47 @@ mod tests {
     }
 
     #[test]
+    fn rest_server_slow_clients_do_not_starve_fast_requests() {
+        let server = RestServer::start(
+            "127.0.0.1:0",
+            sample_analytics(),
+            Some("secret".to_string()),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let mut slow = Vec::new();
+        for _ in 0..64 {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // Partial headers only: the old blocking worker model let 8 such
+            // connections occupy every worker for the full request deadline.
+            stream.write_all(b"GET /health HTTP/1.1\r\n").unwrap();
+            slow.push(stream);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "fast request was starved: {resp:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "fast request took too long: {:?}",
+            start.elapsed()
+        );
+        drop(slow);
+        drop(server);
+    }
+
+    #[test]
     fn cli_loads_multi_peer_config_file() {
         let (priv_b64, _) = keygen_b64().unwrap();
         let p1 = keygen_b64().unwrap().1;
@@ -1099,6 +1224,59 @@ mod tests {
         assert!(parse_args(&["--bogus".into()]).is_err());
         assert!(parse_args(&["--workers".into(), "0".into()]).is_err());
         assert!(parse_args(&["--workers".into(), "999".into()]).is_err());
+    }
+
+    #[test]
+    fn cli_auto_under_load_defaults_on_and_can_be_disabled() {
+        let default_opts = parse_args(&[]).unwrap();
+        assert!(default_opts.auto_under_load);
+        assert!(!default_opts.auto_under_load_set);
+        let disabled = parse_args(&["--no-auto-under-load".into()]).unwrap();
+        assert!(!disabled.auto_under_load);
+        assert!(disabled.auto_under_load_set);
+        // The default must not be treated as an explicit conflicting option
+        // when config-file mode is used.
+        let (priv_b64, _) = keygen_b64().unwrap();
+        let peer = keygen_b64().unwrap().1;
+        let path = "/tmp/cli-rs-test-auto-under-load.conf";
+        let text = format!(
+            "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={peer}\nAllowedIPs=10.0.0.1/32\n"
+        );
+        std::fs::write(path, text).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opts = parse_args(&["--config".into(), path.into()]).unwrap();
+        let (cfg, _) = build_config(Role::Server, opts).unwrap();
+        assert!(cfg.auto_under_load);
+        let opts = parse_args(&[
+            "--config".into(),
+            path.into(),
+            "--no-auto-under-load".into(),
+        ])
+        .unwrap();
+        assert!(build_config(Role::Server, opts).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cli_endpoint_accepts_dns_hostname() {
+        let (priv_b64, _) = keygen_b64().unwrap();
+        let peer = keygen_b64().unwrap().1;
+        let args: Vec<String> = vec![
+            "--private-key".into(),
+            priv_b64,
+            "--peer-public-key".into(),
+            peer,
+            "--endpoint".into(),
+            "localhost:51820".into(),
+            "--allowed-ips".into(),
+            "10.0.0.0/24".into(),
+        ];
+        let o = parse_args(&args).unwrap();
+        let (cfg, _) = build_config(Role::Client, o).unwrap();
+        let ep = cfg.peers[0].endpoint.unwrap();
+        assert_eq!(ep.port(), 51820);
+        assert!(ep.ip().is_loopback());
     }
 
     #[test]

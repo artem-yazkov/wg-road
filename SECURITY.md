@@ -46,14 +46,34 @@ Before deploying a build in a security-sensitive environment:
 - Restrict access to the UAPI and TUN helper Unix sockets (both are mode
   `0600`); runtime files are scoped by `/proc/self/ns/net` inode so separate
   network namespaces do not share locks, sockets or state files.
+- Runtime directories under `/run/wg-rs-netns-<inode>` must be real
+  directories (not symlinks), owned by the daemon's effective uid and mode
+  `0700`; the daemon refuses unsafe directories and opens lock/state files
+  with `O_NOFOLLOW`. Do not pre-create these directories with a different
+  owner.
 - Persisted UAPI peer state stores PSKs in a mode `0600` file inside a mode
-  `0700` directory. Protect `WG_STATE_DIR` accordingly. Corrupt or insecure
-  state files are logged and ignored at startup rather than blocking the live
-  service.
+  `0700` directory owned by the effective uid. Protect `WG_STATE_DIR`
+  accordingly. Corrupt or insecure state files are logged and ignored at
+  startup rather than blocking the live service.
+- Automatic cookie/under-load protection is enabled by default. Disable it
+  (`--no-auto-under-load` / `AutoUnderLoad=false`) only for controlled
+  benchmarks; doing so on an untrusted network exposes handshake workers to
+  valid-MAC1 initiation floods.
+- Endpoint hostnames in config/CLI/C ABI are resolved through the system
+  resolver; DNS resolution happens before TUN setup and resolution failures
+  abort startup. The UAPI accepts literal socket addresses only.
 - The daemon requires `CAP_NET_ADMIN` to manage TUN/routes/NAT/DNS and runs as
   root under the provided systemd units (capability-bounded with
   `NoNewPrivileges`, `ProtectSystem=full`, `RestrictAddressFamilies` and
   related directives). Use a dedicated host/VM/container if stronger
   privilege separation is required.
-- Network configuration uses `ip`, `nft` and `resolvectl`; commands have a
-  timeout and egress interface names are validated before nft script use.
+- Network configuration uses `ip`, `nft` and `resolvectl` resolved only from
+  `/usr/sbin`, `/sbin`, `/usr/bin` or `/bin` (fails closed if absent; no PATH
+  fallback); commands have a 10 second timeout and egress interface names are
+  validated before nft script use. Network state write failures abort setup
+  instead of silently skipping crash-reconciliation state.
+- The Rust REST server reads pending requests non-blocking in the accept thread
+  (up to 1024 slow/pending connections) and keeps the 8 response workers free
+  for complete requests; the C server relies on libmicrohttpd connection,
+  memory, timeout and per-IP limits. Neither speaks TLS; use loopback or a TLS
+  reverse proxy.

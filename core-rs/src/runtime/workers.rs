@@ -17,7 +17,7 @@ use crate::crypto::Key32;
 use crate::engine::{ip_destination, ip_source, Action, Engine, PeerConfig, Stats};
 use crate::handshake::process_initiation;
 use crate::ipnet::RouteTable;
-use crate::tcp::{AnalyticsShard, AnalyticsSnapshot, TrafficStats};
+use crate::tcp::{AnalyticsShard, AnalyticsSnapshot, TcpPacket, TrafficStats};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -564,22 +564,24 @@ fn shard_worker(
             engine.tick(now_ms, &mut actions);
         }
         let mut udp_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
-        let mut send_meta: Vec<Option<(usize, usize, Vec<u8>)>> = Vec::new();
-        let mut analytics_events: Vec<(usize, Vec<u8>)> = Vec::new();
+        type SendMeta = Option<(usize, usize, usize, Option<TcpPacket>)>;
+        let mut send_meta: Vec<SendMeta> = Vec::new();
+        let mut analytics_events: Vec<(usize, TcpPacket)> = Vec::new();
         for action in actions.drain(..) {
             match action {
                 Action::SendDatagram {
                     peer,
                     dest,
                     data,
-                    plaintext,
+                    plaintext_len,
+                    tcp,
                 } => {
-                    let meta = match (peer, plaintext) {
-                        (Some(local_peer), Some(packet)) => local_to_global
+                    let meta = match peer {
+                        Some(local_peer) if plaintext_len > 0 => local_to_global
                             .get(local_peer)
                             .copied()
                             .filter(|global| *global != usize::MAX)
-                            .map(|global| (local_peer, global, packet)),
+                            .map(|global| (local_peer, global, plaintext_len, tcp)),
                         _ => None,
                     };
                     udp_batch.push((dest, data));
@@ -613,8 +615,8 @@ fn shard_worker(
                                 let traffic = peer_traffic.entry(peer).or_default();
                                 traffic.rx_packets += 1;
                                 traffic.rx_bytes += packet.len() as u64;
-                                if crate::tcp::is_tcp_packet(&packet) {
-                                    analytics_events.push((global_peer, packet));
+                                if let Some(tcp) = crate::tcp::parse_tcp(&packet) {
+                                    analytics_events.push((global_peer, tcp));
                                 }
                             }
                         }
@@ -633,19 +635,21 @@ fn shard_worker(
                     .queue_drops
                     .fetch_add(dropped as u64, Ordering::Relaxed);
             }
-            for (local_peer, global_peer, packet) in send_meta.into_iter().take(sent).flatten() {
+            for (local_peer, global_peer, plaintext_len, tcp) in
+                send_meta.into_iter().take(sent).flatten()
+            {
                 let traffic = peer_traffic.entry(local_peer).or_default();
                 traffic.tx_packets += 1;
-                traffic.tx_bytes += packet.len() as u64;
-                if crate::tcp::is_tcp_packet(&packet) {
-                    analytics_events.push((global_peer, packet));
+                traffic.tx_bytes += plaintext_len as u64;
+                if let Some(tcp) = tcp {
+                    analytics_events.push((global_peer, tcp));
                 }
             }
         }
         if !analytics_events.is_empty() {
             if let Ok(mut a) = shared.analytics.lock() {
                 for (global_peer, packet) in &analytics_events {
-                    a.observe(*global_peer, packet, now_ms);
+                    a.observe_parsed(*global_peer, packet, now_ms);
                 }
             }
         }

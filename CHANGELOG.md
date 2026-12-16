@@ -1,5 +1,65 @@
 # Changelog
 
+## [Unreleased] - production hardening pass 4
+
+### Fixed / hardened
+
+- Added `NetworkBackend` abstraction (`backend.rs`) with `SystemBackend` and a
+  scripted `FakeBackend`; `NetworkGuard` now records every applied network
+  mutation in a rollback journal, replays it in reverse on apply failure and
+  during shutdown, removes the state file only after complete rollback, and
+  keeps pending steps + state file when rollback fails for next-start
+  reconciliation. Restores/removes `/etc/resolv.conf` correctly when the file
+  was absent before apply.
+- Added fault-injection unit tests covering endpoint-route rollback, failed
+  rollback state retention, gateway forwarding/nft rollback, resolver backup
+  restore/cleanup, absent resolv.conf rollback and successful cleanup.
+- IPv6 fragmented TCP analytics now parses the first fragment (offset 0) even
+  when the more-fragments bit (`M=1`) is set; later fragments remain ignored
+  without full reassembly. Added coverage for atomic, first, non-first and
+  truncated fragments.
+- Verification in this pass: workspace tests **164 passed** (core lib 115),
+  stress 7/7, Rust ASan/TSan 115/115, C ASan/UBSan via `test-unit.sh`,
+  conformance 32/32, gateway 4/4, REST auth, crash reconciliation, systemd
+  checks, fuzz targets compile.
+
+## [Unreleased] - production hardening pass 3
+
+### Fixed / hardened
+
+- Runtime directory `/run/wg-rs-netns-<inode>` now must be a real directory
+  (not a symlink), owned by the effective uid and mode `0700`. Lock files,
+  network state temp files and persisted peer-state writes use `O_NOFOLLOW` +
+  `create_new` temp names (state writes also refuse symlink targets); persisted
+  peer-state directories are verified by owner as well as mode.
+- Network state persistence failures now abort setup instead of being silently
+  ignored; cleanup command failures emit `network_cleanup_failed` warnings.
+  `ip`/`nft`/`resolvectl` resolution no longer falls back to `PATH`, and helper
+  programs must be executable files under `/usr/sbin`, `/sbin`, `/usr/bin` or
+  `/bin`.
+- Automatic under-load/cookie protection is enabled by default for Rust/C CLIs
+  and config files (`--no-auto-under-load` / `AutoUnderLoad=false` disables).
+  C ABI `auto_under_load`: `0` = default enabled, positive = enabled, negative
+  = disabled.
+- Endpoint hostnames (`HOST:PORT`) are resolved via the system resolver in
+  config files, Rust/C CLIs and the C ABI (IPv4 preferred); config fuzzing uses
+  a no-DNS parser variant. UAPI endpoints remain literal socket addresses.
+- Rust REST server accept loop now polls up to 1024 pending/slow connections
+  non-blocking and only queues complete requests for response workers,
+  preventing slowloris starvation of the 8-worker pool.
+- Data path no longer copies full plaintext packets into
+  `Action::SendDatagram` for analytics; it carries inner length plus optional
+  parsed `TcpPacket` metadata. Analytics behavior is unchanged while avoiding
+  per-packet plaintext duplication.
+- Added tests for runtime-directory/lock/state symlink & ownership checks,
+  trusted helper resolution, CLI/config auto-under-load defaults, DNS endpoint
+  resolution, wg-quick-only key rejection, REST slowloris resistance, send-side
+  TCP observation, DSCP/ECN preservation and IPv6 atomic fragment tracking.
+- Documentation updated with pass-3 verification results (157 workspace tests +
+  stress 7/7, Rust ASan/TSan 108/108, C ASan/UBSan via unit suite, conformance
+  32/32, gateway 4/4, REST auth, crash reconciliation, systemd checks).
+
+
 ## [1.0.0] - 2026-12-16
 
 ### Fixed / hardened (production readiness pass)

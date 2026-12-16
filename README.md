@@ -59,6 +59,8 @@ This is a userspace implementation only; it does not contain a kernel module.
 - [Verification results](#verification-results)
   - [Local verification 2026-12-16](#local-verification-2026-12-16)
   - [Production hardening verification 2026-12-16](#production-hardening-verification-2026-12-16)
+  - [Production hardening pass 3 verification 2026-12-16](#production-hardening-pass-3-verification-2026-12-16)
+  - [Production hardening pass 4 verification 2026-12-16](#production-hardening-pass-4-verification-2026-12-16)
   - [What to record for future runs](#what-to-record-for-future-runs)
 - [Limitations and known gaps](#limitations-and-known-gaps)
   - [Implemented and tested](#implemented-and-tested)
@@ -162,13 +164,14 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --private-key BASE64            local private key (required unless --config/--genkey)
 --peer-public-key BASE64        peer public key (required unless --config/--genkey)
 --preshared-key BASE64          optional pre-shared key
---endpoint IP:PORT              required for client; optional for server
+--endpoint HOST:PORT            IP:PORT or DNS hostname:PORT; required for client, optional for server
 --listen IP:PORT                default client 0.0.0.0:0, server 0.0.0.0:51820
 --tun NAME                      default wg0
 --allowed-ips CIDR[,CIDR...]    default 0.0.0.0/0
 --persistent-keepalive SECONDS  0 disables
---under-load                    enable cookie replies
---auto-under-load               enable cookies above 100 handshakes/s (per-IP or global)
+--under-load                    always require valid MAC2 cookie replies
+--auto-under-load               enable cookies automatically above 100 handshakes/s (default)
+--no-auto-under-load            disable automatic cookie/under-load protection
 --workers N                     protocol shards (1..64, default CPUs clamped 1..8)
 --address CIDR                  assign IPv4 address/MTU to TUN and bring it up
 --address6 CIDR                 assign IPv6 address to TUN
@@ -195,20 +198,22 @@ accessible by group/other (`chmod 600`).
 ### Multi-peer config file
 
 Case-insensitive keys; `#` and `;` start comments; duplicate peer keys and
-unknown sections/keys are rejected.
+unknown sections/keys are rejected. wg-quick-only keys such as `PostUp`,
+`PostDown`, `SaveConfig`, `FwMark` and `Table` are rejected explicitly rather
+than silently ignored. `AutoUnderLoad` defaults to `true`.
 
 `[Interface]`:
 
 - `PrivateKey`, `Listen`/`ListenAddr`, `ListenPort`
 - `Address`, `Address6`, `Dns`
 - `Tun`/`TunName`, `MTU` (>= 68)
-- `UnderLoad`, `AutoUnderLoad`, `Gateway`, `RedirectGateway`
+- `UnderLoad`, `AutoUnderLoad` (default `true`), `Gateway`, `RedirectGateway`
 - `Rest`, `Uapi`, `Workers` (1..64)
 
 `[Peer]`:
 
 - `PublicKey` (required), `PresharedKey`
-- `Endpoint`
+- `Endpoint` (`IP:PORT` or `HOST:PORT`; hostnames are resolved through the system resolver, IPv4 preferred)
 - `AllowedIPs` (required, comma-separated CIDRs)
 - `PersistentKeepalive`
 
@@ -372,9 +377,10 @@ In the sharded runtime an interface-wide `HandshakeGate` performs cheap checks
 before expensive DH/AEAD work:
 
 1. parse initiation and verify MAC1;
-2. decide under-load mode (`--under-load`, or `--auto-under-load` using a
-   bounded per-IP map plus a global handshake-rate window so distributed
-   source-IP floods also trigger cookies);
+2. decide under-load mode (`--under-load`, or automatic under-load enabled by
+   default: `--auto-under-load`; disable with `--no-auto-under-load` or
+   `AutoUnderLoad=false`; uses a bounded per-IP map plus a global
+   handshake-rate window so distributed source-IP floods also trigger cookies);
 3. when under load verify MAC2 with the current/previous cookie secret;
 4. if MAC2 is missing/invalid, build and send a cookie reply immediately;
 5. only accepted initiations are queued into the bounded handshake pool
@@ -473,7 +479,13 @@ provides:
 
 #### Network guard
 
-`runtime/network.rs` manages per-TUN state with RAII cleanup:
+`runtime/network.rs` manages per-TUN state with RAII cleanup. All host
+mutations go through the `NetworkBackend` trait (`SystemBackend` in production,
+`FakeBackend` with scripted failures in tests). Every applied mutation is
+recorded as an inverse `RollbackStep` in a transaction journal; on any apply
+error the journal is replayed in reverse order, and if rollback itself fails the
+incomplete steps remain in the journal and the crash-reconciliation state file
+is retained for the next start. Normal shutdown replays the same journal.
 
 - IPv4 TUN address/MTU/up; optional IPv6 address;
 - `--redirect-gateway`: IPv4 default route always, IPv6 default route when
@@ -483,12 +495,19 @@ provides:
 - `--gateway`: IPv4/IPv6 forwarding and nftables masquerade tables named
   `wg_rs_nat_<tun>` / `wg_rs_nat6_<tun>`;
 - `--dns`: `resolvectl` when systemd-resolved is active, otherwise backs up
-  and replaces `/etc/resolv.conf` and restores it on cleanup;
+  and replaces `/etc/resolv.conf` and restores it on cleanup (including
+  removing a file that did not exist before apply);
 - `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` records routes, resolved fallback default routes,
   DNS mode, previous forwarding sysctls, NAT table ownership and explicit
   `redirect4`/`redirect6` flags after each mutation so a stale state from a
   crashed (`SIGKILL`) run is reconciled on the next start. Legacy state files
   without fallback/redirect fields are parsed with inferred redirect flags.
+  State writes use `create_new`+`O_NOFOLLOW` temp files and fail startup if
+  persistence fails (previously errors were silently ignored); rollback
+  command failures emit `network_cleanup_failed` warnings and keep the state
+  file when reconciliation is still needed. `ip`, `nft` and
+  `resolvectl` are resolved only from trusted absolute directories and fail
+  closed if absent (no `PATH` fallback).
 - Resource ownership is computed by kind (`ResourceOwners`: gateway NAT/
   forwarding, IPv4/IPv6 redirect, resolv DNS) from active TUN state files, not
   from parsing `nft list tables`; each cleanup/reconcile step only skips the
@@ -521,16 +540,20 @@ is persisted atomically and merged over configured peers on startup.
 #### TCP analytics and REST
 
 The runtime observes TCP/TX packets only after `sendmmsg` reports them sent
-(`Action::SendDatagram.plaintext`, including queued packets flushed later) and
-observes RX only after a successful TUN write; traffic counters are maintained
-from those successful sends/writes and published periodically. `TcpTracker` counts a
+(`Action::SendDatagram` carries `plaintext_len` and optional parsed `TcpPacket`
+metadata, including queued packets flushed later; the full plaintext packet is
+no longer copied into the action) and observes RX only after a successful TUN
+write; traffic counters are maintained from those successful sends/writes and
+published periodically. `TcpTracker` counts a
 connection on the three-way handshake (`SYN -> SYN-ACK -> ACK`), closes it on
 both FINs, RST, or 120 s idle timeout, caps tracked flows per peer
 (`MAX_TRACKED_FLOWS_PER_PEER = 262_144`) and per shard
 (`MAX_TRACKED_FLOWS_PER_SHARD = 524_288`, dropping new SYN tracking beyond the
 cap; full-table idle sweeps triggered by SYN floods are throttled while the
 periodic tick sweep still runs), handles IPv4 and IPv6 (including IPv6
-extension headers, ignoring non-atomic fragments), and tracks traffic and
+extension headers; the first fragment with offset 0 is parsed even with M=1,
+while non-first fragments are ignored because they carry no TCP header), and
+tracks traffic and
 handshake counters. Analytics use a sparse per-shard map and shared peer-key
 registry; removed peer keys/slots are reused, cumulative opened/closed/failed
 counters stay monotonic for Prometheus while only the active gauge decreases on
@@ -539,8 +562,12 @@ peer removal.
 Rust CLIs expose REST with a fixed pool of 8 worker threads and a bounded
 connection queue (1024), request header limit 16 KiB, per-request deadline,
 graceful shutdown that drops unstarted queued clients, and constant-time token
-comparison. C CLIs use GNU libmicrohttpd with the same
-endpoints, token checks, pagination and IPv4/IPv6 host binding.
+comparison. The accept thread drives up to 1024 pending connections
+non-blocking (poll + partial request buffers); slow/trickling clients never
+occupy the 8 response workers, mitigating slowloris starvation. C CLIs use GNU
+libmicrohttpd with the same endpoints, token checks, pagination and IPv4/IPv6
+host binding. Both REST servers speak plain HTTP; bind to loopback or put them
+behind a TLS reverse proxy.
 
 ### Public API surface
 
@@ -685,7 +712,10 @@ sudo systemctl enable --now wg-road-client@client
   every other byte as `_xx`) so names like `wg-0` and `wg_0` remain distinct.
 - Network state uses `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` (PID + process start time
   included to detect PID reuse), a global
-  `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.lock`; the
+  `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.lock`.
+  The runtime directory must be a real directory (not a symlink), owned by the
+  effective uid, mode `0700`; lock/state files are opened with `O_NOFOLLOW`.
+  The
   first live instance on a TUN becomes the primary, while additional processes
   with the same TUN (and same listen/network args) automatically become
   secondary TUN-queue helpers connected via `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.sock`.
@@ -696,7 +726,8 @@ sudo systemctl enable --now wg-road-client@client
   collides or attaches across namespaces.
 - Dynamic UAPI peer changes persist across restarts in
   `/var/lib/wg-road/<sanitized-tun>.<netns-inode>.peers` (set `WG_STATE_DIR` to override the
-  directory; files are mode 0600 in a 0700 directory). On startup persisted
+  directory; files are mode 0600 in a 0700 directory owned by the effective
+  uid, written with `create_new`+`O_NOFOLLOW`, refusing symlink targets). On startup persisted
   overrides/additions/removals are merged over configured peers and the
   analytics peer registry is re-initialized to match the merged list; untouched
   config peers continue to follow the config file/CLI. Persistence errors are
@@ -1028,6 +1059,118 @@ deployment: independent cryptographic/runtime security audit, multi-hour/day
 soak, 100k-connection load, kernel WireGuard interop matrix, long fuzz runs and
 PPS/CPU/memory profiling on the intended hardware.
 
+### Production hardening pass 3 verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, nightly available for sanitizers, Docker
+29.10.1, `/dev/net/tun` present.
+
+Implemented and covered by tests in this pass:
+
+- Runtime directory hardening: `/run/wg-rs-netns-<inode>` is validated as a
+  real directory (not symlink), owned by the effective uid, mode `0700`;
+  lock/state/persisted-peer files use `O_NOFOLLOW` and `create_new` temp files;
+  network state write failures abort setup and cleanup command failures are
+  logged. Unit tests cover symlink/loose-permission refusal, lock/state symlink
+  refusal, and trusted-only absolute helper resolution (no PATH fallback).
+- Automatic cookie/under-load protection is enabled by default for CLIs and
+  config files (`--no-auto-under-load` / `AutoUnderLoad=false` disables);
+  C ABI treats `auto_under_load=0` as default enabled and negative as disabled.
+  Tests cover CLI/config defaults, explicit disable, config-mode conflict
+  detection and existing auto-under-load flood tests.
+- Endpoint hostnames resolve via the system resolver in config, Rust/C CLIs and
+  the C ABI (`HOST:PORT`, IPv4 preferred); config parser has a no-DNS variant
+  for fuzzing. Tests cover `localhost:PORT` resolution in config/CLI/C API and
+  invalid endpoint rejection.
+- wg-quick-only keys (`PostUp`, `PostDown`, `SaveConfig`, `FwMark`, `Table`)
+  are rejected explicitly; unit test covers each key.
+- Rust REST server accept loop now drives pending connections non-blocking and
+  workers only send responses; slowloris test opens 64 partial-header clients
+  and verifies an authenticated request still succeeds in <600 ms. Plain HTTP
+  remains documented as loopback/TLS-proxy-only.
+- Data path no longer copies full plaintext packets into `Action::SendDatagram`
+  for analytics; it carries inner length + optional parsed `TcpPacket` metadata.
+  Tests cover TCP observation on send actions and UDP actions without metadata.
+- Inner DSCP/ECN preservation and IPv6 atomic fragment analytics behavior are
+  covered by tests; outer UDP DSCP/ECN marking remains documented out of scope.
+
+Verification commands and results in this pass:
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --release` — passed: **core-rs lib 108**, engine
+  integration 10, edge cases 23, properties 4, cli-rs 12 (**157 tests**), plus
+  `test-stress.sh` **7/7**.
+- `bash harness/scripts/test-unit.sh` — passed: CMake release build, fmt,
+  clippy, CLI parity (including `--no-auto-under-load`), C ASan/UBSan, Rust
+  ASan/TSan (108/108 tests under both), core integration/edge/property tests,
+  cli-rs tests and C API smoke test.
+- `bash harness/scripts/test-rust-sanitizers.sh` — AddressSanitizer and
+  ThreadSanitizer **108/108 passed**.
+- `bash harness/scripts/test-stress.sh` — **7/7 passed**.
+- Docker `conformance` — **32 passed, 0 failed** (4 combinations × 8 scenarios).
+- `bash harness/scripts/test-gateway.sh` — **4 passed, 0 failed**.
+- `bash harness/scripts/test-rest-auth.sh` — passed (Rust/C, IPv4/IPv6,
+  Bearer/X-API-Key, token file, 401/200/400/404/405 checks).
+- `bash harness/scripts/test-crash-reconcile.sh` — passed.
+- `bash harness/scripts/test-systemd-units.sh` — passed.
+- `cargo check --manifest-path harness/fuzz/Cargo.toml` — all fuzz targets
+  compile (fuzz runs themselves were not executed in this pass).
+
+Long soak, 100k-connection load, kernel WireGuard interop matrix and long fuzz
+campaigns were not re-run in this pass; the independent security audit remains
+a prerequisite for security-sensitive production deployment (see `SECURITY.md`).
+
+### Production hardening pass 4 verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, nightly available for sanitizers, Docker
+29.10.1, `/dev/net/tun` present.
+
+Implemented in this pass:
+
+- **Transactional network cleanup via `NetworkBackend`:** added
+  `runtime/network/backend.rs` with `NetworkBackend`/`SystemBackend` and a
+  test-only scripted `FakeBackend`; `NetworkGuard` now records every applied
+  mutation (`EndpointRoute`, `DefaultRoute`, `NftTables`, `Forwarding`,
+  `DnsResolv`, `DnsSystemd`) in a rollback journal. Apply errors replay the
+  journal in reverse; successful rollback removes the state file, while a failed
+  rollback retains the pending steps and state file for next-start
+  reconciliation. The same journal drives normal cleanup/shutdown.
+- **Fault-injection tests:** 7 new network tests cover redirect rollback of
+  endpoint routes + state removal, failed rollback preserving state, gateway
+  forwarding rollback on nft failure, `/etc/resolv.conf` restore and backup
+  removal, write-failure backup cleanup, absent-original resolv.conf removal,
+  and successful apply cleanup.
+- **IPv6 first-fragment TCP analytics:** `parse_tcp` now accepts a Fragment
+  header with offset 0 even when `M=1` (the first fragment carries the TCP
+  header), while non-first fragments (offset != 0) remain ignored. Tested with
+  atomic fragments, first fragments with M=1, non-first fragments with offset 1,
+  truncated first fragments too short for a TCP header, and parsed observation.
+
+Verification commands and results in this pass:
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `cargo test --workspace --release` — passed: **core-rs lib 115**, engine
+  integration 10, edge cases 23, properties 4, cli-rs 12 (**164 tests**), plus
+  `test-stress.sh` **7/7**.
+- `bash harness/scripts/test-unit.sh` — passed (CMake release build, fmt,
+  clippy, CLI parity, C ASan/UBSan, Rust ASan/TSan, core integration/edge/
+  property tests, cli-rs tests, C API smoke test).
+- `bash harness/scripts/test-rust-sanitizers.sh` — ASan and TSan **115/115
+  passed**.
+- `bash harness/scripts/test-stress.sh` — **7/7 passed**.
+- Docker `conformance` — **32 passed, 0 failed**.
+- `bash harness/scripts/test-gateway.sh` — **4 passed, 0 failed**.
+- `bash harness/scripts/test-rest-auth.sh` — passed.
+- `bash harness/scripts/test-crash-reconcile.sh` — passed.
+- `bash harness/scripts/test-systemd-units.sh` — passed.
+- `cargo check --manifest-path harness/fuzz/Cargo.toml` — all fuzz targets
+  compile.
+
+Long soak, 100k load, kernel interop matrix and long fuzz campaigns were not
+re-run in this pass; the independent security audit remains a prerequisite for
+security-sensitive production deployment.
+
 ### What to record for future runs
 
 For each release include:
@@ -1044,9 +1187,11 @@ For each release include:
 ### Implemented and tested
 
 - WireGuard v1 Noise_IKpsk2 handshake, PSK, TAI64N replay protection;
-- MAC1/MAC2 and cookie replies (`--under-load`, `--auto-under-load`) with
-  cheap pre-check before expensive handshake processing and bounded
-  per-IP/global auto-under-load rate tracking;
+- MAC1/MAC2 and cookie replies (`--under-load`, automatic under-load enabled by
+  default, `--no-auto-under-load` to disable) with cheap pre-check before
+  expensive handshake processing and bounded per-IP/global rate tracking;
+- endpoint hostnames resolved from config/CLI/C ABI endpoints (`HOST:PORT`,
+  IPv4 preferred); UAPI endpoints remain literal socket addresses;
 - transport encryption/decryption, padding, 2048-packet anti-replay window,
   counters, rekeying, keepalives, handshake retries/timeouts;
 - AllowedIPs routing and incoming source validation (IPv4/IPv6), LPM trie;
@@ -1054,13 +1199,19 @@ For each release include:
 - sharded Linux TUN multiqueue + `SO_REUSEPORT` + `recvmmsg`/`sendmmsg`
   runtime with bounded task queues;
 - transparent gateway: IPv4 redirect (IPv6 with `--address6`), NAT, DNS,
-  route/NAT/DNS/forwarding cleanup and startup reconcile of stale state;
+  route/NAT/DNS/forwarding cleanup with transactional rollback journal and
+  startup reconcile of stale state;
 - WireGuard-compatible UAPI socket with dynamic peers
   (`show`, `showconf`, `set`, `setconf`, `remove`, `replace_peers`), bounded
   request sizes and connection deadline;
 - TCP analytics REST `/analytics`, `/metrics`, `/prometheus`, `/health`,
   pagination, token auth, per-peer traffic/TCP counters; IPv4 and IPv6 TCP
-  including extension headers (non-atomic fragments ignored);
+  including extension headers (first fragments with offset 0 parsed even with
+  M=1, non-first fragments ignored without reassembly); Rust REST accept loop
+  is non-blocking for pending/slow clients;
+- inner IPv4/IPv6 DSCP/ECN bits are preserved end-to-end as part of the
+  encrypted payload (outer UDP DSCP marking/copying per RFC 6040 is out of
+  scope);
 - conformance, gateway, kernel interop, stress, fuzz, load, Criterion and
   iperf3 benchmark suites;
 - Debian/RPM packages, static musl builds, systemd template units, Docker build;
@@ -1084,7 +1235,8 @@ For each release include:
   structured stderr events support `WG_LOG_JSON=1` and `WG_LOG_LEVEL`;
 - full systemd PID 1 boot testing in CI (units are statically verified and
   gateway/conformance behavior is exercised in containers);
-- IPv6 fragmented TCP analytics (fragments are ignored rather than reassembled);
+- IPv6 fragmented TCP analytics: first fragment (offset 0, including M=1) is
+  parsed, later fragments are ignored rather than reassembled;
 - fallback when OS randomness fails: crypto/engine/handshake APIs return
   errors (or runtime drops/counts the operation) instead of degrading to weak
   randomness; the void C helper `wg_generate_keypair` writes empty strings and
@@ -1094,7 +1246,8 @@ For each release include:
 - independent protocol engines with separate peer sets on one TUN (one TUN
   represents one peer/routing namespace; use different TUN names for
   independent tunnels);
-- route/NAT/DNS setup still invokes `ip`/`nft`/`resolvectl`; resource ownership
+- route/NAT/DNS setup still invokes `ip`/`nft`/`resolvectl` via trusted
+  absolute paths (fails closed if missing; 10 s timeout); resource ownership
   and state are tracked in `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-*` instead of parsing
   `nft list tables`, but route setup itself remains CLI-based (no netlink);
 - a legacy state file that has lost both its original device and fallback
@@ -1103,12 +1256,22 @@ For each release include:
 - `--stats` engine counters are incremented when transport encryption succeeds,
   before the UDP batch send; per-peer REST/UAPI traffic counters are updated
   only after successful `sendmmsg`/TUN write operations;
-- `Action::SendDatagram` carries an optional plaintext copy for accurate TCP
-  observation; this is a deliberate tradeoff of a data-path allocation/bandwidth
-  copy for analytics precision.
+- `Action::SendDatagram` carries only inner length and optional parsed TCP
+  metadata for analytics; the data path does not allocate/copy the full
+  plaintext packet for TCP observation.
+- kernel WireGuard interop, 100k-connection load, long soak/day-long runs and
+  long fuzz campaigns are not part of the default CI gate; run them on target
+  infrastructure before a security-sensitive deployment.
 
 ### Operational notes
 
+- Automatic under-load/cookie protection is enabled by default; disable it
+  only for controlled benchmarks with `--no-auto-under-load` or
+  `AutoUnderLoad=false` in config files. The C ABI field `auto_under_load`
+  treats `0` as default (enabled), positive as enabled and negative as disabled.
+- `/run/wg-rs-netns-<inode>` must be owned by the daemon's effective uid, mode
+  `0700`, and must not be a symlink; the daemon refuses an unsafe runtime
+  directory instead of following attacker-controlled paths.
 - UAPI `private_key` and `listen_port` are read-only at runtime; report an
   error on attempted change and `get=1` returns the actual bound port.
 - Crash reconciliation skips restoring shared default routes, `/etc/resolv.conf`

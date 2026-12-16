@@ -76,7 +76,7 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --listen IP:PORT\n"
             "  --tun NAME              (default wg0)\n"
             "  --allowed-ips CIDR[,CIDR...] (default 0.0.0.0/0)\n"
-            "  --endpoint IP:PORT\n"
+            "  --endpoint HOST:PORT    IP:PORT or DNS hostname:PORT\n"
             "  --address CIDR          assign address/MTU to the TUN interface\n"
             "  --mtu N                 TUN MTU (default 1420 with --address)\n"
             "  --redirect-gateway      redirect IPv4 (and IPv6 with --address6) default routes\n"
@@ -117,6 +117,7 @@ static int cli_option_takes_value(const char *a) {
 
 int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
     *o = (cli_opts){0};
+    o->auto_under_load = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -131,6 +132,10 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             o->gateway = 1;
         } else if (strcmp(a, "--auto-under-load") == 0) {
             o->auto_under_load = 1;
+            o->auto_under_load_set = 1;
+        } else if (strcmp(a, "--no-auto-under-load") == 0) {
+            o->auto_under_load = -1;
+            o->auto_under_load_set = 1;
         } else if (strcmp(a, "--genkey") == 0) {
             o->genkey = 1;
         } else if (cli_option_takes_value(a)) {
@@ -204,7 +209,7 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
         (o->private_key || o->peer_public_key || o->preshared_key || o->endpoint ||
          o->listen || o->tun || o->allowed_ips || o->address || o->address6 ||
          o->dns || o->uapi || o->mtu || o->persistent_keepalive || o->under_load ||
-         o->auto_under_load || o->redirect_gateway || o->gateway || o->workers)) {
+         o->auto_under_load_set || o->redirect_gateway || o->gateway || o->workers)) {
         fprintf(stderr, "config-file mode cannot be combined with other tunnel options\n");
         return -1;
     }

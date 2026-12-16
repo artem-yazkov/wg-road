@@ -35,10 +35,43 @@ pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
 }
 
 use base64::Engine as _;
+use std::net::{SocketAddr, ToSocketAddrs};
 use zeroize::Zeroize;
 
 pub fn encode_key_base64(key: &[u8; 32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(key)
+}
+
+/// Parse an endpoint as a literal `IP:PORT`/`[IPv6]:PORT` socket address, or
+/// resolve a `hostname:PORT` through the system resolver (IPv4 preferred when
+/// both are returned). DNS resolution failures are reported as errors.
+pub fn parse_or_resolve_endpoint(input: &str) -> Result<SocketAddr, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("empty endpoint".to_string());
+    }
+    if let Ok(addr) = input.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if !input.contains(':') {
+        return Err(format!(
+            "invalid endpoint {input:?}: expected IP:PORT or HOST:PORT"
+        ));
+    }
+    let mut resolved = input
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve endpoint {input:?}: {e}"))?;
+    let first = resolved
+        .next()
+        .ok_or_else(|| format!("resolve endpoint {input:?}: no addresses returned"))?;
+    // Prefer IPv4 when the resolver returned both families in arbitrary order.
+    let mut v4 = if first.is_ipv4() { Some(first) } else { None };
+    for addr in resolved {
+        if v4.is_none() && addr.is_ipv4() {
+            v4 = Some(addr);
+        }
+    }
+    Ok(v4.unwrap_or(first))
 }
 
 pub fn parse_key_base64(s: &str) -> Result<[u8; 32], String> {

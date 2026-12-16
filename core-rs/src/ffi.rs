@@ -225,10 +225,7 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
             None => None,
         };
         let endpoint = match cstr_optional(cfg.endpoint, "endpoint")? {
-            Some(s) => Some(
-                s.parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid endpoint: {e}"))?,
-            ),
+            Some(s) => Some(crate::parse_or_resolve_endpoint(&s)?),
             None => None,
         };
         let allowed_str = cstr_required(cfg.allowed_ips, "allowed_ips")?;
@@ -289,7 +286,8 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
             redirect_gateway: cfg.redirect_gateway != 0,
             gateway: cfg.gateway != 0,
             workers,
-            auto_under_load: cfg.auto_under_load != 0,
+            // ABI v1: zero means default (enabled); negative explicitly disables.
+            auto_under_load: cfg.auto_under_load >= 0,
             uapi_path,
         })
     })();

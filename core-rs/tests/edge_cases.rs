@@ -1151,6 +1151,60 @@ fn runtime_start_error_paths() {
 }
 
 #[test]
+fn send_actions_carry_tcp_observation_and_preserve_dscp_ecn() {
+    let mut p = Pair::new(false, None);
+    p.client_send(b"establish");
+    p.now = 10;
+    // IPv4 TCP SYN with DSCP EF (46) and ECN ECT(1) in the TOS byte.
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x45;
+    pkt[1] = 0xB9;
+    pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 6;
+    pkt[12..16].copy_from_slice(&[10, 99, 0, 1]);
+    pkt[16..20].copy_from_slice(&[10, 99, 0, 2]);
+    pkt[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+    pkt[32] = 0x50;
+    pkt[33] = 0x02; // SYN
+    let mut actions = Vec::new();
+    p.c.send_ip_packet(p.now, &pkt, &mut actions).unwrap();
+    let data_action = actions
+        .iter()
+        .find(|a| matches!(a, Action::SendDatagram { plaintext_len, .. } if *plaintext_len > 0))
+        .expect("expected encrypted transport datagram");
+    match data_action {
+        Action::SendDatagram {
+            plaintext_len, tcp, ..
+        } => {
+            assert_eq!(*plaintext_len, pkt.len());
+            assert!(tcp.is_some(), "TCP metadata must be attached to the action");
+        }
+        _ => unreachable!(),
+    }
+    p.pump(true, actions);
+    assert_eq!(
+        p.delivered_s.last().map(|(_, pkt)| pkt.as_slice()),
+        Some(pkt.as_slice()),
+        "inner DSCP/ECN bits must survive encryption/decryption unchanged"
+    );
+    // Non-TCP packets still carry length for traffic accounting but no TCP metadata.
+    p.now = 11;
+    let udp = ipv4([10, 99, 0, 1], [10, 99, 0, 2], b"payload");
+    let mut actions = Vec::new();
+    p.c.send_ip_packet(p.now, &udp, &mut actions).unwrap();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        Action::SendDatagram {
+            plaintext_len,
+            tcp: None,
+            ..
+        } if *plaintext_len == udp.len()
+    )));
+}
+
+#[test]
 fn ip_helpers_edge_cases() {
     assert_eq!(core_rs::engine::ip_source(&[]), None);
     assert_eq!(core_rs::engine::ip_destination(&[]), None);
