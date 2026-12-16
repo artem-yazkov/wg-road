@@ -17,6 +17,9 @@ pub const MAX_QUEUE_DEPTH: usize = 1024;
 pub const MAX_TOTAL_QUEUED_PACKETS: usize = 65_536;
 pub const MAX_HANDSHAKE_STATES: usize = 65_536;
 
+/// Upper bound on protocol worker shards. Keeps thread/buffer resource use bounded.
+pub const MAX_WORKERS: usize = 64;
+
 /// Bounded capacity for per-shard runtime task queues.
 pub const SHARD_TASK_QUEUE_CAPACITY: usize = 4096;
 /// Bounded capacity for the handshake preprocessing queue.

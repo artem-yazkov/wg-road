@@ -24,15 +24,44 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 #[allow(clippy::too_many_arguments)]
 const UDP_RECV_BATCH_SIZE: usize = 8;
+
+/// Spawn a worker thread and turn a panic into a logged, supervised runtime
+/// failure instead of silently blackholing a shard.
+fn spawn_guarded<F>(
+    name: &str,
+    stop: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
+    f: F,
+) -> io::Result<JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let log_name = name.replace('"', "");
+    thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            if catch_unwind(AssertUnwindSafe(f)).is_err() {
+                super::log::event(
+                    "error",
+                    "worker_panicked",
+                    &format!("\"worker\":\"{}\"", log_name),
+                );
+                panicked.store(true, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+}
 
 fn udp_reader_loop(
     udp: Arc<UdpSocket>,
@@ -233,12 +262,14 @@ fn helper_connection_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_helper_server(
     path: String,
     dynamic_state: Arc<RwLock<DynamicState>>,
     shard_senders: Vec<SyncSender<ShardTask>>,
     workers: usize,
     stop: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
 ) -> Result<JoinHandle<()>, String> {
     if Path::new(&path).exists() {
@@ -250,61 +281,58 @@ fn spawn_helper_server(
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("TUN helper nonblocking: {e}"))?;
-    let handle = thread::Builder::new()
-        .name("wg-tun-helper".to_string())
-        .spawn(move || {
-            let mut handlers: Vec<JoinHandle<()>> = Vec::new();
-            let listener_fd = listener.as_raw_fd();
-            while !stop.load(Ordering::Relaxed) {
-                let mut pfd = libc::pollfd {
-                    fd: listener_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
-                let mut i = 0;
-                while i < handlers.len() {
-                    if handlers[i].is_finished() {
-                        let h = handlers.swap_remove(i);
-                        let _ = h.join();
-                    } else {
-                        i += 1;
-                    }
+    let guard_stop = stop.clone();
+    let handle = spawn_guarded("wg-tun-helper", guard_stop, panicked, move || {
+        let mut handlers: Vec<JoinHandle<()>> = Vec::new();
+        let listener_fd = listener.as_raw_fd();
+        while !stop.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let mut i = 0;
+            while i < handlers.len() {
+                if handlers[i].is_finished() {
+                    let h = handlers.swap_remove(i);
+                    let _ = h.join();
+                } else {
+                    i += 1;
                 }
-                if ready <= 0 {
-                    continue;
-                }
-                loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let st = dynamic_state.clone();
-                            let senders = shard_senders.clone();
-                            let stop_h = stop.clone();
-                            let drops = queue_drops.clone();
-                            if let Ok(h) = thread::Builder::new()
-                                .name("wg-tun-helper-conn".to_string())
-                                .spawn(move || {
-                                    helper_connection_loop(
-                                        stream, st, senders, workers, stop_h, drops,
-                                    );
-                                })
-                            {
-                                handlers.push(h);
-                            }
+            }
+            if ready <= 0 {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let st = dynamic_state.clone();
+                        let senders = shard_senders.clone();
+                        let stop_h = stop.clone();
+                        let drops = queue_drops.clone();
+                        if let Ok(h) = thread::Builder::new()
+                            .name("wg-tun-helper-conn".to_string())
+                            .spawn(move || {
+                                helper_connection_loop(stream, st, senders, workers, stop_h, drops);
+                            })
+                        {
+                            handlers.push(h);
                         }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
-            for h in handlers {
-                let _ = h.join();
-            }
-            let _ = std::fs::remove_file(&path);
-        })
-        .map_err(|e| format!("spawn TUN helper server: {e}"))?;
+        }
+        for h in handlers {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&path);
+    })
+    .map_err(|e| format!("spawn TUN helper server: {e}"))?;
     Ok(handle)
 }
 
@@ -408,6 +436,7 @@ struct WorkerShared {
     stats_slots: Arc<Mutex<Vec<Stats>>>,
     peer_metrics: Arc<PeerMetricsStore>,
     queue_drops: Arc<AtomicU64>,
+    engine_drops: Arc<AtomicU64>,
     state: Arc<RwLock<DynamicState>>,
 }
 
@@ -430,6 +459,7 @@ fn shard_worker(
         .unwrap_or(0);
     let mut prev_handshakes = 0u64;
     let mut prev_dropped = 0u64;
+    let mut published_dropped = 0u64;
     let mut actions: Vec<Action> = Vec::new();
     let mut peer_traffic: HashMap<usize, TrafficStats> = HashMap::new();
     let mut last_stats_pub = 0u64;
@@ -625,6 +655,13 @@ fn shard_worker(
         if now_ms.saturating_sub(last_stats_pub) >= 100 || shutdown {
             last_stats_pub = now_ms;
             publish_stats(&engine, shard_id);
+            let current_dropped = engine.stats().dropped;
+            if current_dropped > published_dropped {
+                shared
+                    .engine_drops
+                    .fetch_add(current_dropped - published_dropped, Ordering::Relaxed);
+                published_dropped = current_dropped;
+            }
             let peer_metrics = engine.peer_metrics();
             if let Ok(mut a) = shared.analytics.lock() {
                 for (local_idx, &global_id) in local_to_global.iter().enumerate() {
@@ -672,16 +709,19 @@ fn shard_worker(
     publish_stats(&engine, shard_id);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_handshake_worker(
-    local_private: Key32,
+    local_private: Zeroizing<Key32>,
     local_public: Key32,
     dynamic_state: Arc<RwLock<DynamicState>>,
     senders: Vec<SyncSender<ShardTask>>,
     workers: usize,
     queue: Arc<HandshakeQueue>,
     queue_drops: Arc<AtomicU64>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+    stop: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
+) -> io::Result<JoinHandle<()>> {
+    spawn_guarded("wg-handshake", stop, panicked, move || {
         while let Some((src, data)) = queue.pop() {
             if let Ok(rstate) = process_initiation(&local_private, &local_public, &data) {
                 let shard = dynamic_state
@@ -825,6 +865,7 @@ impl Drop for RuntimeThreads {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     config: RuntimeConfig,
     stop: Arc<AtomicBool>,
@@ -832,12 +873,14 @@ fn event_loop(
     analytics: AnalyticsHandle,
     queue_drops: Arc<AtomicU64>,
     gate_cookies_sent: Arc<AtomicU64>,
+    engine_drops: Arc<AtomicU64>,
+    panicked: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<(SocketAddr, bool), String>>,
 ) -> Result<Stats, String> {
     let analytics_shards = analytics.shard_handles();
-    let workers = config.workers.clamp(1, 256);
+    let workers = config.workers.clamp(1, MAX_WORKERS);
     let start = Instant::now();
-    let local_private = config.private_key;
+    let local_private = Zeroizing::new(config.private_key);
     let local_public = crate::crypto::public_key(&local_private);
 
     // Bind UDP first so a busy port fails before touching /run locks or TUN.
@@ -868,7 +911,7 @@ fn event_loop(
         super::log::event(
             "info",
             "secondary_queue_attached",
-            &format!("\"tun\":\"{}\"", config.tun_name.replace('"', "")),
+            &format!("\"tun\":\"{}\"", super::log::json_escape(&config.tun_name)),
         );
         let _ = ready.send(Ok((config.listen, true)));
         let res = run_secondary_loop(tun, stream, stop.clone());
@@ -981,7 +1024,7 @@ fn event_loop(
 
     // Spawn shard workers.
     for shard in 0..workers {
-        let mut engine = match Engine::new_sharded(local_private, false, shard as u8) {
+        let mut engine = match Engine::new_sharded(*local_private, false, shard as u8) {
             Ok(engine) => engine,
             Err(e) => {
                 let _ = ready.send(Err(format!("create engine: {e:?}")));
@@ -1008,13 +1051,16 @@ fn event_loop(
             stats_slots: stats_shared.clone(),
             peer_metrics: peer_metrics.clone(),
             queue_drops: queue_drops.clone(),
+            engine_drops: engine_drops.clone(),
             state: dynamic_state.clone(),
         };
         let mapping = shard_global_ids[shard].clone();
-        let handle = match thread::Builder::new()
-            .name(format!("wg-shard-{shard}"))
-            .spawn(move || shard_worker(shard, engine, mapping, rx, shared, start))
-        {
+        let handle = match spawn_guarded(
+            &format!("wg-shard-{shard}"),
+            stop.clone(),
+            panicked.clone(),
+            move || shard_worker(shard, engine, mapping, rx, shared, start),
+        ) {
             Ok(h) => h,
             Err(e) => {
                 let _ = ready.send(Err(format!("spawn shard worker: {e}")));
@@ -1044,14 +1090,17 @@ fn event_loop(
     for _ in 0..workers {
         let senders: Vec<SyncSender<ShardTask>> = threads.shard_senders.clone();
         let handle = spawn_handshake_worker(
-            local_private,
+            Zeroizing::new(*local_private),
             local_public,
             dynamic_state.clone(),
             senders,
             workers,
             prep_queue.clone(),
             queue_drops.clone(),
-        );
+            stop.clone(),
+            panicked.clone(),
+        )
+        .map_err(|e| format!("spawn handshake worker: {e}"))?;
         threads.prep_handles.push(handle);
     }
 
@@ -1067,9 +1116,11 @@ fn event_loop(
             udp_socket.clone(),
             gate_cookies_sent.clone(),
         ));
-        let handle = thread::Builder::new()
-            .name("wg-udp-reader".to_string())
-            .spawn(move || {
+        let handle = spawn_guarded(
+            "wg-udp-reader",
+            stop_reader.clone(),
+            panicked.clone(),
+            move || {
                 udp_reader_loop(
                     sock,
                     senders,
@@ -1079,8 +1130,9 @@ fn event_loop(
                     frontend,
                     start,
                 )
-            })
-            .map_err(|e| format!("spawn UDP reader: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("spawn UDP reader: {e}"))?;
         threads.udp_reader_handles.push(handle);
     }
     for tun_dev in &tuns {
@@ -1089,12 +1141,13 @@ fn event_loop(
         let stop_reader = stop.clone();
         let fd = tun_dev.fd;
         let queue_drops_reader = queue_drops.clone();
-        let handle = thread::Builder::new()
-            .name("wg-tun-reader".to_string())
-            .spawn(move || {
-                tun_reader_loop(fd, senders, state, workers, stop_reader, queue_drops_reader)
-            })
-            .map_err(|e| format!("spawn TUN reader: {e}"))?;
+        let handle = spawn_guarded(
+            "wg-tun-reader",
+            stop_reader.clone(),
+            panicked.clone(),
+            move || tun_reader_loop(fd, senders, state, workers, stop_reader, queue_drops_reader),
+        )
+        .map_err(|e| format!("spawn TUN reader: {e}"))?;
         threads.tun_reader_handles.push(handle);
     }
 
@@ -1104,6 +1157,7 @@ fn event_loop(
         threads.shard_senders.clone(),
         workers,
         stop.clone(),
+        panicked.clone(),
         queue_drops.clone(),
     ) {
         Ok(h) => threads.helper_handle = Some(h),
@@ -1118,7 +1172,7 @@ fn event_loop(
         "runtime_start",
         &format!(
             "\"tun\":\"{}\",\"listen\":\"{}\",\"workers\":{},\"peers\":{}",
-            config.tun_name.replace('"', ""),
+            super::log::json_escape(&config.tun_name),
             local_listen,
             workers,
             config.peers.len()
@@ -1131,13 +1185,19 @@ fn event_loop(
             analytics: analytics.clone(),
             metrics: peer_metrics.clone(),
             workers,
-            local_private,
+            local_private: *local_private,
             listen_port: local_listen.port(),
             op_lock: Arc::new(Mutex::new(())),
             persist_path: Some(persist_path),
             base_peers: base_peers.clone(),
         };
-        match spawn_uapi(path, uapi_ctx, uapi_stop.clone()) {
+        match spawn_uapi(
+            path,
+            uapi_ctx,
+            uapi_stop.clone(),
+            stop.clone(),
+            panicked.clone(),
+        ) {
             Ok(h) => threads.uapi_handle = Some(h),
             Err(e) => {
                 let _ = ready.send(Err(e.clone()));
@@ -1159,6 +1219,7 @@ fn event_loop(
     // Stop I/O readers, UAPI, handshake workers and shards before cleaning up.
     threads.shutdown();
     net_guard.cleanup();
+    analytics.set_ready(false);
     let mut final_stats = stats_shared
         .lock()
         .map(|slots| {
@@ -1183,14 +1244,18 @@ fn event_loop(
         "info",
         "runtime_stop",
         &format!(
-            "\"workers\":{},\"handshakes\":{},\"tx_packets\":{},\"rx_packets\":{},\"dropped\":{}",
+            "\"workers\":{},\"handshakes\":{},\"tx_packets\":{},\"rx_packets\":{},\"dropped\":{},\"panicked\":{}",
             workers,
             final_stats.handshakes,
             final_stats.tx_packets,
             final_stats.rx_packets,
-            final_stats.dropped
+            final_stats.dropped,
+            panicked.load(Ordering::Relaxed)
         ),
     );
+    if panicked.load(Ordering::SeqCst) {
+        return Err("runtime worker thread panicked; see logs".to_string());
+    }
     Ok(final_stats)
 }
 
@@ -1214,7 +1279,7 @@ impl Runtime {
     }
 
     pub fn start_with_stop(config: RuntimeConfig, stop: Arc<AtomicBool>) -> Result<Self, String> {
-        let workers = config.workers.clamp(1, 256);
+        let workers = config.workers.clamp(1, MAX_WORKERS);
         let stats = Arc::new(Mutex::new(vec![Stats::default(); workers]));
         let peer_keys: Vec<String> = config
             .peers
@@ -1222,23 +1287,33 @@ impl Runtime {
             .map(|p| crate::encode_key_base64(&p.public_key))
             .collect();
         let analytics = AnalyticsHandle::new(workers, peer_keys);
-        let analytics_thread = analytics.clone();
         let queue_drops = Arc::new(AtomicU64::new(0));
         let queue_drops_thread = queue_drops.clone();
         let gate_cookies_sent = Arc::new(AtomicU64::new(0));
         let gate_cookies_thread = gate_cookies_sent.clone();
-        analytics.bind_runtime_counters(queue_drops.clone(), gate_cookies_sent.clone());
+        let engine_drops = Arc::new(AtomicU64::new(0));
+        let engine_drops_thread = engine_drops.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_thread = panicked.clone();
+        analytics.bind_runtime_counters(
+            queue_drops.clone(),
+            gate_cookies_sent.clone(),
+            engine_drops.clone(),
+        );
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(SocketAddr, bool), String>>();
         let stop_thread = stop.clone();
         let stats_thread = stats.clone();
+        let analytics_join = analytics.clone();
         let join = thread::spawn(move || {
             event_loop(
                 config,
                 stop_thread,
                 stats_thread,
-                analytics_thread,
+                analytics_join,
                 queue_drops_thread,
                 gate_cookies_thread,
+                engine_drops_thread,
+                panicked_thread,
                 ready_tx,
             )
         });
@@ -1254,14 +1329,18 @@ impl Runtime {
                 secondary,
             }),
             Ok(Err(e)) => {
+                analytics.set_ready(false);
                 let _ = join.join();
                 Err(e)
             }
-            Err(_) => match join.join() {
-                Ok(Err(e)) => Err(e),
-                Ok(Ok(_)) => Err("runtime thread exited during startup".to_string()),
-                Err(_) => Err("runtime thread panicked during startup".to_string()),
-            },
+            Err(_) => {
+                analytics.set_ready(false);
+                match join.join() {
+                    Ok(Err(e)) => Err(e),
+                    Ok(Ok(_)) => Err("runtime thread exited during startup".to_string()),
+                    Err(_) => Err("runtime thread panicked during startup".to_string()),
+                }
+            }
         }
     }
 
@@ -1282,6 +1361,11 @@ impl Runtime {
 
     pub fn is_finished(&self) -> bool {
         self.join.as_ref().map(|j| j.is_finished()).unwrap_or(true)
+    }
+
+    /// Runtime readiness: false while stopping or after a supervised worker panic.
+    pub fn is_ready(&self) -> bool {
+        self.analytics.is_ready()
     }
 
     pub fn stats(&self) -> Stats {
@@ -1319,26 +1403,30 @@ impl Runtime {
 
     pub fn join(mut self) -> Result<Stats, String> {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
+        let result = if let Some(j) = self.join.take() {
             match j.join() {
                 Ok(r) => r,
                 Err(_) => Err("runtime thread panicked".to_string()),
             }
         } else {
             Ok(Stats::default())
-        }
+        };
+        self.analytics.set_ready(false);
+        result
     }
 
     pub fn stop(&mut self) -> Result<Stats, String> {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
+        let result = if let Some(j) = self.join.take() {
             match j.join() {
                 Ok(r) => r,
                 Err(_) => Err("runtime thread panicked".to_string()),
             }
         } else {
             Ok(Stats::default())
-        }
+        };
+        self.analytics.set_ready(false);
+        result
     }
 }
 
@@ -1348,6 +1436,7 @@ impl Drop for Runtime {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        self.analytics.set_ready(false);
     }
 }
 
@@ -1357,4 +1446,35 @@ pub fn wait_until_stopped(runtime: &mut Runtime, external_stop: &AtomicBool) {
         thread::sleep(std::time::Duration::from_millis(20));
     }
     let _ = runtime.stop();
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn spawn_guarded_turns_panic_into_supervised_failure() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let handle = spawn_guarded("wg-test-panic", stop.clone(), panicked.clone(), || {
+            panic!("intentional test panic");
+        })
+        .unwrap();
+        handle.join().unwrap();
+        assert!(panicked.load(Ordering::SeqCst));
+        assert!(stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn spawn_guarded_normal_exit_does_not_mark_panic() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let handle = spawn_guarded("wg-test-ok", stop.clone(), panicked.clone(), || {
+            let _ = 1 + 1;
+        })
+        .unwrap();
+        handle.join().unwrap();
+        assert!(!panicked.load(Ordering::SeqCst));
+        assert!(!stop.load(Ordering::SeqCst));
+    }
 }

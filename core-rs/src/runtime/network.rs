@@ -5,8 +5,10 @@ mod state;
 
 use super::RuntimeConfig;
 use crate::ipnet::AllowedIp;
-use commands::{ip, network_cidr, route_dev, route_dev_exists, run_cmd, run_nft_stdin};
-use state::{NetworkState, ResourceOwners};
+use commands::{
+    ip, network_cidr, route_dev, route_dev_exists, run_cmd, run_nft_stdin, validate_ifname,
+};
+use state::{current_starttime, NetworkState, ResourceOwners};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::net::IpAddr;
@@ -330,6 +332,7 @@ impl NetworkGuard {
                     format!("no default egress route found (route output: {defaults:?})")
                 })?
                 .to_string();
+            validate_ifname(&egress_iface)?;
 
             // Remove a stale table from a previous run, then install a clean NAT table.
             let table4 = guard.nft_table_v4();
@@ -373,6 +376,7 @@ impl NetworkGuard {
                     .filter_map(route_dev)
                     .find(|d| *d != tun && !d.starts_with("wg"))
                 {
+                    validate_ifname(egress6)?;
                     script.push_str(&format!(
                         "table ip6 {table6} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip6 saddr {overlay_v6} oifname \"{egress6}\" masquerade\n  }}\n}}\n"
                     ));
@@ -400,6 +404,7 @@ impl NetworkGuard {
         };
         let state = NetworkState {
             pid: std::process::id(),
+            starttime: current_starttime(),
             tun: self.tun.clone(),
             orig4: self.original_default.clone().unwrap_or_default(),
             fallback4: self.fallback_default.clone().unwrap_or_default(),

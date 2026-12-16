@@ -9,9 +9,11 @@ use crate::parse_key_base64;
 use crate::runtime::{default_workers, RuntimeConfig, RuntimePeer};
 use std::collections::HashSet;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use zeroize::Zeroize;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ParsedConfig {
     pub private_key: Option<Key32>,
     pub listen: Option<SocketAddr>,
@@ -46,6 +48,14 @@ struct PeerBuilder {
     persistent_keepalive_secs: Option<u16>,
 }
 
+impl Drop for PeerBuilder {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
+}
+
 impl PeerBuilder {
     fn new() -> Self {
         Self {
@@ -57,18 +67,19 @@ impl PeerBuilder {
         }
     }
 
-    fn finish(self, line_no: usize) -> Result<RuntimePeer, String> {
+    fn finish(mut self, line_no: usize) -> Result<RuntimePeer, String> {
         let public_key = self
             .public_key
+            .take()
             .ok_or_else(|| format!("[Peer] near line {line_no} is missing PublicKey"))?;
         if self.allowed_ips.is_empty() {
             return Err(format!("[Peer] near line {line_no} is missing AllowedIPs"));
         }
         Ok(RuntimePeer {
             public_key,
-            preshared_key: self.preshared_key,
+            preshared_key: self.preshared_key.take(),
             endpoint: self.endpoint,
-            allowed_ips: self.allowed_ips,
+            allowed_ips: std::mem::take(&mut self.allowed_ips),
             persistent_keepalive_secs: self.persistent_keepalive_secs,
         })
     }
@@ -171,8 +182,11 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
                     let w: usize = val
                         .parse()
                         .map_err(|_| format!("invalid Workers at line {line_no}: {val:?}"))?;
-                    if w == 0 || w > 256 {
-                        return Err(format!("invalid Workers {w} at line {line_no}"));
+                    if w == 0 || w > crate::constants::MAX_WORKERS {
+                        return Err(format!(
+                            "invalid Workers {w} at line {line_no} (1..{})",
+                            crate::constants::MAX_WORKERS
+                        ));
                     }
                     cfg.workers = Some(w);
                 }
@@ -233,7 +247,53 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
     Ok(cfg)
 }
 
+impl std::fmt::Debug for ParsedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedConfig")
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("listen", &self.listen)
+            .field("tun_name", &self.tun_name)
+            .field("address", &self.address)
+            .field("address6", &self.address6)
+            .field("mtu", &self.mtu)
+            .field("dns", &self.dns)
+            .field("under_load", &self.under_load)
+            .field("auto_under_load", &self.auto_under_load)
+            .field("uapi_path", &self.uapi_path)
+            .field("redirect_gateway", &self.redirect_gateway)
+            .field("gateway", &self.gateway)
+            .field("rest", &self.rest)
+            .field("workers", &self.workers)
+            .field("peers", &self.peers.len())
+            .finish()
+    }
+}
+
+impl Drop for ParsedConfig {
+    fn drop(&mut self) {
+        if let Some(key) = self.private_key.as_mut() {
+            key.zeroize();
+        }
+    }
+}
+
 pub fn parse_config_file(path: &str) -> Result<ParsedConfig, String> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| format!("stat config {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("config {path} is not a regular file"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "config {path} mode {mode:04o} is accessible by group/other; chmod 600 it"
+            ));
+        }
+    }
     let mut text = std::fs::read_to_string(path).map_err(|e| format!("read config {path}: {e}"))?;
     let result = parse_config_str(&text);
     text.zeroize();
@@ -247,24 +307,25 @@ impl ParsedConfig {
             .take()
             .ok_or_else(|| "config is missing PrivateKey".to_string())?;
         let listen = self.listen.unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-        let tun_name = self.tun_name.unwrap_or_else(|| "wg0".to_string());
-        let rest = self.rest;
+        let tun_name = self.tun_name.take().unwrap_or_else(|| "wg0".to_string());
+        let rest = self.rest.take();
+        let peers = std::mem::take(&mut self.peers);
         Ok((
             RuntimeConfig {
                 private_key,
                 listen,
                 tun_name,
-                peers: self.peers,
+                peers,
                 under_load: self.under_load,
-                address: self.address,
-                address6: self.address6,
+                address: self.address.take(),
+                address6: self.address6.take(),
                 mtu: self.mtu,
                 dns: self.dns,
                 redirect_gateway: self.redirect_gateway,
                 gateway: self.gateway,
                 workers: self.workers.unwrap_or_else(default_workers),
                 auto_under_load: self.auto_under_load,
-                uapi_path: self.uapi_path,
+                uapi_path: self.uapi_path.take(),
             },
             rest,
         ))
@@ -354,6 +415,25 @@ mod tests {
         let cfg = parse_config_str(&ok).unwrap();
         assert_eq!(cfg.listen.unwrap().port(), 51820);
         assert_eq!(cfg.peers.len(), 1);
+    }
+
+    #[test]
+    fn parse_config_file_rejects_loose_permissions() {
+        let priv_key = encode_key_base64(&generate_private_key().unwrap());
+        let peer = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        let path =
+            std::env::temp_dir().join(format!("wg-config-perm-test-{}.conf", std::process::id()));
+        let text = format!(
+            "[Interface]\nPrivateKey={priv_key}\n[Peer]\nPublicKey={peer}\nAllowedIPs=10.0.0.1/32\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = parse_config_file(path.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("chmod 600"), "{err}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(parse_config_file(path.to_str().unwrap()).is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

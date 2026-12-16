@@ -35,6 +35,7 @@ pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
 }
 
 use base64::Engine as _;
+use zeroize::Zeroize;
 
 pub fn encode_key_base64(key: &[u8; 32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(key)
@@ -42,13 +43,16 @@ pub fn encode_key_base64(key: &[u8; 32]) -> String {
 
 pub fn parse_key_base64(s: &str) -> Result<[u8; 32], String> {
     let s = s.trim();
-    let bytes = base64::engine::general_purpose::STANDARD
+    let mut bytes = base64::engine::general_purpose::STANDARD
         .decode(s)
         .map_err(|e| format!("invalid base64 key: {e}"))?;
     if bytes.len() != 32 {
-        return Err(format!("key must decode to 32 bytes, got {}", bytes.len()));
+        let len = bytes.len();
+        bytes.zeroize();
+        return Err(format!("key must decode to 32 bytes, got {len}"));
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
+    bytes.zeroize();
     Ok(out)
 }

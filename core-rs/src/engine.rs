@@ -48,13 +48,28 @@ pub enum Action {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PeerConfig {
     pub public_key: Key32,
     pub preshared_key: Option<Key32>,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<AllowedIp>,
     pub persistent_keepalive_secs: Option<u16>,
+}
+
+impl std::fmt::Debug for PeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerConfig")
+            .field("public_key", &"<public>")
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive_secs", &self.persistent_keepalive_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]

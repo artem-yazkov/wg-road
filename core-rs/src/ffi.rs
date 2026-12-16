@@ -1,6 +1,7 @@
 //! C ABI wrapper exported from libcore_rs.so (see include/wg.h).
 
 use crate::config::parse_config_file;
+use crate::constants::MAX_WORKERS;
 use crate::engine::Stats;
 use crate::ipnet::AllowedIp;
 use crate::runtime::{default_workers, Runtime, RuntimeConfig, RuntimePeer};
@@ -12,6 +13,7 @@ use std::net::SocketAddr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::sync::Mutex;
+use zeroize::Zeroizing;
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -143,6 +145,7 @@ pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mu
     clear_last_error();
     match crate::generate_private_key() {
         Ok(private) => {
+            let private = Zeroizing::new(private);
             let public = crate::public_key(&private);
             write_c_string(priv_b64, &encode_key_base64(&private));
             write_c_string(pub_b64, &encode_key_base64(&public));
@@ -168,7 +171,7 @@ pub unsafe extern "C" fn wg_public_key(priv_b64: *const c_char, pub_b64: *mut c_
             return Err("pub_b64 is NULL".to_string());
         }
         let s = cstr_required(priv_b64, "priv_b64")?;
-        let priv_key = parse_key_base64(&s)?;
+        let priv_key = Zeroizing::new(parse_key_base64(&s)?);
         let pub_key = crate::public_key(&priv_key);
         write_c_string(pub_b64, &encode_key_base64(&pub_key));
         Ok(())
@@ -205,7 +208,10 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
     }
     let cfg = &*cfg;
     let build = (|| -> Result<RuntimeConfig, String> {
-        let private_key = parse_key_base64(&cstr_required(cfg.private_key, "private_key")?)?;
+        let private_key = Zeroizing::new(parse_key_base64(&cstr_required(
+            cfg.private_key,
+            "private_key",
+        )?)?);
         let listen: SocketAddr = cstr_required(cfg.listen_addr, "listen_addr")?
             .parse()
             .map_err(|e| format!("invalid listen_addr: {e}"))?;
@@ -214,7 +220,7 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
         let peer_public_key =
             parse_key_base64(&cstr_required(cfg.peer_public_key, "peer_public_key")?)?;
         let preshared_key = match cstr_optional(cfg.preshared_key, "preshared_key")? {
-            Some(s) => Some(parse_key_base64(&s)?),
+            Some(s) => Some(Zeroizing::new(parse_key_base64(&s)?)),
             None => None,
         };
         let endpoint = match cstr_optional(cfg.endpoint, "endpoint")? {
@@ -257,16 +263,19 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
         } else {
             cfg.workers as usize
         };
-        if workers == 0 || workers > 256 {
-            return Err(format!("invalid workers: {}", cfg.workers));
+        if workers == 0 || workers > MAX_WORKERS {
+            return Err(format!(
+                "invalid workers: {} (1..{MAX_WORKERS})",
+                cfg.workers
+            ));
         }
         Ok(RuntimeConfig {
-            private_key,
+            private_key: *private_key,
             listen,
             tun_name,
             peers: vec![RuntimePeer {
                 public_key: peer_public_key,
-                preshared_key,
+                preshared_key: preshared_key.map(|k| *k),
                 endpoint,
                 allowed_ips,
                 persistent_keepalive_secs: keepalive,
@@ -489,6 +498,25 @@ pub unsafe extern "C" fn wg_ctx_is_secondary(ctx: *const WgCtx) -> c_int {
     match ctx.inner.lock() {
         Ok(inner) => match &inner.runtime {
             Some(rt) => i32::from(rt.is_secondary()),
+            None => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+/// Return 1 if the runtime is running and its workers are healthy.
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer.
+#[no_mangle]
+pub unsafe extern "C" fn wg_ctx_is_ready(ctx: *const WgCtx) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let ctx = &*ctx;
+    match ctx.inner.lock() {
+        Ok(inner) => match &inner.runtime {
+            Some(rt) => i32::from(!rt.is_finished() && rt.is_ready()),
             None => 0,
         },
         Err(_) => 0,

@@ -3,6 +3,7 @@
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NetworkState {
     pub(super) pid: u32,
+    pub(super) starttime: u64,
     pub(super) tun: String,
     pub(super) orig4: String,
     pub(super) fallback4: String,
@@ -21,6 +22,20 @@ pub(super) struct NetworkState {
     pub(super) dns_server: String,
 }
 
+/// Read field 22 (`starttime`) from `/proc/<pid>/stat`. The comm field may
+/// contain spaces and parentheses, so parse from the last ')'.
+pub(super) fn proc_starttime(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    let rest = text.get(close + 2..)?;
+    // `rest` starts at field 3 (state); field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+pub(super) fn current_starttime() -> u64 {
+    proc_starttime(std::process::id()).unwrap_or(0)
+}
+
 impl NetworkState {
     pub(super) fn parse(text: &str) -> Self {
         let mut st = Self::default();
@@ -30,6 +45,7 @@ impl NetworkState {
             if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "pid" => st.pid = v.parse().unwrap_or(0),
+                    "starttime" => st.starttime = v.parse().unwrap_or(0),
                     "tun" => st.tun = v.to_string(),
                     "orig4" => st.orig4 = v.to_string(),
                     "fallback4" => st.fallback4 = v.to_string(),
@@ -70,15 +86,25 @@ impl NetworkState {
     }
 
     pub(super) fn owner_is_live(&self) -> bool {
-        self.pid != 0
-            && self.pid != std::process::id()
-            && std::path::Path::new(&format!("/proc/{}", self.pid)).exists()
+        if self.pid == 0 || self.pid == std::process::id() {
+            return false;
+        }
+        if !std::path::Path::new(&format!("/proc/{}", self.pid)).exists() {
+            return false;
+        }
+        // Protect against PID reuse: if the state file recorded the kernel
+        // start time, a live PID only counts when it is the same process.
+        if self.starttime != 0 {
+            return proc_starttime(self.pid) == Some(self.starttime);
+        }
+        true
     }
 
     pub(super) fn format(&self) -> String {
         format!(
-            "pid={}\ntun={}\norig4={}\nfallback4={}\nroute4={}\norig6={}\nfallback6={}\nroute6={}\ndns={}\ndns_server={}\nfwd4={}\nfwd6={}\nnft4={}\nnft6={}\nredirect4={}\nredirect6={}\norder={}\n",
+            "pid={}\nstarttime={}\ntun={}\norig4={}\nfallback4={}\nroute4={}\norig6={}\nfallback6={}\nroute6={}\ndns={}\ndns_server={}\nfwd4={}\nfwd6={}\nnft4={}\nnft6={}\nredirect4={}\nredirect6={}\norder={}\n",
             self.pid,
+            self.starttime,
             self.tun,
             self.orig4,
             self.fallback4,
@@ -115,6 +141,7 @@ mod tests {
     fn network_state_roundtrip() {
         let state = NetworkState {
             pid: 4242,
+            starttime: 123456,
             tun: "wg0".to_string(),
             orig4: "default via 192.0.2.1 dev eth0".to_string(),
             fallback4: "default via 192.0.2.1 dev eth0".to_string(),
@@ -145,6 +172,23 @@ mod tests {
         assert!(!gateway.redirect4);
         assert!(!gateway.redirect6);
     }
+    #[test]
+    fn pid_reuse_is_rejected_when_starttime_differs() {
+        if let Some(real) = proc_starttime(1) {
+            let mut st = NetworkState {
+                pid: 1,
+                starttime: real,
+                ..Default::default()
+            };
+            assert!(st.owner_is_live());
+            st.starttime = real.wrapping_add(1);
+            assert!(!st.owner_is_live());
+        }
+        // Legacy state files without starttime still fall back to PID checks.
+        let legacy = NetworkState::parse("pid=1\n");
+        assert_eq!(legacy.starttime, 0);
+    }
+
     #[test]
     fn live_owner_detection_ignores_missing_self_and_current_process() {
         let mut st = NetworkState::default();

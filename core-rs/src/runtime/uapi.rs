@@ -11,15 +11,16 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct PeerEntry {
@@ -168,10 +169,12 @@ impl PersistentPeers {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("read peer state {path}: {e}")),
         };
-        let mut out = Self::default();
-        let mut current: Option<UapiPeerBuilder> = None;
-        let flush =
-            |cur: &mut Option<UapiPeerBuilder>, out: &mut PersistentPeers| -> Result<(), String> {
+        let result = (|| -> Result<Self, String> {
+            let mut out = Self::default();
+            let mut current: Option<UapiPeerBuilder> = None;
+            let flush = |cur: &mut Option<UapiPeerBuilder>,
+                         out: &mut PersistentPeers|
+             -> Result<(), String> {
                 if let Some(mut b) = cur.take() {
                     let pk = b
                         .public_key
@@ -186,100 +189,105 @@ impl PersistentPeers {
                 }
                 Ok(())
             };
-        for (idx, raw) in text.lines().enumerate() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if line == "[Peer]" {
-                flush(&mut current, &mut out)?;
-                current = Some(UapiPeerBuilder {
-                    public_key: None,
-                    preshared_key: None,
-                    preshared_key_set: false,
-                    endpoint: None,
-                    endpoint_set: false,
-                    allowed_ips: Vec::new(),
-                    replace_allowed_ips: false,
-                    keepalive: None,
-                    keepalive_set: false,
-                    remove: false,
-                });
-                continue;
-            }
-            let Some((k, v)) = line.split_once('=') else {
-                return Err(format!("peer state {path}:{}: expected key=value", idx + 1));
-            };
-            let k = k.trim();
-            let v = v.trim();
-            if let Some(b) = current.as_mut() {
-                match k {
-                    "public_key" => {
-                        b.public_key = Some(
-                            crate::parse_key_base64(v)
-                                .map_err(|e| format!("peer state {path}:{}: {e}", idx + 1))?,
-                        );
-                    }
-                    "preshared_key" => {
-                        b.preshared_key_set = true;
-                        b.preshared_key = if v.is_empty() {
-                            None
-                        } else {
-                            Some(
+            for (idx, raw) in text.lines().enumerate() {
+                let line = raw.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if line == "[Peer]" {
+                    flush(&mut current, &mut out)?;
+                    current = Some(UapiPeerBuilder {
+                        public_key: None,
+                        preshared_key: None,
+                        preshared_key_set: false,
+                        endpoint: None,
+                        endpoint_set: false,
+                        allowed_ips: Vec::new(),
+                        replace_allowed_ips: false,
+                        keepalive: None,
+                        keepalive_set: false,
+                        remove: false,
+                    });
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    return Err(format!("peer state {path}:{}: expected key=value", idx + 1));
+                };
+                let k = k.trim();
+                let v = v.trim();
+                if let Some(b) = current.as_mut() {
+                    match k {
+                        "public_key" => {
+                            b.public_key = Some(
                                 crate::parse_key_base64(v)
                                     .map_err(|e| format!("peer state {path}:{}: {e}", idx + 1))?,
-                            )
-                        };
-                    }
-                    "endpoint" => {
-                        b.endpoint_set = true;
-                        b.endpoint = if v.is_empty() {
-                            None
-                        } else {
-                            Some(v.parse::<SocketAddr>().map_err(|e| {
-                                format!("peer state {path}:{}: bad endpoint: {e}", idx + 1)
-                            })?)
-                        };
-                    }
-                    "persistent_keepalive" => {
-                        b.keepalive_set = true;
-                        if v.is_empty() {
-                            b.keepalive = None;
-                        } else {
-                            let secs: u16 = v.parse().map_err(|_| {
-                                format!("peer state {path}:{}: bad keepalive", idx + 1)
-                            })?;
-                            b.keepalive = if secs == 0 { None } else { Some(secs) };
+                            );
                         }
+                        "preshared_key" => {
+                            b.preshared_key_set = true;
+                            b.preshared_key =
+                                if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(crate::parse_key_base64(v).map_err(|e| {
+                                        format!("peer state {path}:{}: {e}", idx + 1)
+                                    })?)
+                                };
+                        }
+                        "endpoint" => {
+                            b.endpoint_set = true;
+                            b.endpoint = if v.is_empty() {
+                                None
+                            } else {
+                                Some(v.parse::<SocketAddr>().map_err(|e| {
+                                    format!("peer state {path}:{}: bad endpoint: {e}", idx + 1)
+                                })?)
+                            };
+                        }
+                        "persistent_keepalive" => {
+                            b.keepalive_set = true;
+                            if v.is_empty() {
+                                b.keepalive = None;
+                            } else {
+                                let secs: u16 = v.parse().map_err(|_| {
+                                    format!("peer state {path}:{}: bad keepalive", idx + 1)
+                                })?;
+                                b.keepalive = if secs == 0 { None } else { Some(secs) };
+                            }
+                        }
+                        "allowed_ip" => {
+                            b.allowed_ips.push(
+                                AllowedIp::parse(v)
+                                    .map_err(|e| format!("peer state {path}:{}: {e}", idx + 1))?,
+                            );
+                        }
+                        _ => {}
                     }
-                    "allowed_ip" => {
-                        b.allowed_ips.push(
-                            AllowedIp::parse(v)
+                } else {
+                    match k {
+                        "version" => {
+                            if v != "1" {
+                                return Err(format!(
+                                    "peer state {path}:{}: unsupported version {v:?}",
+                                    idx + 1
+                                ));
+                            }
+                        }
+                        "removed" => out.removed.push(
+                            crate::parse_key_base64(v)
                                 .map_err(|e| format!("peer state {path}:{}: {e}", idx + 1))?,
-                        );
+                        ),
+                        _ => {}
                     }
-                    _ => {}
-                }
-            } else {
-                match k {
-                    "version" => {
-                        if v != "1" {
-                            return Err(format!(
-                                "peer state {path}:{}: unsupported version {v:?}",
-                                idx + 1
-                            ));
-                        }
-                    }
-                    "removed" => out.removed.push(
-                        crate::parse_key_base64(v)
-                            .map_err(|e| format!("peer state {path}:{}: {e}", idx + 1))?,
-                    ),
-                    _ => {}
                 }
             }
-        }
-        flush(&mut current, &mut out)?;
-        Ok(out)
+            flush(&mut current, &mut out)?;
+            Ok(out)
+        })();
+        // `text` contains persisted PSKs; wipe it before returning.
+        let mut text = text;
+        text.zeroize();
+        result
     }
 
     pub(super) fn format(&self) -> String {
@@ -319,14 +327,35 @@ impl PersistentPeers {
     pub(super) fn write_atomic(&self, path: &str) -> Result<(), String> {
         let p = Path::new(path);
         if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create peer state dir {}: {e}", parent.display()))?;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("chmod peer state dir {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                if !parent.exists() {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder
+                        .create(parent)
+                        .map_err(|e| format!("create peer state dir {}: {e}", parent.display()))?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| format!("chmod peer state dir {}: {e}", parent.display()))?;
+                } else {
+                    let meta = std::fs::metadata(parent)
+                        .map_err(|e| format!("stat peer state dir {}: {e}", parent.display()))?;
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "peer state path {} is not a directory",
+                            parent.display()
+                        ));
+                    }
+                    if meta.permissions().mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "peer state dir {} is accessible by group/other; chmod 700 it or set WG_STATE_DIR to a private directory",
+                            parent.display()
+                        ));
+                    }
+                }
             }
         }
         let tmp = format!("{path}.tmp.{}", std::process::id());
+        let data = Zeroizing::new(self.format());
         let res = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
                 .create(true)
@@ -334,7 +363,7 @@ impl PersistentPeers {
                 .write(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            f.write_all(self.format().as_bytes())?;
+            f.write_all(data.as_bytes())?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
             Ok(())
@@ -396,6 +425,16 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+fn hex_encode_secret(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if s.len() % 2 != 0 {
@@ -420,12 +459,14 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn decode_key_hex(s: &str) -> Result<Key32, String> {
-    let v = hex_decode(s)?;
+    let mut v = hex_decode(s)?;
     if v.len() != 32 {
+        v.zeroize();
         return Err("key must be 32 bytes".to_string());
     }
     let mut k = [0u8; 32];
     k.copy_from_slice(&v);
+    v.zeroize();
     Ok(k)
 }
 
@@ -702,11 +743,10 @@ impl UapiContext {
         }
         if let Some(err) = persist_err {
             super::log::event("error", "peer_state_persist_failed", "\"errno\":-1");
-            let detail = err.replace('"', "'");
             super::log::event(
                 "warn",
                 "peer_state_persist_detail",
-                &format!("\"error\":\"{}\"", detail),
+                &format!("\"error\":\"{}\"", super::log::json_escape(&err)),
             );
         }
         for gid in removed_gids {
@@ -733,7 +773,7 @@ impl UapiContext {
         let mut out = String::new();
         out.push_str(&format!(
             "private_key={}\n",
-            hex_encode(&self.local_private)
+            &*hex_encode_secret(&self.local_private)
         ));
         out.push_str(&format!("listen_port={}\n", self.listen_port));
         out.push_str("fwmark=0\n");
@@ -743,8 +783,9 @@ impl UapiContext {
             };
             let m = self.metrics.get(gid);
             out.push_str(&format!("public_key={}\n", hex_encode(&peer.public_key)));
-            let psk = peer.preshared_key.unwrap_or([0u8; 32]);
-            out.push_str(&format!("preshared_key={}\n", hex_encode(&psk)));
+            let mut psk = peer.preshared_key.unwrap_or([0u8; 32]);
+            out.push_str(&format!("preshared_key={}\n", &*hex_encode_secret(&psk)));
+            psk.zeroize();
             if let Some(ep) = peer.endpoint {
                 out.push_str(&format!("endpoint={ep}\n"));
             }
@@ -797,8 +838,8 @@ impl UapiContext {
             let value = value.trim();
             match key.trim() {
                 "private_key" => {
-                    let k = decode_key_hex(value)?;
-                    if k != self.local_private {
+                    let k = Zeroizing::new(decode_key_hex(value)?);
+                    if *k != self.local_private {
                         return Err("private_key cannot be changed at runtime".to_string());
                     }
                 }
@@ -1133,14 +1174,18 @@ fn handle_uapi_conn(stream: &mut std::os::unix::net::UnixStream, ctx: &UapiConte
             "errno=-1\n\n".to_string()
         }
     };
+    let mut response = response;
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+    response.zeroize();
 }
 
 pub(super) fn spawn_uapi(
     path: String,
     ctx: UapiContext,
     stop_uapi: Arc<AtomicBool>,
+    runtime_stop: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
     if let Some(parent) = Path::new(&path).parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -1167,71 +1212,79 @@ pub(super) fn spawn_uapi(
     let path_for_thread = path.clone();
     let ctx = Arc::new(ctx);
     let handle = thread::spawn(move || {
-        const MAX_UAPI_CONNS: usize = 16;
-        let mut handlers: Vec<JoinHandle<()>> = Vec::new();
-        let listener_fd = listener.as_raw_fd();
-        while !stop_uapi.load(Ordering::Relaxed) {
-            let mut pfd = libc::pollfd {
-                fd: listener_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
-            if ready < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
+        let guard = catch_unwind(AssertUnwindSafe(|| {
+            const MAX_UAPI_CONNS: usize = 16;
+            let mut handlers: Vec<JoinHandle<()>> = Vec::new();
+            let listener_fd = listener.as_raw_fd();
+            while !stop_uapi.load(Ordering::Relaxed) {
+                let mut pfd = libc::pollfd {
+                    fd: listener_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if ready == 0 {
                     continue;
                 }
-                break;
-            }
-            if ready == 0 {
-                continue;
-            }
-            let mut i = 0;
-            while i < handlers.len() {
-                if handlers[i].is_finished() {
-                    let h = handlers.swap_remove(i);
-                    let _ = h.join();
-                } else {
-                    i += 1;
+                let mut i = 0;
+                while i < handlers.len() {
+                    if handlers[i].is_finished() {
+                        let h = handlers.swap_remove(i);
+                        let _ = h.join();
+                    } else {
+                        i += 1;
+                    }
                 }
-            }
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let mut i = 0;
-                        while i < handlers.len() {
-                            if handlers[i].is_finished() {
-                                let h = handlers.swap_remove(i);
-                                let _ = h.join();
-                            } else {
-                                i += 1;
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut i = 0;
+                            while i < handlers.len() {
+                                if handlers[i].is_finished() {
+                                    let h = handlers.swap_remove(i);
+                                    let _ = h.join();
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if handlers.len() >= MAX_UAPI_CONNS {
+                                let _ =
+                                    stream.write_all(b"errno=-1\n\n# too many UAPI clients\n\n");
+                                continue;
+                            }
+                            let ctx = ctx.clone();
+                            if let Ok(h) = thread::Builder::new()
+                                .name("wg-uapi-client".to_string())
+                                .spawn(move || {
+                                    handle_uapi_conn(&mut stream, &ctx);
+                                })
+                            {
+                                handlers.push(h);
                             }
                         }
-                        if handlers.len() >= MAX_UAPI_CONNS {
-                            let _ = stream.write_all(b"errno=-1\n\n# too many UAPI clients\n\n");
-                            continue;
-                        }
-                        let ctx = ctx.clone();
-                        if let Ok(h) = thread::Builder::new()
-                            .name("wg-uapi-client".to_string())
-                            .spawn(move || {
-                                handle_uapi_conn(&mut stream, &ctx);
-                            })
-                        {
-                            handlers.push(h);
-                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
                 }
             }
+            for h in handlers {
+                let _ = h.join();
+            }
+            let _ = std::fs::remove_file(&path_for_thread);
+        }));
+        if guard.is_err() {
+            super::log::event("error", "worker_panicked", "\"worker\":\"wg-uapi\"");
+            panicked.store(true, std::sync::atomic::Ordering::SeqCst);
+            runtime_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        for h in handlers {
-            let _ = h.join();
-        }
-        let _ = std::fs::remove_file(&path_for_thread);
     });
     Ok(handle)
 }
@@ -1498,7 +1551,9 @@ mod uapi_tests {
     #[test]
     fn sanitize_ifname_namespaces_network_state() {
         assert_eq!(sanitize_ifname("wg0"), "wg0");
-        assert_eq!(sanitize_ifname("wg-1.2"), "wg_1_2");
+        assert_eq!(sanitize_ifname("wg-0"), "wg_2d0");
+        assert_eq!(sanitize_ifname("wg_0"), "wg_5f0");
+        assert_ne!(sanitize_ifname("wg-0"), sanitize_ifname("wg_0"));
     }
 
     #[test]
@@ -1528,7 +1583,14 @@ mod uapi_tests {
         let path = format!("/tmp/wg-road-uapi-test-{}.sock", std::process::id());
         let _ = std::fs::remove_file(&path);
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = spawn_uapi(path.clone(), ctx, stop.clone()).unwrap();
+        let handle = spawn_uapi(
+            path.clone(),
+            ctx,
+            stop.clone(),
+            stop.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         let mut threads = Vec::new();
         for _ in 0..8 {
             let p = path.clone();

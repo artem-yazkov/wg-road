@@ -14,17 +14,32 @@ use crate::crypto::Key32;
 use crate::ipnet::AllowedIp;
 use crate::tcp::{Analytics, AnalyticsShard, AnalyticsSnapshot};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RuntimePeer {
     pub public_key: Key32,
     pub preshared_key: Option<Key32>,
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<AllowedIp>,
     pub persistent_keepalive_secs: Option<u16>,
+}
+
+impl std::fmt::Debug for RuntimePeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePeer")
+            .field("public_key", &crate::encode_key_base64(&self.public_key))
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("allowed_ips", &self.allowed_ips)
+            .field("persistent_keepalive_secs", &self.persistent_keepalive_secs)
+            .finish()
+    }
 }
 
 impl Drop for RuntimePeer {
@@ -35,7 +50,7 @@ impl Drop for RuntimePeer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RuntimeConfig {
     pub private_key: Key32,
     pub listen: SocketAddr,
@@ -63,6 +78,27 @@ pub struct RuntimeConfig {
     pub uapi_path: Option<String>,
 }
 
+impl std::fmt::Debug for RuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeConfig")
+            .field("private_key", &"<redacted>")
+            .field("listen", &self.listen)
+            .field("tun_name", &self.tun_name)
+            .field("peers", &self.peers)
+            .field("under_load", &self.under_load)
+            .field("address", &self.address)
+            .field("address6", &self.address6)
+            .field("mtu", &self.mtu)
+            .field("dns", &self.dns)
+            .field("redirect_gateway", &self.redirect_gateway)
+            .field("gateway", &self.gateway)
+            .field("workers", &self.workers)
+            .field("auto_under_load", &self.auto_under_load)
+            .field("uapi_path", &self.uapi_path)
+            .finish()
+    }
+}
+
 impl Drop for RuntimeConfig {
     fn drop(&mut self) {
         self.private_key.zeroize();
@@ -76,13 +112,21 @@ pub fn default_workers() -> usize {
         .clamp(1, 8)
 }
 
-type RuntimeCounters = Arc<Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>>;
+#[derive(Clone)]
+struct RuntimeCounters {
+    queue_drops: Arc<AtomicU64>,
+    cookies_sent: Arc<AtomicU64>,
+    engine_drops: Arc<AtomicU64>,
+}
+
+type RuntimeCountersSlot = Arc<Mutex<Option<RuntimeCounters>>>;
 
 #[derive(Clone)]
 pub struct AnalyticsHandle {
     registry: Arc<RwLock<Vec<Option<String>>>>,
     shards: Arc<Vec<Arc<Mutex<AnalyticsShard>>>>,
-    runtime_counters: RuntimeCounters,
+    runtime_counters: RuntimeCountersSlot,
+    ready: Arc<AtomicBool>,
 }
 
 impl AnalyticsHandle {
@@ -95,6 +139,7 @@ impl AnalyticsHandle {
             registry: Arc::new(RwLock::new(peer_keys.into_iter().map(Some).collect())),
             shards: Arc::new(shards),
             runtime_counters: Arc::new(Mutex::new(None)),
+            ready: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -104,6 +149,7 @@ impl AnalyticsHandle {
             registry: Arc::new(RwLock::new(keys.into_iter().map(Some).collect())),
             shards: Arc::new(vec![Arc::new(Mutex::new(shard))]),
             runtime_counters: Arc::new(Mutex::new(None)),
+            ready: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -119,10 +165,27 @@ impl AnalyticsHandle {
         &self.shards[peer % self.shard_count()]
     }
 
-    pub fn bind_runtime_counters(&self, queue_drops: Arc<AtomicU64>, cookies_sent: Arc<AtomicU64>) {
+    pub fn bind_runtime_counters(
+        &self,
+        queue_drops: Arc<AtomicU64>,
+        cookies_sent: Arc<AtomicU64>,
+        engine_drops: Arc<AtomicU64>,
+    ) {
         if let Ok(mut c) = self.runtime_counters.lock() {
-            *c = Some((queue_drops, cookies_sent));
+            *c = Some(RuntimeCounters {
+                queue_drops,
+                cookies_sent,
+                engine_drops,
+            });
         }
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
     }
 
     pub fn tick(&self, now_ms: u64) {
@@ -246,11 +309,16 @@ impl AnalyticsHandle {
         let snap = self.snapshot();
         let mut out = crate::tcp::prometheus_metrics(&snap.tcp, snap.peers.len(), &snap.peers);
         let counters = self.runtime_counters.lock().ok().and_then(|c| c.clone());
-        if let Some((drops, cookies)) = counters {
+        if let Some(c) = counters {
+            let drops = c
+                .queue_drops
+                .load(Ordering::Relaxed)
+                .saturating_add(c.engine_drops.load(Ordering::Relaxed));
             out.push_str(&format!(
-                "# HELP wg_packets_dropped_total Packets dropped due to queue overflow or errors\n# TYPE wg_packets_dropped_total counter\nwg_packets_dropped_total {}\n# HELP wg_cookies_sent_total Cookie replies sent\n# TYPE wg_cookies_sent_total counter\nwg_cookies_sent_total {}\n",
-                drops.load(Ordering::Relaxed),
-                cookies.load(Ordering::Relaxed)
+                "# HELP wg_packets_dropped_total Packets dropped due to queue overflow, send failures or engine errors\n# TYPE wg_packets_dropped_total counter\nwg_packets_dropped_total {}\n# HELP wg_cookies_sent_total Cookie replies sent\n# TYPE wg_cookies_sent_total counter\nwg_cookies_sent_total {}\n# HELP wg_ready Runtime readiness (1 = ready, 0 = stopping/panicked)\n# TYPE wg_ready gauge\nwg_ready {}\n",
+                drops,
+                c.cookies_sent.load(Ordering::Relaxed),
+                u8::from(self.is_ready())
             ));
         }
         out

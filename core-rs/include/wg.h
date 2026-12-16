@@ -8,7 +8,14 @@
 extern "C" {
 #endif
 
-/* Opaque tunnel context. */
+/* Opaque tunnel context.
+ *
+ * Threading: individual functions are internally synchronized, but the caller
+ * must ensure that wg_ctx_free() is not called concurrently with any other
+ * operation on the same context (and no operation may continue after free).
+ * The wg_config / output buffers must remain valid only for the duration of
+ * each call. ABI version 1 covers the struct layouts below; incompatible
+ * layout changes require bumping WG_C_API_VERSION. */
 typedef struct wg_ctx wg_ctx;
 
 /* Configuration for a single-peer userspace tunnel. All strings are UTF-8,
@@ -88,6 +95,9 @@ int wg_ctx_is_finished(const wg_ctx *ctx);
 /* Returns 1 if this context is a secondary TUN-queue helper attached to a live
  * primary instance on the same TUN (skips UDP/UAPI/network changes), else 0. */
 int wg_ctx_is_secondary(const wg_ctx *ctx);
+
+/* Returns 1 if the runtime is running and its workers are healthy. */
+int wg_ctx_is_ready(const wg_ctx *ctx);
 
 /* Copy current statistics into *out. Returns 0 on success. */
 int wg_ctx_stats(const wg_ctx *ctx, wg_stats *out);
