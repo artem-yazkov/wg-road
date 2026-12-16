@@ -364,6 +364,9 @@ impl ParsedConfig {
                 workers: self.workers.unwrap_or_else(default_workers),
                 auto_under_load: self.auto_under_load,
                 uapi_path: self.uapi_path.take(),
+                manage_network: true,
+                persist_peers: true,
+                network_backend: self.network_backend,
             },
             rest,
         ))

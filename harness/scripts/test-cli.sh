@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../.."
 bins=(
     build/wg-client-rust
     build/wg-server-rust
+    build/wg-road
     build/wg-client-c
     build/wg-server-c
 )
@@ -37,6 +38,9 @@ run_ok_help() {
 }
 
 for bin in "${bins[@]}"; do
+    if [ "$bin" = "build/wg-road" ]; then
+        continue
+    fi
     for flag in "${value_flags[@]}"; do
         case "$flag" in
             --private-key|--peer-public-key|--preshared-key)
@@ -90,6 +94,30 @@ for bin in "${bins[@]}"; do
     fi
 done
 
+# wg-road interface mode CLI checks.
+build/wg-road --help >/dev/null
+wg_out="$(build/wg-road --genkey)"
+if ! grep -Eq '^[A-Za-z0-9+/]{43}= [A-Za-z0-9+/]{43}=$' <<<"$wg_out"; then
+    echo "[FAIL] wg-road --genkey produced unexpected output: $wg_out" >&2
+    exit 1
+fi
+if build/wg-road >/dev/null 2>&1; then
+    echo "[FAIL] wg-road accepted missing interface name" >&2
+    exit 1
+fi
+if build/wg-road 'bad/name' >/dev/null 2>&1; then
+    echo "[FAIL] wg-road accepted invalid interface name" >&2
+    exit 1
+fi
+if build/wg-road --bogus wg0 >/dev/null 2>&1; then
+    echo "[FAIL] wg-road accepted unknown option" >&2
+    exit 1
+fi
+if build/wg-road --workers 0 wg0 >/dev/null 2>&1; then
+    echo "[FAIL] wg-road accepted invalid --workers 0" >&2
+    exit 1
+fi
+
 # Config-file mode must not silently ignore conflicting tunnel options.
 conf="$(mktemp)"
 trap 'rm -f "$conf"' EXIT
@@ -102,6 +130,9 @@ PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 AllowedIPs = 10.99.0.1/32
 EOF
 for bin in "${bins[@]}"; do
+    if [ "$bin" = "build/wg-road" ]; then
+        continue
+    fi
     if out="$("$bin" --config "$conf" --workers 2 2>&1)"; then
         echo "[FAIL] $bin accepted --config with --workers" >&2
         exit 1

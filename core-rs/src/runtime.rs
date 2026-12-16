@@ -15,8 +15,8 @@ use crate::crypto::Key32;
 use crate::ipnet::AllowedIp;
 use crate::tcp::{Analytics, AnalyticsShard, AnalyticsSnapshot};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
 #[derive(Clone)]
@@ -77,6 +77,14 @@ pub struct RuntimeConfig {
     pub auto_under_load: bool,
     /// Optional path for the WireGuard UAPI Unix socket.
     pub uapi_path: Option<String>,
+    /// Apply TUN addresses/MTU, routes, DNS and gateway/NAT rules. Disable for
+    /// wg-quick interface mode where userspace only creates the TUN + UAPI socket.
+    pub manage_network: bool,
+    /// Load and persist dynamic UAPI peer deltas under WG_STATE_DIR. Disable
+    /// for wg-quick interface mode where the config file is the source of truth.
+    pub persist_peers: bool,
+    /// Network operation backend for link/address/route.
+    pub network_backend: NetworkBackendKind,
 }
 
 impl std::fmt::Debug for RuntimeConfig {
@@ -96,6 +104,9 @@ impl std::fmt::Debug for RuntimeConfig {
             .field("workers", &self.workers)
             .field("auto_under_load", &self.auto_under_load)
             .field("uapi_path", &self.uapi_path)
+            .field("manage_network", &self.manage_network)
+            .field("persist_peers", &self.persist_peers)
+            .field("network_backend", &self.network_backend)
             .finish()
     }
 }
@@ -106,6 +117,99 @@ impl Drop for RuntimeConfig {
     }
 }
 
+pub(super) struct SharedIdentity {
+    inner: RwLock<IdentityKeys>,
+}
+
+struct IdentityKeys {
+    private: Key32,
+    public: Key32,
+}
+
+fn derive_public_or_zero(private: &Key32) -> Key32 {
+    if *private == [0u8; 32] {
+        [0u8; 32]
+    } else {
+        crate::crypto::public_key(private)
+    }
+}
+
+impl SharedIdentity {
+    pub(super) fn new(private: Key32) -> Self {
+        let public = derive_public_or_zero(&private);
+        Self {
+            inner: RwLock::new(IdentityKeys { private, public }),
+        }
+    }
+
+    pub(super) fn private_key(&self) -> Key32 {
+        self.inner.read().map(|g| g.private).unwrap_or([0u8; 32])
+    }
+
+    pub(super) fn public_key(&self) -> Key32 {
+        self.inner.read().map(|g| g.public).unwrap_or([0u8; 32])
+    }
+
+    pub(super) fn is_configured(&self) -> bool {
+        self.private_key() != [0u8; 32]
+    }
+
+    pub(super) fn set_private_key(&self, new_private: Key32) {
+        if let Ok(mut g) = self.inner.write() {
+            let mut old = g.private;
+            g.private = new_private;
+            g.public = derive_public_or_zero(&new_private);
+            old.zeroize();
+        }
+    }
+}
+
+impl Drop for SharedIdentity {
+    fn drop(&mut self) {
+        if let Ok(g) = self.inner.get_mut() {
+            g.private.zeroize();
+        }
+    }
+}
+
+pub(super) enum RuntimeControl {
+    PrivateKey {
+        key: Key32,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    ListenPort {
+        port: u16,
+        reply: mpsc::SyncSender<Result<u16, String>>,
+    },
+    Fwmark {
+        mark: u32,
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+}
+
+pub(super) struct RuntimeShared {
+    pub(super) identity: Arc<SharedIdentity>,
+    pub(super) listen_port: AtomicU16,
+    pub(super) fwmark: AtomicU32,
+    pub(super) control_tx: Option<mpsc::Sender<RuntimeControl>>,
+}
+
+impl RuntimeShared {
+    pub(super) fn new(
+        identity: Arc<SharedIdentity>,
+        listen_port: u16,
+        control_tx: Option<mpsc::Sender<RuntimeControl>>,
+    ) -> Self {
+        Self {
+            identity,
+            listen_port: AtomicU16::new(listen_port),
+            fwmark: AtomicU32::new(0),
+            control_tx,
+        }
+    }
+}
+
+/// Return a sensible default worker count clamped to 1..=8.
 pub fn default_workers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())

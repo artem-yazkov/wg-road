@@ -4,7 +4,7 @@ use crate::config::parse_config_file;
 use crate::constants::MAX_WORKERS;
 use crate::engine::Stats;
 use crate::ipnet::AllowedIp;
-use crate::runtime::{default_workers, Runtime, RuntimeConfig, RuntimePeer};
+use crate::runtime::{default_workers, NetworkBackendKind, Runtime, RuntimeConfig, RuntimePeer};
 use crate::tcp::{AnalyticsSnapshot, PeerTcpStats, TcpStats};
 use crate::{encode_key_base64, parse_key_base64};
 use std::cell::RefCell;
@@ -289,6 +289,9 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
             // ABI v1: zero means default (enabled); negative explicitly disables.
             auto_under_load: cfg.auto_under_load >= 0,
             uapi_path,
+            manage_network: true,
+            persist_peers: true,
+            network_backend: NetworkBackendKind::Auto,
         })
     })();
     match build {

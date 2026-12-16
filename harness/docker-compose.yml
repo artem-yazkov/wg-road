@@ -22,3 +22,13 @@ services:
     devices:
       - "/dev/net/tun:/dev/net/tun"
     entrypoint: ["bash", "harness/scripts/test-conformance.sh"]
+
+  wg-quick:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile
+    image: wg-road-local
+    privileged: true
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    entrypoint: ["bash", "harness/scripts/test-wg-quick.sh"]

@@ -1312,6 +1312,49 @@ Verification results:
   (`bench-reference.sh`).
 - Existing tests cover counters/analytics; no counter changes were introduced.
 
+### wg-quick and dynamic UAPI verification 2026-12-17
+
+Environment: Linux x86_64, Rust 1.86, Docker 29.10.1, `/dev/net/tun`;
+`wireguard-tools` inside the test image (real `/usr/bin/wg-quick` and
+`/usr/bin/wg`).
+
+Implemented and verified:
+
+- `wg-road <interface>` interface mode with readiness-pipe daemonization,
+  `/run/wireguard/<interface>.sock` UAPI lifecycle, stale-socket cleanup and
+  TUN-deletion shutdown; package/static/CMake builds now ship `wg-road`.
+- Dynamic UAPI `private_key`/`listen_port`/`fwmark` control-channel updates
+  with transactional rollback; private-key rotation flushes sessions and
+  handshakes across shards; port changes rebind `SO_REUSEPORT` sockets and
+  readers; fwmark applies `SO_MARK` to all UDP sockets.
+- Real `wg-quick` test (`harness/scripts/test-wg-quick.sh`) in isolated
+  netns/veth with controlled userspace fallback: split-tunnel config
+  (`up`/`down`, `wg show`, `wg showconf`, handshake, ping), dynamic listen-port
+  rebind, private-key rotation with peer replacement, fwmark update, full
+  tunnel `AllowedIPs = 0.0.0.0/0` config where `wg-quick` sets `fwmark` and
+  installs/removes policy routing + nft rules, and TUN/UAPI socket cleanup.
+
+Verification results:
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --
+  -D warnings` — clean.
+- `cargo test --release --workspace` — **181 tests** passed: core lib 120,
+  allocation_path 1, engine 10, edge 23, property 4, stress 7, cli-rs 16.
+- `docker compose -f harness/docker-compose.yml run --rm unit` —
+  `test-unit.sh` passed (including C/Rust sanitizer stages, CLI parity and C
+  API smoke test).
+- `docker compose -f harness/docker-compose.yml run --rm wg-quick` —
+  **passed** (split + full tunnel wg-quick lifecycle as above).
+- Docker `conformance` — **32/32**, `gateway` — **4/4**, kernel interop —
+  **10/10**, `test-nonroot.sh` — passed.
+- Packaging: `build-release.sh` produced static `wg-road-linux-musl`, `.deb`
+  and `.rpm` including `/usr/bin/wg-road`; `test-packaging.sh` passed and
+  `test-package-install.sh` passed in clean Debian bookworm and Fedora 41
+  containers.
+- Deliberately not rerun for this change: long soak/load, performance
+  benchmarks and independent audit (unchanged protocol/data path; existing
+  results above remain reference).
+
 ### What to record for future runs
 
 For each release include:

@@ -1,5 +1,47 @@
 # Changelog
 
+## [Unreleased] - wg-quick userspace mode and full UAPI lifecycle
+
+### Added
+
+- `wg-road <interface>` userspace implementation mode compatible with
+  `wg-quick` / `WG_QUICK_USERSPACE_IMPLEMENTATION`: creates the TUN device and
+  `/run/wireguard/<interface>.sock` UAPI socket without requiring a private key
+  or peers up front, daemonizes with a synchronous readiness/error pipe
+  (redirecting stdio to `/dev/null`), removes the socket and stops threads when
+  the TUN is deleted or on signals, and supports `--foreground`,
+  `WG_ROAD_FOREGROUND=1`, `--uapi PATH`, `WG_UAPI_DIR` and `--workers N`.
+  Interface mode skips network setup and peer-state persistence so `wg-quick`
+  owns Address/MTU/routes/DNS/firewall; existing `wg-client-rust` /
+  `wg-server-rust` config/gateway/REST mode is preserved.
+- Full dynamic UAPI updates for `wg set`/`wg setconf`/`wg-quick`:
+  - `private_key` updates the shared identity and flushes sessions,
+    handshakes, cookies and queued plaintext in all shard engines (zero key
+    clears the identity; handshake gate drops initiations while unconfigured);
+  - `listen_port` rebinds the `SO_REUSEPORT` UDP socket set and reader threads
+    transactionally, preserves fwmark, supports port `0` for ephemeral bind,
+    and leaves the old sockets running on bind/spawn failure;
+  - `fwmark` applies `SO_MARK` to every active UDP socket;
+  - global control changes are rolled back together with peer transactions on
+    UAPI failures and `get=1` reports the live key/port/fwmark.
+- Added `wg-road` to CMake/Docker builds, static musl release artifacts,
+  `.deb`/`.rpm` packaging, clean-install checks and CLI parity tests.
+- Added `harness/scripts/test-wg-quick.sh` and Docker Compose `wg-quick`
+  service/CI step exercising real `wg-quick` in network namespaces with forced
+  userspace fallback: split-tunnel and full-tunnel (`AllowedIPs = 0.0.0.0/0`,
+  auto `fwmark`/policy routing/nft) configs, `up`/`down`, `show`/`showconf`,
+  handshake + ping, dynamic listen-port rebind, private-key rotation, fwmark
+  update and TUN/UAPI socket cleanup.
+
+### Changed / hardened
+
+- UAPI runtime updates are serialized through a runtime control channel in the
+  event loop; peer transactions and global control changes are transactional.
+- Security/audit/README/changelog documentation updated for wg-quick mode,
+  dynamic UAPI semantics and new unsafe syscall blocks (daemonization and
+  `SO_MARK`).
+
+
 ## [Unreleased] - data path optimization and benchmarks
 
 ### Changed / optimized

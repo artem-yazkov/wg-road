@@ -48,6 +48,7 @@ echo "== C API smoke test =="
 echo "== artifacts =="
 test -x build/wg-client-rust
 test -x build/wg-server-rust
+test -x build/wg-road
 test -x build/test-conformance
 test -x build/libcore_rs.so
 test -x build/wg-client-c

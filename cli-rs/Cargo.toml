@@ -17,3 +17,7 @@ path = "src/bin/wg-client-rust.rs"
 [[bin]]
 name = "wg-server-rust"
 path = "src/bin/wg-server-rust.rs"
+
+[[bin]]
+name = "wg-road"
+path = "src/bin/wg-road.rs"

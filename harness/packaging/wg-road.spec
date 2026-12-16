@@ -29,8 +29,8 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 
 %install
-mkdir -p %{buildroot}%{_bindir} %{buildroot}/usr/lib/wg-road %{buildroot}%{_includedir}/wg-road %{buildroot}%{_unitdir} %{buildroot}%{_sysconfdir}/wg-road
-install -m 0755 build/wg-client-rust build/wg-server-rust %{buildroot}%{_bindir}/
+mkdir -p %{buildroot}%{_bindir} %{buildroot}/usr/lib/wg-road %{buildroot}%{_includedir}/wg-road %{buildroot}%{_unitdir} %{buildroot}/usr/lib/sysusers.d %{buildroot}%{_sysconfdir}/wg-road
+install -m 0755 build/wg-client-rust build/wg-server-rust build/wg-road %{buildroot}%{_bindir}/
 install -m 0755 build/wg-client-c build/wg-server-c %{buildroot}%{_bindir}/
 install -m 0755 build/libcore_rs.so %{buildroot}/usr/lib/wg-road/
 install -m 0644 core-rs/include/wg.h %{buildroot}%{_includedir}/wg-road/
@@ -47,6 +47,7 @@ fi
 %doc README.md CHANGELOG.md SECURITY.md
 %{_bindir}/wg-client-rust
 %{_bindir}/wg-server-rust
+%{_bindir}/wg-road
 %{_bindir}/wg-client-c
 %{_bindir}/wg-server-c
 /usr/lib/wg-road/libcore_rs.so

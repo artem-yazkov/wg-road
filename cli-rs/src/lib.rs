@@ -1,10 +1,17 @@
+//! Rust CLI entry points, configuration builders and REST analytics server for
+//! `wg-road`.
+
+#![warn(missing_docs)]
+
 use core_rs::engine::Stats;
-use core_rs::runtime::{parse_runtime_peer, AnalyticsHandle, Runtime, RuntimeConfig, RuntimePeer};
+use core_rs::runtime::{
+    parse_runtime_peer, AnalyticsHandle, NetworkBackendKind, Runtime, RuntimeConfig, RuntimePeer,
+};
 use core_rs::{parse_key_base64, parse_or_resolve_endpoint, Engine};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -182,7 +189,10 @@ impl Drop for CliOptions {
     }
 }
 
-fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<String>), String> {
+fn build_config(
+    role: Role,
+    mut o: CliOptions,
+) -> Result<(RuntimeConfig, Option<String>, bool), String> {
     let cli_rest = o.rest.clone();
     if let Some(path) = &o.config {
         let conflicting = o.private_key.is_some()
@@ -295,10 +305,14 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
         workers: o.workers.unwrap_or_else(core_rs::runtime::default_workers),
         auto_under_load: o.auto_under_load,
         uapi_path: o.uapi.take(),
+        manage_network: true,
+        persist_peers: true,
+        network_backend: o.network_backend.unwrap_or(NetworkBackendKind::Auto),
     };
-    Ok((cfg, cli_rest))
+    Ok((cfg, cli_rest, o.rest_allow_non_loopback))
 }
 
+/// Format runtime statistics as a single JSON line.
 pub fn stats_to_line(stats: &Stats) -> String {
     format!(
         "{{\"tx_packets\":{},\"rx_packets\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"handshakes\":{},\"rekeys\":{},\"cookies_sent\":{},\"dropped\":{},\"queued\":{}}}",
@@ -938,6 +952,327 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn install_signal_handlers(ignore_sighup: bool) {
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            signal_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            signal_handler as *const () as libc::sighandler_t,
+        );
+        if ignore_sighup {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        }
+    }
+}
+
+fn interface_usage() -> &'static str {
+    "wg-road <interface> [--foreground] [--uapi PATH] [--workers N]\n\
+     wg-road --genkey\n\
+     \n\
+     Linux userspace WireGuard implementation compatible with wg-quick:\n\
+       WG_QUICK_USERSPACE_IMPLEMENTATION=/usr/bin/wg-road wg-quick up wg0\n"
+}
+
+fn validate_wg_ifname(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 15 {
+        return Err(format!("invalid interface name {name:?}"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'=' | b'+'))
+    {
+        return Err(format!(
+            "interface name {name:?} contains unsupported characters"
+        ));
+    }
+    Ok(())
+}
+
+fn default_uapi_path(ifname: &str) -> String {
+    let dir = std::env::var("WG_UAPI_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/run/wireguard".to_string());
+    format!("{}/{}.sock", dir.trim_end_matches('/'), ifname)
+}
+
+struct InterfaceOptions {
+    ifname: Option<String>,
+    foreground: bool,
+    uapi: Option<String>,
+    workers: Option<usize>,
+    help: bool,
+    genkey: bool,
+}
+
+fn parse_interface_args(args: &[String], env_foreground: bool) -> Result<InterfaceOptions, String> {
+    let mut o = InterfaceOptions {
+        ifname: None,
+        foreground: env_foreground,
+        uapi: None,
+        workers: None,
+        help: false,
+        genkey: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let mut need = |name: &str| -> Result<String, String> {
+            i += 1;
+            if i >= args.len() {
+                return Err(format!("missing value for {name}"));
+            }
+            Ok(args[i].clone())
+        };
+        match a.as_str() {
+            "--help" | "-h" => o.help = true,
+            "--genkey" => o.genkey = true,
+            "--foreground" => o.foreground = true,
+            "--uapi" => o.uapi = Some(need("--uapi")?),
+            "--workers" => {
+                let v = need("--workers")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid workers value: {v}"))?;
+                if n == 0 || n > core_rs::constants::MAX_WORKERS {
+                    return Err(format!(
+                        "invalid workers value: {v} (1..{})",
+                        core_rs::constants::MAX_WORKERS
+                    ));
+                }
+                o.workers = Some(n);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {other}"));
+            }
+            other => {
+                if o.ifname.is_some() {
+                    return Err(format!("unexpected argument: {other}"));
+                }
+                o.ifname = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        buf = &buf[n as usize..];
+    }
+    true
+}
+
+fn read_one_fd(fd: RawFd) -> Option<u8> {
+    let mut b = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        if n == 1 {
+            return Some(b[0]);
+        }
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return None;
+    }
+}
+
+fn close_fd(fd: RawFd) {
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+fn notify_daemon_ready(fd: RawFd) {
+    let _ = write_all_fd(fd, &[0u8]);
+    close_fd(fd);
+}
+
+fn notify_daemon_error(fd: RawFd, msg: &str) {
+    let _ = write_all_fd(fd, &[1u8]);
+    let _ = write_all_fd(fd, msg.as_bytes());
+    close_fd(fd);
+}
+
+fn redirect_stdio_to_devnull() {
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if fd < 0 {
+        return;
+    }
+    for target in 0..=2 {
+        unsafe {
+            libc::dup2(fd, target);
+        }
+    }
+    if fd > 2 {
+        close_fd(fd);
+    }
+}
+
+fn run_interface_daemon(config: RuntimeConfig) -> Result<(), String> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("pipe: {}", io::Error::last_os_error()));
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = io::Error::last_os_error();
+        close_fd(fds[0]);
+        close_fd(fds[1]);
+        return Err(format!("fork: {err}"));
+    }
+    if pid > 0 {
+        close_fd(fds[1]);
+        match read_one_fd(fds[0]) {
+            Some(0) => {
+                close_fd(fds[0]);
+                Ok(())
+            }
+            Some(_) => {
+                let mut msg = String::new();
+                loop {
+                    let mut b = [0u8; 256];
+                    let n =
+                        unsafe { libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, b.len()) };
+                    if n > 0 {
+                        msg.push_str(&String::from_utf8_lossy(&b[..n as usize]));
+                    } else if n < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                close_fd(fds[0]);
+                let mut status = 0;
+                unsafe {
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                let msg = msg.trim().to_string();
+                if msg.is_empty() {
+                    Err("wg-road daemon failed to start".to_string())
+                } else {
+                    Err(msg)
+                }
+            }
+            None => {
+                close_fd(fds[0]);
+                let mut status = 0;
+                unsafe {
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                Err("wg-road daemon exited before reporting readiness".to_string())
+            }
+        }
+    } else {
+        // Child: detach from the terminal and report readiness/errors through
+        // the pipe so wg-quick only proceeds once the TUN and UAPI socket exist.
+        close_fd(fds[0]);
+        unsafe {
+            libc::setsid();
+        }
+        redirect_stdio_to_devnull();
+        STOP.store(false, Ordering::SeqCst);
+        install_signal_handlers(true);
+        let notify = fds[1];
+        match Runtime::start(config) {
+            Ok(mut runtime) => {
+                notify_daemon_ready(notify);
+                while !STOP.load(Ordering::Relaxed) && !runtime.is_finished() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = runtime.stop();
+                unsafe {
+                    libc::_exit(0);
+                }
+            }
+            Err(e) => {
+                notify_daemon_error(notify, &e);
+                unsafe {
+                    libc::_exit(1);
+                }
+            }
+        }
+    }
+}
+
+/// Run in WireGuard userspace interface mode (`wg-road <interface>`).
+///
+/// Creates the TUN device and `/run/wireguard/<interface>.sock` UAPI socket
+/// without requiring a private key or peers up front (wg-quick configures them
+/// with `wg addconf`). Daemonizes unless `--foreground` or
+/// `WG_ROAD_FOREGROUND=1` is set.
+pub fn run_interface(args: &[String]) -> Result<(), String> {
+    let env_foreground = std::env::var("WG_ROAD_FOREGROUND")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+    let opts = parse_interface_args(args, env_foreground)?;
+    if opts.help {
+        print!("{}", interface_usage());
+        return Ok(());
+    }
+    if opts.genkey {
+        let (priv_b64, pub_b64) = keygen_b64()?;
+        println!("{priv_b64} {pub_b64}");
+        return Ok(());
+    }
+    let ifname = opts
+        .ifname
+        .ok_or_else(|| format!("interface name required\n{}", interface_usage()))?;
+    validate_wg_ifname(&ifname)?;
+    let uapi_path = opts.uapi.unwrap_or_else(|| default_uapi_path(&ifname));
+    let workers = opts
+        .workers
+        .unwrap_or_else(core_rs::runtime::default_workers);
+    let config = RuntimeConfig {
+        private_key: [0u8; 32],
+        listen: "0.0.0.0:0".parse().expect("valid default listen"),
+        tun_name: ifname,
+        peers: Vec::new(),
+        under_load: false,
+        address: None,
+        address6: None,
+        mtu: None,
+        dns: None,
+        redirect_gateway: false,
+        gateway: false,
+        workers,
+        auto_under_load: true,
+        uapi_path: Some(uapi_path),
+        manage_network: false,
+        persist_peers: false,
+        network_backend: NetworkBackendKind::Auto,
+    };
+    if opts.foreground {
+        STOP.store(false, Ordering::SeqCst);
+        install_signal_handlers(false);
+        let mut runtime = Runtime::start(config)?;
+        while !STOP.load(Ordering::Relaxed) && !runtime.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = runtime.stop()?;
+        Ok(())
+    } else {
+        run_interface_daemon(config)
+    }
+}
+
+/// Generate a base64 private/public key pair.
 pub fn keygen_b64() -> Result<(String, String), String> {
     let priv_key = core_rs::generate_private_key()?;
     let pub_key = core_rs::public_key(&priv_key);
@@ -955,6 +1290,22 @@ pub fn public_from_private(private_b64: &str) -> Result<String, String> {
 // Keep the Engine re-export referenced so downstream doc/tests can find it.
 pub fn core_engine_type_available() -> bool {
     std::any::type_name::<Engine>().contains("Engine")
+}
+
+/// Unstable REST request parser entry point used by the fuzz harness.
+#[doc(hidden)]
+pub fn fuzz_rest_request(request: &str) {
+    static EMPTY_ANALYTICS: std::sync::OnceLock<AnalyticsHandle> = std::sync::OnceLock::new();
+    let analytics = EMPTY_ANALYTICS.get_or_init(|| AnalyticsHandle::new(1, Vec::new()));
+    let _ = http_response_for(request, analytics, Some("fuzz-token"));
+    let _ = request_authorized(request, Some("fuzz-token"));
+}
+
+/// Unstable CLI argument parser entry point used by the fuzz harness.
+#[doc(hidden)]
+pub fn fuzz_cli_args(args: &[String]) {
+    let _ = parse_args(args);
+    let _ = parse_interface_args(args, false);
 }
 
 #[cfg(test)]
@@ -1508,5 +1859,36 @@ mod tests {
         std::env::remove_var("WG_REST_TOKEN_FILE");
         let err = run(Role::Server, &args).expect_err("must reject missing token");
         assert!(err.contains("rest-token"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn interface_mode_parses_ifname_and_options() {
+        let args: Vec<String> = [
+            "wg0",
+            "--foreground",
+            "--uapi",
+            "/tmp/x.sock",
+            "--workers",
+            "2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let o = parse_interface_args(&args, false).unwrap();
+        assert_eq!(o.ifname.as_deref(), Some("wg0"));
+        assert!(o.foreground);
+        assert_eq!(o.uapi.as_deref(), Some("/tmp/x.sock"));
+        assert_eq!(o.workers, Some(2));
+
+        let bad = vec!["wg0".to_string(), "extra".to_string()];
+        assert!(parse_interface_args(&bad, false).is_err());
+        let bad = vec!["wg/0".to_string()];
+        let o = parse_interface_args(&bad, false).unwrap();
+        assert!(validate_wg_ifname(o.ifname.as_deref().unwrap()).is_err());
+        let bad = vec!["--workers".to_string(), "0".to_string(), "wg0".to_string()];
+        assert!(parse_interface_args(&bad, false).is_err());
+        let ok = vec!["wg+1".to_string()];
+        let o = parse_interface_args(&ok, false).unwrap();
+        assert!(validate_wg_ifname(o.ifname.as_deref().unwrap()).is_ok());
     }
 }

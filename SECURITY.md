@@ -59,7 +59,17 @@ boundaries, protected assets, security invariants and out-of-scope items, and
 
 - Restrict access to the UAPI and TUN helper Unix sockets (both are mode
   `0600`); runtime files are scoped by `/proc/self/ns/net` inode so separate
-  network namespaces do not share locks, sockets or state files.
+  network namespaces do not share locks, sockets or state files. In `wg-quick`
+  interface mode the UAPI socket lives at `/run/wireguard/<interface>.sock`
+  (or `WG_UAPI_DIR`) and carries private keys, so keep the socket directory
+  writable only by the user running `wg-road`/`wg-quick`.
+- Dynamic UAPI updates (`private_key`, `listen_port`, `fwmark`) are validated
+  and serialized; changing the private key zeroizes the old key and flushes
+  sessions, handshakes and queued packets, while `listen_port`/`fwmark` rebind
+  or re-mark UDP sockets and roll back with the surrounding UAPI transaction
+  if a later step fails. `fwmark`/`SO_MARK` and TUN setup require
+  `CAP_NET_ADMIN` (or root). Run `wg-road` in `--foreground` mode for logs when
+  troubleshooting; the daemon redirects stdio to `/dev/null`.
 - Runtime directories under `/run/wg-rs-netns-<inode>` must be real
   directories (not symlinks), owned by the daemon's effective uid and mode
   `0700`; the daemon refuses unsafe directories and opens lock/state files

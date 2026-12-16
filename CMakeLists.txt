@@ -48,6 +48,9 @@ if(CARGO_EXECUTABLE)
             "${WG_ROAD_CARGO_RELEASE_DIR}/wg-server-rust"
             "${WG_ROAD_BUILD_DIR}/wg-server-rust"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${WG_ROAD_CARGO_RELEASE_DIR}/wg-road"
+            "${WG_ROAD_BUILD_DIR}/wg-road"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${WG_ROAD_CARGO_RELEASE_DIR}/test-conformance"
             "${WG_ROAD_BUILD_DIR}/test-conformance"
     WORKING_DIRECTORY "${WG_ROAD_ROOT}"
@@ -55,6 +58,7 @@ if(CARGO_EXECUTABLE)
         "${WG_ROAD_BUILD_DIR}/libcore_rs.so"
         "${WG_ROAD_BUILD_DIR}/wg-client-rust"
         "${WG_ROAD_BUILD_DIR}/wg-server-rust"
+        "${WG_ROAD_BUILD_DIR}/wg-road"
         "${WG_ROAD_BUILD_DIR}/test-conformance"
     COMMENT "Building Rust workspace (core-rs, cli-rs, test-conformance) into ${WG_ROAD_BUILD_DIR}"
     VERBATIM

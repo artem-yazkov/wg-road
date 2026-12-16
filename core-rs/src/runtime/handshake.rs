@@ -1,7 +1,7 @@
 //! Handshake pre-check gate, bounded accepted-initiation queue and frontend.
 
+use super::SharedIdentity;
 use crate::constants::HANDSHAKE_QUEUE_CAPACITY;
-use crate::crypto::Key32;
 use crate::engine::{CookieState, EngineError};
 use crate::handshake::{try_create_cookie_reply, verify_mac1, verify_mac2};
 use crate::messages::{HandshakeInit, MAC1_OFFSET_INIT, MAC2_OFFSET_INIT};
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) struct HandshakeGate {
-    local_public: Key32,
+    identity: Arc<SharedIdentity>,
     under_load: bool,
     auto_under_load: bool,
     state: Mutex<CookieState>,
@@ -30,13 +30,13 @@ enum GateDecision {
 
 impl HandshakeGate {
     pub(super) fn new(
-        local_public: Key32,
+        identity: Arc<SharedIdentity>,
         under_load: bool,
         auto_under_load: bool,
         now_ms: u64,
     ) -> Result<Self, EngineError> {
         Ok(Self {
-            local_public,
+            identity,
             under_load,
             auto_under_load,
             state: Mutex::new(CookieState::new(now_ms).map_err(|_| EngineError::Random)?),
@@ -47,7 +47,10 @@ impl HandshakeGate {
         let Some(msg) = HandshakeInit::parse(data) else {
             return GateDecision::Drop;
         };
-        if !verify_mac1(&self.local_public, data, MAC1_OFFSET_INIT) {
+        if !self.identity.is_configured() {
+            return GateDecision::Drop;
+        }
+        if !verify_mac1(&self.identity.public_key(), data, MAC1_OFFSET_INIT) {
             return GateDecision::Drop;
         }
         let cur = {
@@ -91,7 +94,8 @@ impl HandshakeGate {
         gate_cookies_sent: &AtomicU64,
         queue_drops: &AtomicU64,
     ) {
-        match try_create_cookie_reply(&self.local_public, sender_index, mac1, cookie) {
+        let local_public = self.identity.public_key();
+        match try_create_cookie_reply(&local_public, sender_index, mac1, cookie) {
             Ok(reply) => match udp.send_to(&reply.encode(), src) {
                 Ok(_) => {
                     gate_cookies_sent.fetch_add(1, Ordering::Relaxed);
@@ -229,24 +233,25 @@ impl HandshakeFrontend {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+    use crate::crypto::Key32;
     use crate::crypto::{public_key, random_key};
     use crate::handshake::{
         compute_mac1, create_initiation, decrypt_cookie_reply, try_create_cookie_reply,
     };
 
-    fn keys() -> (Key32, Key32, Key32) {
+    fn keys() -> (Key32, Key32, Key32, Arc<SharedIdentity>) {
         let c_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
         let s_priv = random_key().unwrap();
         let s_pub = public_key(&s_priv);
-        (c_priv, c_pub, s_pub)
+        (c_priv, c_pub, s_pub, Arc::new(SharedIdentity::new(s_priv)))
     }
 
     #[test]
     fn gate_cookie_check_precedes_noise_preprocessing() {
-        let (c_priv, c_pub, s_pub) = keys();
+        let (c_priv, c_pub, s_pub, identity) = keys();
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let gate = HandshakeGate::new(s_pub, true, false, 0).unwrap();
+        let gate = HandshakeGate::new(identity.clone(), true, false, 0).unwrap();
         let (_state, init) =
             create_initiation(&c_priv, &c_pub, &s_pub, 123, [1u8; 12], None).unwrap();
 
@@ -293,9 +298,9 @@ mod gate_tests {
 
     #[test]
     fn gate_auto_under_load_switches_to_cookies() {
-        let (c_priv, c_pub, s_pub) = keys();
+        let (c_priv, c_pub, s_pub, identity) = keys();
         let src: SocketAddr = "127.0.0.1:41000".parse().unwrap();
-        let gate = HandshakeGate::new(s_pub, false, true, 0).unwrap();
+        let gate = HandshakeGate::new(identity.clone(), false, true, 0).unwrap();
         for i in 0..100u32 {
             let ts = [i as u8; 12];
             let (_state, init) =
@@ -314,9 +319,9 @@ mod gate_tests {
     }
     #[test]
     fn gate_rate_limits_cookie_replies_and_accepts_valid_mac2() {
-        let (c_priv, c_pub, s_pub) = keys();
+        let (c_priv, c_pub, s_pub, identity) = keys();
         let src: SocketAddr = "127.0.0.1:42000".parse().unwrap();
-        let gate = HandshakeGate::new(s_pub, true, false, 0).unwrap();
+        let gate = HandshakeGate::new(identity.clone(), true, false, 0).unwrap();
         let mut cookie = None;
         let mut replies = 0usize;
         let mut limited = 0usize;

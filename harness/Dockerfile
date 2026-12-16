@@ -32,6 +32,6 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
     && cmake --build build --parallel \
     && bash harness/scripts/build-static.sh \
     && bash harness/scripts/build-rpm.sh \
-    && ls -l dist build build/static build/wg-client-rust build/wg-server-rust build/wg-client-c build/wg-server-c
+    && ls -l dist build build/static build/wg-client-rust build/wg-server-rust build/wg-road build/wg-client-c build/wg-server-c
 
 CMD ["bash", "harness/scripts/test-unit.sh"]
