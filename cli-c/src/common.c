@@ -427,6 +427,18 @@ static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
     return result_code;
 }
 
+static int host_is_loopback(const char *host) {
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, host, &a4) == 1) {
+        return (ntohl(a4.s_addr) >> 24) == 127;
+    }
+    if (inet_pton(AF_INET6, host, &a6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&a6) != 0;
+    }
+    return 0;
+}
+
 static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ctx) {
     char host[128];
     const char *port_str = NULL;
@@ -470,7 +482,7 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
         return NULL;
     }
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
-    if (strcmp(host, "0.0.0.0") == 0 || strcmp(host, "::") == 0) {
+    if (!host_is_loopback(host)) {
         fprintf(stderr,
                 "warning: REST API bound to a non-loopback address over plain HTTP; bind loopback or place it behind a TLS proxy\n");
     }

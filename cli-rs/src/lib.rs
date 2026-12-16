@@ -540,15 +540,16 @@ impl RestServer {
             );
         }
         let token = token.map(|t| Arc::new(Zeroizing::new(t)));
-        if addr.starts_with("0.0.0.0") || addr.starts_with("[::]") || addr.starts_with("::") {
-            eprintln!(
-                "warning: REST API bound to a non-loopback address over plain HTTP; bind loopback or place it behind a TLS proxy"
-            );
-        }
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("REST local_addr: {e}"))?;
+        if !local_addr.ip().is_loopback() {
+            eprintln!(
+                "warning: REST API is bound to non-loopback address {} over plain HTTP; bind loopback or place it behind a TLS reverse proxy",
+                local_addr.ip()
+            );
+        }
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("REST nonblocking: {e}"))?;
