@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.0.0] - 2026-12-16
+
+### Fixed / hardened (production readiness pass)
+
+- Fixed persistent keepalive lifecycle: initial handshake on startup for
+  idle peers, rekey at `REKEY_AFTER_TIME`, and automatic reconnection after
+  idle session expiry; added 400 s idle simulation tests.
+- Runtime lock/state/helper/DNS paths and persisted peer state are now scoped
+  by network-namespace inode, preventing cross-netns collision or helper
+  attachment.
+- Persisted peer state is aligned with the analytics registry after startup
+  merge; corrupt/insecure state logs `peer_state_load_failed` and falls back
+  to config peers instead of blocking startup; atomic write fsyncs the parent
+  directory.
+- Reader shutdown checks stop while draining batches; worker panics immediately
+  clear readiness; UAPI worker panics clear readiness too.
+- UAPI rejects unsupported fwmark/update_only/unknown keys, supports large
+  requests with a 30 s deadline, and compensates failed transactions with a
+  shard barrier.
+- `--redirect-gateway` preserves all peer endpoint host routes, skips
+  pre-existing exact routes and restores only routes it added.
+- REST warns on any non-loopback bind; systemd units gained additional sandbox
+  hardening; packaging metadata, release artifact script, SBOM and tag release
+  workflow added; workspace version bumped to 1.0.0.
+
 ## [Unreleased] - production hardening pass 2
 
 ### Fixed / hardened

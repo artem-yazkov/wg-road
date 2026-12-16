@@ -261,6 +261,10 @@ buffers must be at least 45 bytes.
   `endpoint=` (empty clears), `persistent_keepalive_interval=...`,
   `preshared_key=...` (zero clears), `remove=true`, `replace_peers=true`;
 - `private_key` and `listen_port` changes are rejected with `errno=-1`;
+  non-zero `fwmark`, `update_only=true`, unknown keys and non-v1
+  `protocol_version` are rejected instead of being silently ignored;
+- the request limit is 128 MiB / 4M lines with a 30 s connection deadline so
+  large `showconf`/`setconf` operations can complete;
 - socket mode `0600`; a newly created parent directory gets `0700`.
 
 Peers are assigned to shards by `global_id % workers`; removed peer IDs and
@@ -305,8 +309,9 @@ Authentication: when `--rest` is configured, a non-empty token from
 `--rest-token TOKEN` is mandatory; startup fails without it. Prefer token files
 or environment variables because `--rest-token` is visible in process arguments.
 Clients must send `Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`;
-unauthenticated requests receive 401. The server speaks plain HTTP: bind it to
-loopback or put it behind a TLS reverse proxy.
+unauthenticated requests receive 401. The server speaks plain HTTP and prints a
+warning for any non-loopback bind: bind it to loopback or put it behind a TLS
+reverse proxy (see `SECURITY.md` for an nginx example).
 
 Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,failed}_total`,
 `wg_peers_total`, `wg_handshakes_total`, `wg_packets_dropped_total`,
@@ -422,6 +427,10 @@ provides:
   analytics along with handshake counts;
 - handshake retries with jitter, attempt timeout, keepalives, persistent
   keepalive, rekey triggers, TAI64N replay protection and cookie state;
+- peers with persistent keepalive and an endpoint initiate the initial
+  handshake on startup without waiting for application traffic, rekey at
+  `REKEY_AFTER_TIME` even when idle, and automatically re-initiate after idle
+  session expiry (verified over a 400 s idle simulation);
   outbound packets during an active attempt do not reset the 90-second attempt
   timer (a new attempt starts only after the previous one gave up);
 - UAPI peer updates preserve sessions unless PSK changes; PSK changes or a new
@@ -450,13 +459,13 @@ provides:
 - `Runtime::local_addr()` exposes the actual bound UDP address;
 - same-TUN multi-instance: the first process owns the per-TUN flock, network
   state, UDP socket, UAPI and peer engines and exposes a Unix helper socket
-  `/run/wg-rs-tun-<tun>.sock`; later processes detect the live lock, open an
+  `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.sock`; later processes detect the live lock, open an
   extra TUN multiqueue fd and forward raw IP packets to the primary over a
   length-prefixed Unix stream. Secondary helpers do not modify routes/DNS/NAT,
   skip UDP/UAPI/REST and exit when the primary disconnects;
 - dynamic UAPI peer deltas (overrides/additions/removals relative to startup
   config) are persisted after successful commits to
-  `/var/lib/wg-road/<sanitized-tun>.peers` (or `WG_STATE_DIR`) via atomic
+  `/var/lib/wg-road/<sanitized-tun>.<netns-inode>.peers` (or `WG_STATE_DIR`) via atomic
   temp+fsync+rename mode 0600, and merged over config peers on startup;
 - structured stderr logging controlled by `WG_LOG_LEVEL` (`error|warn|info|debug`)
   and `WG_LOG_JSON=1`; Prometheus exposes handshake, drop, cookie, TCP and
@@ -468,13 +477,14 @@ provides:
 
 - IPv4 TUN address/MTU/up; optional IPv6 address;
 - `--redirect-gateway`: IPv4 default route always, IPv6 default route when
-  `--address6` is set; preserves an endpoint host route and restores routes on
-  exit;
+  `--address6` is set; preserves a host route for every configured peer
+  endpoint (IPv4 and IPv6), does not overwrite pre-existing exact routes, and
+  restores all added routes on exit;
 - `--gateway`: IPv4/IPv6 forwarding and nftables masquerade tables named
   `wg_rs_nat_<tun>` / `wg_rs_nat6_<tun>`;
 - `--dns`: `resolvectl` when systemd-resolved is active, otherwise backs up
   and replaces `/etc/resolv.conf` and restores it on cleanup;
-- `/run/wg-rs-net-state-<tun>` records routes, resolved fallback default routes,
+- `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` records routes, resolved fallback default routes,
   DNS mode, previous forwarding sysctls, NAT table ownership and explicit
   `redirect4`/`redirect6` flags after each mutation so a stale state from a
   crashed (`SIGKILL`) run is reconciled on the next start. Legacy state files
@@ -594,13 +604,13 @@ Behavior:
   are inferred from legacy route fields.
 - `--dns IP` uses `resolvectl dns <tun> <ip>` / `resolvectl domain` when
   `/run/systemd/resolve` exists and `resolvectl` succeeds; otherwise it backs
-  up `/etc/resolv.conf` to `/run/wg-rs-resolv-backup-<tun>` and replaces it,
+  up `/etc/resolv.conf` to `/run/wg-rs-netns-<netns-inode>/wg-rs-resolv-backup-<tun>` and replaces it,
   restoring on cleanup.
 
 #### Crash reconciliation
 
 Network mutations are recorded after each step in
-`/run/wg-rs-net-state-<tun>`: original default routes, endpoint host routes,
+`/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>`: original default routes, endpoint host routes,
 DNS mode, previous forwarding sysctls, and owned NAT tables. On startup the
 runtime reconciles a stale state file left by `SIGKILL`/crash:
 
@@ -639,6 +649,10 @@ sudo systemctl enable --now wg-road-client@client
 - `wg-road.spec` + `build-rpm.sh` run `rpmbuild` into `dist/`.
 - C binaries embed `$ORIGIN` and `$ORIGIN/../lib/wg-road` RPATH entries.
 - `build-static.sh` builds static-pie `x86_64-unknown-linux-musl` Rust CLIs.
+- `build-release.sh` builds static CLIs, packages, `dist/sbom.json`
+  (CycloneDX-style Rust dependency SBOM) and `dist/SHA256SUMS`, optionally
+  signing the checksums when `WG_SIGN_KEY` is set; the tag-triggered
+  `release.yml` workflow uploads these artifacts.
 - `test-packaging.sh` verifies package/static/RPATH artifacts.
 - `harness/Dockerfile` (rust:1.86-bookworm) installs build/test/rpm/musl
   dependencies, builds the unified CMake project, static CLIs and RPM during
@@ -669,20 +683,26 @@ sudo systemctl enable --now wg-road-client@client
   a rotating logger.
 - Per-TUN runtime file names use an injective encoding (`[A-Za-z0-9]` kept,
   every other byte as `_xx`) so names like `wg-0` and `wg_0` remain distinct.
-- Network state uses `/run/wg-rs-net-state-<tun>` (PID + process start time
+- Network state uses `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` (PID + process start time
   included to detect PID reuse), a global
-  `/run/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-tun-<tun>.lock`; the
+  `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.lock`; the
   first live instance on a TUN becomes the primary, while additional processes
   with the same TUN (and same listen/network args) automatically become
-  secondary TUN-queue helpers connected via `/run/wg-rs-tun-<tun>.sock`.
+  secondary TUN-queue helpers connected via `/run/wg-rs-netns-<netns-inode>/wg-rs-tun-<tun>.sock`.
   Helpers never touch routes/NAT/DNS/UAPI/REST and exit when the primary stops
-  (including after SIGKILL). Independent tunnels must use different TUN names.
+  (including after SIGKILL). Independent tunnels in the same netns must use
+  different TUN names; runtime files are scoped by network-namespace inode, so
+  the same TUN name (for example `wg0`) in separate netns/containers no longer
+  collides or attaches across namespaces.
 - Dynamic UAPI peer changes persist across restarts in
-  `/var/lib/wg-road/<tun>.peers` (set `WG_STATE_DIR` to override the
+  `/var/lib/wg-road/<sanitized-tun>.<netns-inode>.peers` (set `WG_STATE_DIR` to override the
   directory; files are mode 0600 in a 0700 directory). On startup persisted
-  overrides/additions/removals are merged over configured peers; untouched
+  overrides/additions/removals are merged over configured peers and the
+  analytics peer registry is re-initialized to match the merged list; untouched
   config peers continue to follow the config file/CLI. Persistence errors are
-  logged as structured events and do not block the live UAPI update.
+  logged as structured events and do not block the live UAPI update; corrupt or
+  insecure state files are logged and ignored at startup with fallback to the
+  configured peers.
 
 ## Testing and CI
 
@@ -979,6 +999,35 @@ Implemented in this repository pass (code review + local tests):
   re-run in every environment in this pass — run `harness/scripts/test-unit.sh`
   and the Docker matrices on the target runners.
 
+### Production readiness pass 1.0.0 (2026-12-16)
+
+Implemented and verified in this pass:
+
+- idle persistent keepalive/rekey lifecycle fixes with 400 s idle simulation
+  and reconnection-after-expiry tests;
+- network-namespace-scoped runtime paths and peer state; conformance matrix
+  re-run inside Docker: **32 passed, 0 failed** (all 4 C/Rust combinations ×
+  8 scenarios), confirming two netns instances with `wg0` no longer collide;
+- startup merge of persisted peers now reinitializes the analytics peer
+  registry; corrupt/insecure state files are logged and ignored instead of
+  blocking startup; persistence writes fsync the parent directory;
+- reader shutdown stop-checks and immediate readiness clearing on worker panics;
+- UAPI rejects unsupported/malformed keys, supports large requests (30 s
+  deadline / 128 MiB) and waits on a shard barrier during rollback;
+- multi-peer `--redirect-gateway` preserves every endpoint host route and
+  shares ownership between stacked instances;
+- systemd sandbox hardening, packaging metadata fixes, `build-release.sh`,
+  SBOM (`dist/sbom.json`), checksums and tag-triggered release workflow;
+- verification run: host `cargo test --workspace --release`, clippy, C
+  sanitizers, CLI parity, C API smoke test, Docker `unit` suite, `conformance`
+  32/32, `gateway` 4/4, `test-rest-auth.sh`, `test-crash-reconcile.sh`,
+  in-container `build-release.sh` (deb + rpm + SBOM + SHA256SUMS).
+
+Still required on target infrastructure before a security-sensitive production
+deployment: independent cryptographic/runtime security audit, multi-hour/day
+soak, 100k-connection load, kernel WireGuard interop matrix, long fuzz runs and
+PPS/CPU/memory profiling on the intended hardware.
+
 ### What to record for future runs
 
 For each release include:
@@ -1016,7 +1065,7 @@ For each release include:
   iperf3 benchmark suites;
 - Debian/RPM packages, static musl builds, systemd template units, Docker build;
 - persistent UAPI peer state (overrides/additions/removals relative to the
-  startup config) stored per TUN as `/var/lib/wg-road/<tun>.peers` (override
+  startup config) stored per TUN as `/var/lib/wg-road/<sanitized-tun>.<netns-inode>.peers` (override
   directory with `WG_STATE_DIR`), written atomically with mode 0600 and merged
   over configured peers on startup; persistence failures are logged and do not
   abort the live runtime;
@@ -1046,7 +1095,7 @@ For each release include:
   represents one peer/routing namespace; use different TUN names for
   independent tunnels);
 - route/NAT/DNS setup still invokes `ip`/`nft`/`resolvectl`; resource ownership
-  and state are tracked in `/run/wg-rs-net-state-*` instead of parsing
+  and state are tracked in `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-*` instead of parsing
   `nft list tables`, but route setup itself remains CLI-based (no netlink);
 - a legacy state file that has lost both its original device and fallback
   information cannot reconstruct an unknown host default route, but the parser

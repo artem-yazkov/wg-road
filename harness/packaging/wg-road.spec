@@ -1,11 +1,21 @@
 %global _unitdir /usr/lib/systemd/system
 Name:           wg-road
-Version:        0.1.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Userspace WireGuard implementation in Rust with C API and CLIs
 License:        BSD-3-Clause
-URL:            https://example.invalid/wg-road
+URL:            https://github.com/wg-road/wg-road
 Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  cmake >= 3.20
+BuildRequires:  gcc
+BuildRequires:  make
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.86
+BuildRequires:  libmicrohttpd-devel
+Requires:       iproute2
+Requires:       nftables
+Suggests:       wireguard-tools
 
 %description
 Userspace WireGuard implementation: core-rs Rust/C API, Rust and C CLIs,
@@ -28,6 +38,7 @@ install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-r
 
 %files
 %license LICENSE
+%doc README.md CHANGELOG.md SECURITY.md
 %{_bindir}/wg-client-rust
 %{_bindir}/wg-server-rust
 %{_bindir}/wg-client-c
@@ -37,3 +48,8 @@ install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-r
 %{_unitdir}/wg-road-client@.service
 %{_unitdir}/wg-road-server@.service
 %dir %{_sysconfdir}/wg-road
+
+%changelog
+* Wed Dec 16 2026 wg-road maintainers <wg-road@localhost> - 1.0.0-1
+- Runtime namespace isolation, idle keepalive/rekey fixes, UAPI/analytics hardening
+- Packaging metadata, SBOM and release automation

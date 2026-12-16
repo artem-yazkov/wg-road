@@ -126,8 +126,9 @@ pub extern "C" fn wg_abi_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn wg_version() -> *const c_char {
-    // Static NUL-terminated version string.
-    c"core-rs 0.1.0".as_ptr()
+    // Static NUL-terminated version string derived from Cargo metadata.
+    const VERSION: &[u8] = concat!("core-rs ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+    VERSION.as_ptr() as *const c_char
 }
 
 #[no_mangle]

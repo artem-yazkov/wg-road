@@ -10,7 +10,7 @@ else
     MANIFEST="../Cargo.toml"
 fi
 VERSION="$(grep -m1 'version = ' "$MANIFEST" | sed 's/.*"\(.*\)"/\1/' || true)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-1.0.0}"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -29,14 +29,17 @@ install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-r
     "$STAGE/lib/systemd/system/"
 install -m 0644 LICENSE "$STAGE/usr/share/doc/wg-road/LICENSE"
 install -m 0644 README.md "$STAGE/usr/share/doc/wg-road/README.md" 2>/dev/null || true
+install -m 0644 CHANGELOG.md "$STAGE/usr/share/doc/wg-road/CHANGELOG.md" 2>/dev/null || true
+install -m 0644 SECURITY.md "$STAGE/usr/share/doc/wg-road/SECURITY.md" 2>/dev/null || true
 cat > "$STAGE/DEBIAN/control" <<CTRL
 Package: wg-road
 Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: libc6, libmicrohttpd12 | libmicrohttpd18, iproute2, nftables
-Maintainer: wg-road <noreply@example.com>
+Depends: libc6, libgcc-s1, libmicrohttpd12 | libmicrohttpd18, iproute2, nftables
+Recommends: wireguard-tools
+Maintainer: wg-road maintainers <wg-road@localhost>
 Description: Userspace WireGuard implementation in Rust with C API and CLIs
 CTRL
 cat > "$STAGE/DEBIAN/postinst" <<'POST'

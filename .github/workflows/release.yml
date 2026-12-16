@@ -1,0 +1,35 @@
+name: wg-road release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Build release image
+        run: docker compose -f harness/docker-compose.yml build
+      - name: Build artifacts, checksums and SBOM
+        run: |
+          mkdir -p dist build/static
+          docker run --rm \
+            -v "$PWD/dist:/app/wg-road/dist" \
+            -v "$PWD/build/static:/app/wg-road/build/static" \
+            -e SKIP_TESTS=1 wg-road-local bash harness/scripts/build-release.sh
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wg-road-release
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/sbom.json
+            dist/SHA256SUMS
+            build/static/*

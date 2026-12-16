@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Build release artifacts, checksums and SBOM. Set WG_SIGN_KEY to a GPG key id
+# to also produce a detached ASCII-armored signature for SHA256SUMS.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+if [ "${SKIP_TESTS:-0}" != "1" ]; then
+    bash harness/scripts/test-unit.sh
+    bash harness/scripts/test-stress.sh
+fi
+
+mkdir -p dist
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build build --parallel >/dev/null
+bash harness/scripts/build-static.sh
+bash harness/scripts/build-deb.sh
+if command -v rpmbuild >/dev/null 2>&1; then
+    bash harness/scripts/build-rpm.sh
+else
+    echo "rpmbuild not installed; skipping RPM" >&2
+fi
+bash harness/scripts/generate-sbom.sh dist/sbom.json
+
+(
+    cd dist
+    rm -f SHA256SUMS SHA256SUMS.asc
+    sha256sum wg-road_* sbom.json >SHA256SUMS 2>/dev/null || sha256sum ./* >SHA256SUMS
+)
+
+if [ -n "${WG_SIGN_KEY:-}" ]; then
+    gpg --batch --yes --armor --detach-sign -u "$WG_SIGN_KEY" dist/SHA256SUMS
+    echo "signed dist/SHA256SUMS -> dist/SHA256SUMS.asc"
+fi
+ls -l dist
