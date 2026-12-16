@@ -168,6 +168,27 @@
 - Verification: workspace 166 tests (core lib 117) + stress 7/7, cargo audit/
   deny ok, conformance 32/32, gateway 4/4, kernel interop 10/10.
 
+## [Unreleased] - CI/release hardening
+
+### Changed / hardened
+
+- Reworked GitHub Actions workflows with SHA-pinned actions, least-privilege
+  permissions, concurrency limits and timeouts: added coverage (cargo-llvm-cov),
+  supply-chain job installing pinned cargo-audit/cargo-deny, packaging checks
+  with clean Debian/Fedora installation tests, nightly extended fuzz workflow
+  and a release workflow that calls CI as a mandatory reusable-workflow gate,
+  builds without `SKIP_TESTS`, signs checksums when GPG secrets are configured,
+  attests build provenance on public repositories and publishes GitHub Releases.
+- Updated `build-release.sh` to include static binaries and RPM in
+  `dist/`/`SHA256SUMS`; `generate-sbom.sh` reads workspace version/commit;
+  `check-supply-chain.sh` audits both root and fuzz lock files and fails closed
+  when CI requires the tools; added `test-package-install.sh`.
+- Fixed RPM dependency name (`iproute` for Fedora/RHEL) and upgraded
+  `x25519-dalek` 2.0.1 -> 3.0.0 (`curve25519-dalek` 5.1.0) to clear
+  RUSTSEC-2026-0620; cargo-deny passes advisories/bans/licenses/sources.
+- GitHub-hosted CI intentionally omits mandatory kernel interop without skip,
+  long soak/load/benchmarks and external security audit (self-hosted/manual).
+
 ## [Unreleased] - production hardening pass 5
 
 ### Fixed / hardened

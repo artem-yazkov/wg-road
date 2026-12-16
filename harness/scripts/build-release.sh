@@ -27,7 +27,19 @@ bash harness/scripts/generate-sbom.sh dist/sbom.json
 (
     cd dist
     rm -f SHA256SUMS SHA256SUMS.asc
-    sha256sum wg-road_* sbom.json >SHA256SUMS 2>/dev/null || sha256sum ./* >SHA256SUMS
+    shopt -s nullglob
+    files=()
+    for f in *; do
+        [ -f "$f" ] || continue
+        [ "$f" = "SHA256SUMS" ] && continue
+        [ "$f" = "SHA256SUMS.asc" ] && continue
+        files+=("$f")
+    done
+    if [ "${#files[@]}" -eq 0 ]; then
+        echo "no release artifacts found in dist/" >&2
+        exit 1
+    fi
+    printf '%s\n' "${files[@]}" | sort | xargs sha256sum >SHA256SUMS
 )
 
 if [ -n "${WG_SIGN_KEY:-}" ]; then

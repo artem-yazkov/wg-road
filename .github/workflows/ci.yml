@@ -1,40 +1,95 @@
 name: wg-road CI
+
 on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   unit-stress-conformance:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - run: docker compose -f harness/docker-compose.yml build
-      - run: docker compose -f harness/docker-compose.yml run --rm unit
-      - run: docker compose -f harness/docker-compose.yml run --rm stress
-      - run: docker compose -f harness/docker-compose.yml run --rm conformance
+      - name: Build test image
+        run: docker compose -f harness/docker-compose.yml build
+      - name: Unit suite (fmt, clippy, sanitizers, tests, CLI parity)
+        run: docker compose -f harness/docker-compose.yml run --rm unit
+      - name: Stress tests
+        run: docker compose -f harness/docker-compose.yml run --rm stress
+      - name: Conformance matrix
+        run: docker compose -f harness/docker-compose.yml run --rm conformance
+      - name: wg-quick userspace lifecycle
+        run: docker compose -f harness/docker-compose.yml run --rm wg-quick
+      - name: Netlink vs CLI network backend tests
+        run: docker compose -f harness/docker-compose.yml run --rm netlink
+      - name: Non-root privilege and permission checks
+        run: docker run --rm --privileged --device /dev/net/tun wg-road-local bash harness/scripts/test-nonroot.sh
 
   rust-sanitizers:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - run: docker run --rm -v "$PWD:/src" -w /src rust:nightly bash -c 'rustup component add rust-src && bash harness/scripts/test-rust-sanitizers.sh'
+      - name: Rust ASan/TSan on core-rs
+        run: docker run --rm -v "$PWD:/src" -w /src rust:nightly bash -c 'rustup component add rust-src && bash harness/scripts/test-rust-sanitizers.sh'
+
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Install pinned Rust toolchain and llvm-tools
+        run: |
+          rustup toolchain install 1.86.0 --profile minimal --component llvm-tools-preview
+          rustup default 1.86.0
+      - name: Collect LCOV coverage and enforce line-coverage floor
+        env:
+          COVERAGE_MIN_LINES: "65"
+        run: bash harness/scripts/check-coverage.sh
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: coverage-lcov
+          path: lcov.info
+          if-no-files-found: error
 
   gateway:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - run: docker compose -f harness/docker-compose.yml build
-      - run: bash harness/scripts/test-gateway.sh
-      - run: bash harness/scripts/test-rest-auth.sh
-      - run: bash harness/scripts/test-crash-reconcile.sh
+      - name: Build test image
+        run: docker compose -f harness/docker-compose.yml build
+      - name: Gateway matrix
+        run: bash harness/scripts/test-gateway.sh
+      - name: REST auth checks
+        run: bash harness/scripts/test-rest-auth.sh
+      - name: Crash reconciliation checks
+        run: bash harness/scripts/test-crash-reconcile.sh
 
   kernel-interop:
-    # Kernel WireGuard interop needs a host kernel with CONFIG_WIREGUARD.
-    # GitHub-hosted runners do not guarantee the module is present/loadable,
-    # so probe first and skip gracefully instead of failing the whole CI run.
-    # For mandatory interop coverage use a self-hosted runner with the module.
+    # Kernel WireGuard interop requires a host kernel with CONFIG_WIREGUARD.
+    # GitHub-hosted runners do not guarantee the module is present/loadable, so
+    # this job probes and explicitly skips with a warning when unavailable.
+    # Mandatory interop coverage requires a self-hosted runner with the module;
+    # it is consciously out of scope for GitHub-hosted CI.
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Probe kernel WireGuard availability
@@ -65,23 +120,74 @@ jobs:
 
   packaging:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - run: bash harness/scripts/test-systemd-units.sh
-      - run: docker compose -f harness/docker-compose.yml build
-      - run: docker run --rm --entrypoint bash wg-road-local -lc 'export PATH=/usr/local/cargo/bin:$PATH; cd /app/wg-road && bash harness/scripts/test-packaging.sh && bash harness/scripts/build-deb.sh && ls -l dist'
+      - name: Systemd unit structure checks
+        run: bash harness/scripts/test-systemd-units.sh
+      - name: Build test image
+        run: docker compose -f harness/docker-compose.yml build
+      - name: Build packages, static binaries, SBOM and checksums
+        run: |
+          mkdir -p dist build/static
+          docker run --rm \
+            -v "$PWD/dist:/app/wg-road/dist" \
+            -v "$PWD/build/static:/app/wg-road/build/static" \
+            -e SKIP_TESTS=1 \
+            wg-road-local bash harness/scripts/build-release.sh
+      - name: Verify checksums, SBOM and package metadata
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          python3 - <<'PY'
+          import json
+          data = json.load(open("dist/sbom.json", encoding="utf-8"))
+          assert data["bomFormat"] == "CycloneDX"
+          assert len(data["components"]) > 10
+          PY
+          docker run --rm \
+            -v "$PWD/dist:/app/wg-road/dist:ro" \
+            -v "$PWD/build/static:/app/wg-road/build/static:ro" \
+            --entrypoint bash wg-road-local -lc '
+              cd /app/wg-road
+              bash harness/scripts/test-packaging.sh
+              dpkg-deb --info dist/*.deb >/dev/null
+              rpm -qip dist/*.rpm >/dev/null
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-client-rust
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road
+            '
+      - name: Install packages in clean Debian and Fedora containers
+        run: bash harness/scripts/test-package-install.sh
+      - name: Upload packaging artifacts
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: wg-road-packages
+          path: |
+            dist/*
+            build/static/*
+          if-no-files-found: error
 
   supply-chain:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - name: cargo audit
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-audit
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-deny
+      - name: Run vulnerability and license policy checks
+        env:
+          REQUIRE_SUPPLY_CHAIN_TOOLS: "1"
+        run: bash harness/scripts/check-supply-chain.sh
 
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - run: FUZZ_RUNS=10000 docker compose -f harness/docker-compose.fuzz.yml run --rm --build fuzz
+      - name: Fuzz targets (10k runs each)
+        env:
+          FUZZ_RUNS: "10000"
+        run: docker compose -f harness/docker-compose.fuzz.yml run --rm --build fuzz

@@ -1,0 +1,29 @@
+name: wg-road nightly
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_runs:
+        description: "cargo-fuzz runs per target"
+        required: false
+        default: "50000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  extended-fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      FUZZ_RUNS: ${{ inputs.fuzz_runs || '50000' }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Extended fuzz campaign
+        run: docker compose -f harness/docker-compose.fuzz.yml run --rm --build fuzz

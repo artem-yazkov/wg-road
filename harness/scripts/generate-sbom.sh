@@ -10,6 +10,13 @@ import json, re, sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
+import os
+manifest = Path("Cargo.toml").read_text(encoding="utf-8")
+m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', manifest)
+if not m:
+    m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', manifest)
+VERSION = os.environ.get("WG_VERSION") or (m.group(1) if m else "0.0.0")
+COMMIT = os.environ.get("GITHUB_SHA", "")
 lock = Path("Cargo.lock").read_text(encoding="utf-8")
 components = []
 current = None
@@ -36,9 +43,10 @@ bom = {
         "component": {
             "type": "application",
             "name": "wg-road",
-            "version": "1.0.0",
+            "version": VERSION,
         },
         "tools": [{"name": "generate-sbom.sh"}],
+        **({"properties": [{"name": "wg-road:commit", "value": COMMIT}]} if COMMIT else {}),
     },
     "components": [
         {

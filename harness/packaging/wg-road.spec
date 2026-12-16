@@ -13,7 +13,7 @@ BuildRequires:  make
 BuildRequires:  cargo
 BuildRequires:  rust >= 1.86
 BuildRequires:  libmicrohttpd-devel
-Requires:       iproute2
+Requires:       iproute
 Requires:       nftables
 Suggests:       wireguard-tools
 
