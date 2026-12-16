@@ -212,6 +212,7 @@ fn stress_engine_burst_bidirectional_1000_packets() {
 
     let mut delivered_s: Vec<Vec<u8>> = Vec::new();
     let mut delivered_c: Vec<Vec<u8>> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
     fn pump_pair(
         c: &mut Engine,
         s: &mut Engine,
@@ -452,6 +453,7 @@ fn stress_long_running_rekey_with_packet_loss_and_reordering() {
     // (deliver_at_step, sent_by_client, raw_datagram)
     let mut delayed: Vec<(u64, bool, Vec<u8>)> = Vec::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn process_stack(
         c: &mut Engine,
         s: &mut Engine,

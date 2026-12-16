@@ -44,7 +44,7 @@ impl Blake2s {
     }
 
     pub fn new_keyed(outlen: usize, key: &[u8]) -> Self {
-        assert!(outlen >= 1 && outlen <= 32);
+        assert!((1..=32).contains(&outlen));
         assert!(key.len() <= 32);
         let mut h = IV;
         h[0] ^= 0x0101_0000 ^ ((key.len() as u32) << 8) ^ (outlen as u32);
@@ -76,8 +76,7 @@ impl Blake2s {
         if last {
             v[14] = !v[14];
         }
-        for r in 0..10 {
-            let s = &SIGMA[r];
+        for s in &SIGMA {
             g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
             g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
             g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);

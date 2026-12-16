@@ -48,7 +48,7 @@ impl Pair {
             public_key: c_pub,
             preshared_key: psk,
             endpoint: None,
-            allowed_ips: vec![AllowedIp::parse("10.99.0.0/24".into()).unwrap()],
+            allowed_ips: vec![AllowedIp::parse("10.99.0.0/24").unwrap()],
             persistent_keepalive_secs: None,
         })
         .unwrap();

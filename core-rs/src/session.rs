@@ -24,6 +24,12 @@ pub struct ReplayWindow {
     bits: [u64; REPLAY_WORDS],
 }
 
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ReplayWindow {
     pub fn new() -> Self {
         Self {
@@ -86,7 +92,7 @@ impl ReplayWindow {
                     let bit_shift = (diff % 64) as u32;
                     let old = self.bits;
                     let mut new = [0u64; REPLAY_WORDS];
-                    for i in 0..REPLAY_WORDS {
+                    for (i, slot) in new.iter_mut().enumerate() {
                         if i < word_shift {
                             continue;
                         }
@@ -95,7 +101,7 @@ impl ReplayWindow {
                         if bit_shift > 0 && src > 0 {
                             v |= old[src - 1] >> (64 - bit_shift);
                         }
-                        new[i] = v;
+                        *slot = v;
                     }
                     self.bits = new;
                 }
