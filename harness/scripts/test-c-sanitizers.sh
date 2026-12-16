@@ -41,4 +41,60 @@ UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         exit 1
     } || true
 
+PRIV="rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+PEER="w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+# Missing REST token must fail before touching TUN.
+if ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$out/wg-client-c-asan" --private-key "$PRIV" --peer-public-key "$PEER" \
+    --endpoint 127.0.0.1:51820 --rest 127.0.0.1:0 >/dev/null 2>&1; then
+    echo "C CLI unexpectedly started REST without a token" >&2
+    exit 1
+fi
+# Insecure or missing token files must be rejected cleanly.
+token_file="$out/token"
+printf 'secret\n' > "$token_file"
+chmod 0644 "$token_file"
+if ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$out/wg-client-c-asan" --private-key "$PRIV" --peer-public-key "$PEER" \
+    --endpoint 127.0.0.1:51820 --rest 127.0.0.1:0 \
+    --rest-token-file "$token_file" >/dev/null 2>&1; then
+    echo "C CLI accepted group/world-readable token file" >&2
+    exit 1
+fi
+if ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$out/wg-client-c-asan" --private-key "$PRIV" --peer-public-key "$PEER" \
+    --endpoint 127.0.0.1:51820 --rest 127.0.0.1:0 \
+    --rest-token-file "$out/does-not-exist" >/dev/null 2>&1; then
+    echo "C CLI accepted missing token file" >&2
+    exit 1
+fi
+# Config file with loose permissions must be rejected before TUN setup.
+conf="$out/loose.conf"
+cat >"$conf" <<EOF
+[Interface]
+PrivateKey = $PRIV
+Listen = 127.0.0.1:0
+[Peer]
+PublicKey = $PEER
+AllowedIPs = 10.0.0.0/24
+EOF
+chmod 0644 "$conf"
+if ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$out/wg-client-c-asan" --config "$conf" >/dev/null 2>&1; then
+    echo "C CLI accepted loose config file permissions" >&2
+    exit 1
+fi
+
+# Compile and run the C REST/auth helper test under ASan/UBSan. It includes
+# common.c directly so the static REST handler runs against a fake context.
+"$cc" -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-function \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -g \
+    -Icore-rs/include -Icli-c/src -Icli-c/third_party/microhttpd \
+    -o "$out/test-rest" \
+    cli-c/test_rest.c build/libcore_rs.so -lmicrohttpd -lpthread -ldl -lm \
+    -Wl,-rpath,"$PWD/build" || exit 1
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    "$out/test-rest" || exit 1
+
 echo "C sanitizer checks OK"

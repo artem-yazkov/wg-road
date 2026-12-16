@@ -19,6 +19,7 @@ typedef struct cli_opts {
     char *uapi;
     char *rest;
     char *rest_token;
+    char *rest_token_file;
     int mtu;
     int persistent_keepalive;
     unsigned int workers;

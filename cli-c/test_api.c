@@ -70,6 +70,8 @@ int main(void) {
               strstr(page_buf, "\"limit\":10") != NULL,
           "analytics_json_page metadata");
     CHECK(wg_ctx_is_finished(ctx) == 0, "not started is not reported finished");
+    CHECK(wg_ctx_is_ready(ctx) == 0, "not started is not reported ready");
+    CHECK(wg_ctx_is_ready(NULL) == 0, "wg_ctx_is_ready(NULL)");
     CHECK(wg_ctx_stop(ctx) == 0, "stop before start is safe");
     wg_ctx_free(ctx);
 
@@ -194,6 +196,7 @@ int main(void) {
         CHECK(wg_ctx_start(rt_ctx) == -1, "double start is rejected");
         CHECK(strlen(wg_last_error()) > 0, "double start sets error");
         CHECK(wg_ctx_is_finished(rt_ctx) == 0, "runtime is running");
+        CHECK(wg_ctx_is_ready(rt_ctx) == 1, "runtime is ready");
         wg_stats rt_stats = {0};
         CHECK(wg_ctx_stats(rt_ctx, &rt_stats) == 0, "runtime stats");
         CHECK(rt_stats.tx_packets == 0 && rt_stats.handshakes == 0, "idle runtime stats");

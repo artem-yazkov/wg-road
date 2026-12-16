@@ -30,9 +30,6 @@ fi
 if [ -n "${WG_REST:-}" ]; then
   args+=(--rest "$WG_REST")
 fi
-if [ -n "${WG_REST_TOKEN:-}" ]; then
-  args+=(--rest-token "$WG_REST_TOKEN")
-fi
 if [ -n "${WG_ADDRESS6:-}" ]; then
   args+=(--address6 "$WG_ADDRESS6")
 fi

@@ -2,6 +2,7 @@
 #include "wg.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <microhttpd.h>
 #include <netdb.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stop_requested = 0;
@@ -54,6 +56,7 @@ void cli_opts_free(cli_opts *o) {
     free(o->uapi);
     free(o->rest);
     free(o->rest_token);
+    free(o->rest_token_file);
     *o = (cli_opts){0};
 }
 
@@ -79,9 +82,10 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --redirect-gateway      redirect IPv4 (and IPv6 with --address6) default routes\n"
             "  --gateway               enable forwarding + NAT to egress interface\n"
             "  --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics)\n"
-            "  --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key\n"
+            "  --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key (deprecated, visible in ps)\n"
+            "  --rest-token-file PATH  read REST token from a 0600 file\n"
             "  --config FILE           load multi-peer [Interface]/[Peer] config file\n"
-            "  --workers N             number of protocol worker threads (1..256)\n"
+            "  --workers N             number of protocol worker threads (1..64)\n"
             "  --address6 CIDR         assign IPv6 address to the TUN interface\n"
             "  --dns IP                override /etc/resolv.conf while running\n"
             "  --auto-under-load       enable cookies automatically under handshake flood\n"
@@ -102,7 +106,7 @@ static int cli_option_takes_value(const char *a) {
     static const char *const options[] = {
         "--private-key", "--peer-public-key", "--preshared-key", "--endpoint",
         "--listen", "--tun", "--allowed-ips", "--persistent-keepalive",
-        "--address", "--mtu", "--rest", "--rest-token", "--config",
+        "--address", "--mtu", "--rest", "--rest-token", "--rest-token-file", "--config",
         "--workers", "--address6", "--dns", "--uapi", NULL,
     };
     for (size_t i = 0; options[i]; i++) {
@@ -169,13 +173,15 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
                 set_opt(&o->rest, v);
             } else if (strcmp(a, "--rest-token") == 0) {
                 set_opt(&o->rest_token, v);
+            } else if (strcmp(a, "--rest-token-file") == 0) {
+                set_opt(&o->rest_token_file, v);
             } else if (strcmp(a, "--config") == 0) {
                 set_opt(&o->config, v);
             } else if (strcmp(a, "--workers") == 0) {
                 char *end = NULL;
                 long val = strtol(v, &end, 10);
-                if (!end || end == v || *end != '\0' || val <= 0 || val > 256) {
-                    fprintf(stderr, "invalid workers value: %s\n", v);
+                if (!end || end == v || *end != '\0' || val <= 0 || val > 64) {
+                    fprintf(stderr, "invalid workers value: %s (1..64)\n", v);
                     return -1;
                 }
                 o->workers = (unsigned int)val;
@@ -223,6 +229,12 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
     if (!o->allowed_ips) o->allowed_ips = dup_str("0.0.0.0/0");
     return 0;
 }
+
+#define WG_MHD_HARDENING_OPTIONS \
+    MHD_OPTION_CONNECTION_TIMEOUT, (unsigned int)10, \
+    MHD_OPTION_CONNECTION_MEMORY_LIMIT, (size_t)32768, \
+    MHD_OPTION_CONNECTION_LIMIT, (unsigned int)1024, \
+    MHD_OPTION_PER_IP_CONNECTION_LIMIT, (unsigned int)256
 
 #if MHD_VERSION >= 0x00097500
 typedef enum MHD_Result rest_result_t;
@@ -345,11 +357,19 @@ static rest_result_t rest_handler(void *cls, struct MHD_Connection *connection,
                          "{\"error\":\"method not allowed\"}");
     }
     if (strcmp(url, "/analytics") != 0 && strcmp(url, "/metrics") != 0 &&
-        strcmp(url, "/health") != 0 && strcmp(url, "/prometheus") != 0) {
+        strcmp(url, "/health") != 0 && strcmp(url, "/prometheus") != 0 &&
+        strcmp(url, "/ready") != 0) {
         return rest_send(connection, MHD_HTTP_NOT_FOUND, "{\"error\":\"not found\"}");
     }
     if (strcmp(url, "/health") == 0) {
         return rest_send(connection, MHD_HTTP_OK, "{\"status\":\"ok\"}");
+    }
+    if (strcmp(url, "/ready") == 0) {
+        if (wg_ctx_is_ready(ctx) == 1) {
+            return rest_send(connection, MHD_HTTP_OK, "{\"status\":\"ready\"}");
+        }
+        return rest_send(connection, MHD_HTTP_SERVICE_UNAVAILABLE,
+                         "{\"status\":\"not ready\"}");
     }
     if (strcmp(url, "/prometheus") == 0) {
         char *prom = alloc_prometheus_buffer(ctx);
@@ -450,9 +470,13 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
         return NULL;
     }
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
+    if (strcmp(host, "0.0.0.0") == 0 || strcmp(host, "::") == 0) {
+        fprintf(stderr,
+                "warning: REST API bound to a non-loopback address over plain HTTP; bind loopback or place it behind a TLS proxy\n");
+    }
     if (strcmp(host, "0.0.0.0") == 0) {
         return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
-                                MHD_OPTION_END);
+                                WG_MHD_HARDENING_OPTIONS, MHD_OPTION_END);
     }
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -488,14 +512,71 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
     socklen_t addr_len = (socklen_t)res->ai_addrlen;
     freeaddrinfo(res);
     return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
+                            WG_MHD_HARDENING_OPTIONS,
                             MHD_OPTION_SOCK_ADDR_LEN, (unsigned int)addr_len,
                             (const struct sockaddr *)&ss, MHD_OPTION_END);
 #else
     freeaddrinfo(res);
     return MHD_start_daemon(flags, (uint16_t)port, NULL, NULL, rest_handler, ctx,
+                            WG_MHD_HARDENING_OPTIONS,
                             MHD_OPTION_SOCK_ADDR, (const struct sockaddr *)&ss,
                             MHD_OPTION_END);
 #endif
+}
+
+static void free_token(char *token) {
+    if (!token) return;
+    secure_zero(token, strlen(token));
+    free(token);
+}
+
+static char *read_token_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        fprintf(stderr, "stat token file %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "token file %s is not a regular file\n", path);
+        return NULL;
+    }
+    if ((st.st_mode & 0777) & 0077) {
+        fprintf(stderr, "token file %s is accessible by group/other; chmod 600 it\n", path);
+        return NULL;
+    }
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "open token file %s: %s\n", path, strerror(errno));
+        return NULL;
+    }
+    char buf[4097];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    int err = ferror(f);
+    fclose(f);
+    buf[n] = '\0';
+    if (err) {
+        secure_zero(buf, sizeof(buf));
+        fprintf(stderr, "read token file %s failed\n", path);
+        return NULL;
+    }
+    if (n >= sizeof(buf) - 1) {
+        secure_zero(buf, sizeof(buf));
+        fprintf(stderr, "token file %s is too large\n", path);
+        return NULL;
+    }
+    char *start = buf;
+    while (*start && isspace((unsigned char)*start)) start++;
+    char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    *end = '\0';
+    if (*start == '\0') {
+        secure_zero(buf, sizeof(buf));
+        fprintf(stderr, "token file %s is empty\n", path);
+        return NULL;
+    }
+    char *out = dup_str(start);
+    secure_zero(buf, sizeof(buf));
+    return out;
 }
 
 int cli_run_tunnel(int is_client, const cli_opts *o) {
@@ -547,14 +628,33 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         fprintf(stderr, "wg_ctx_new failed: %s\n", wg_last_error());
         return 2;
     }
+    char *file_token = NULL;
     const char *rest_token = o->rest_token;
-    if (!rest_token || rest_token[0] == '\0') {
-        const char *env_token = getenv("WG_REST_TOKEN");
-        if (env_token && env_token[0] != '\0') rest_token = env_token;
+    if (rest_listen && (!rest_token || rest_token[0] == '\0')) {
+        const char *token_file = o->rest_token_file;
+        if (!token_file || token_file[0] == '\0') {
+            const char *env_file = getenv("WG_REST_TOKEN_FILE");
+            if (env_file && env_file[0] != '\0') token_file = env_file;
+        }
+        if (token_file && token_file[0] != '\0') {
+            file_token = read_token_file(token_file);
+            if (!file_token) {
+                wg_ctx_free(ctx);
+                return 2;
+            }
+            rest_token = file_token;
+        } else {
+            const char *env_token = getenv("WG_REST_TOKEN");
+            if (env_token && env_token[0] != '\0') rest_token = env_token;
+        }
+    }
+    if (o->rest_token && o->rest_token[0] != '\0') {
+        fprintf(stderr, "warning: --rest-token exposes the token in process arguments; prefer --rest-token-file or WG_REST_TOKEN_FILE\n");
     }
     if (rest_listen && (!rest_token || rest_token[0] == '\0')) {
-        fprintf(stderr, "REST API requires a non-empty --rest-token or WG_REST_TOKEN\n");
+        fprintf(stderr, "REST API requires a non-empty --rest-token-file, WG_REST_TOKEN_FILE, WG_REST_TOKEN or --rest-token\n");
         wg_ctx_free(ctx);
+        free_token(file_token);
         return 2;
     }
 
@@ -568,6 +668,7 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
     if (wg_ctx_start(ctx) != 0) {
         fprintf(stderr, "wg_ctx_start failed: %s\n", wg_last_error());
         wg_ctx_free(ctx);
+        free_token(file_token);
         return 2;
     }
     struct MHD_Daemon *mhd = NULL;
@@ -578,6 +679,7 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
             fprintf(stderr, "failed to start REST API on %s\n", rest_listen);
             wg_ctx_stop(ctx);
             wg_ctx_free(ctx);
+            free_token(file_token);
             return 2;
         }
     }
@@ -591,6 +693,7 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
     if (wg_ctx_stop(ctx) != 0) {
         fprintf(stderr, "wg_ctx_stop failed: %s\n", wg_last_error());
         wg_ctx_free(ctx);
+        free_token(file_token);
         return 2;
     }
     if (o->print_stats) {
@@ -607,5 +710,6 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         }
     }
     wg_ctx_free(ctx);
+    free_token(file_token);
     return 0;
 }

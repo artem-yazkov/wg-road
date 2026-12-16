@@ -20,7 +20,7 @@ done
 value_flags=(
     --private-key --peer-public-key --preshared-key --endpoint --listen --tun
     --allowed-ips --persistent-keepalive --address --address6 --mtu --dns
-    --rest --rest-token --uapi --config --workers
+    --rest --rest-token --rest-token-file --uapi --config --workers
 )
 bool_flags=(
     --under-load --auto-under-load --redirect-gateway --gateway
@@ -51,6 +51,7 @@ for bin in "${bins[@]}"; do
             --dns) value="1.1.1.1" ;;
             --rest) value="127.0.0.1:9090" ;;
             --rest-token) value="secret" ;;
+            --rest-token-file) value="/tmp/wg-road-cli-test.token" ;;
             --uapi) value="/tmp/wg-road-cli-test.sock" ;;
             --config) value="/tmp/wg-road-cli-test.conf" ;;
             --workers) value="2" ;;
@@ -81,6 +82,10 @@ for bin in "${bins[@]}"; do
     fi
     if "$bin" --workers 0 >/dev/null 2>&1; then
         echo "[FAIL] $bin accepted invalid --workers 0" >&2
+        exit 1
+    fi
+    if "$bin" --workers 65 >/dev/null 2>&1; then
+        echo "[FAIL] $bin accepted invalid --workers 65" >&2
         exit 1
     fi
 done

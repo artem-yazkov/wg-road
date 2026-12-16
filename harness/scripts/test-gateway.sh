@@ -38,6 +38,13 @@ check_rest_basics() {
     echo "REST 405 check failed on $svc (got '$post')"
     return 1
   fi
+  local ready
+  ready="$("${COMPOSE[@]}" exec -T "$svc" \
+      curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/ready 2>/dev/null || true)"
+  if [ "$ready" != '{"status":"ready"}' ]; then
+    echo "REST ready failed on $svc (got '$ready')"
+    return 1
+  fi
   local prom
   prom="$("${COMPOSE[@]}" exec -T "$svc" \
       curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/prometheus 2>/dev/null || true)"

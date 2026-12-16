@@ -45,6 +45,7 @@ struct CliOptions {
     dns: Option<String>,
     rest: Option<String>,
     rest_token: Option<String>,
+    rest_token_file: Option<String>,
     workers: Option<usize>,
     persistent_keepalive: Option<u16>,
     under_load: bool,
@@ -73,6 +74,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         dns: None,
         rest: None,
         rest_token: None,
+        rest_token_file: None,
         workers: None,
         persistent_keepalive: None,
         under_load: false,
@@ -116,13 +118,17 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--dns" => o.dns = Some(need("--dns")?),
             "--rest" => o.rest = Some(need("--rest")?),
             "--rest-token" => o.rest_token = Some(need("--rest-token")?),
+            "--rest-token-file" => o.rest_token_file = Some(need("--rest-token-file")?),
             "--workers" => {
                 let v = need("--workers")?;
                 let n = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid workers value: {v}"))?;
-                if n == 0 || n > 256 {
-                    return Err(format!("invalid workers value: {v} (1..256)"));
+                if n == 0 || n > core_rs::constants::MAX_WORKERS {
+                    return Err(format!(
+                        "invalid workers value: {v} (1..{})",
+                        core_rs::constants::MAX_WORKERS
+                    ));
                 }
                 o.workers = Some(n);
             }
@@ -148,6 +154,20 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         i += 1;
     }
     Ok(o)
+}
+
+impl Drop for CliOptions {
+    fn drop(&mut self) {
+        if let Some(s) = self.private_key.as_mut() {
+            s.zeroize();
+        }
+        if let Some(s) = self.preshared_key.as_mut() {
+            s.zeroize();
+        }
+        if let Some(s) = self.rest_token.as_mut() {
+            s.zeroize();
+        }
+    }
 }
 
 fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<String>), String> {
@@ -191,6 +211,7 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
     };
     let peer_public_key = parse_key_base64(
         &o.peer_public_key
+            .take()
             .ok_or_else(|| "--peer-public-key is required".to_string())?,
     )?;
     let preshared_key = match o.preshared_key.take() {
@@ -204,7 +225,7 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
         }
         None => None,
     };
-    let endpoint: Option<SocketAddr> = match o.endpoint {
+    let endpoint: Option<SocketAddr> = match o.endpoint.take() {
         Some(s) if !s.is_empty() => Some(s.parse().map_err(|e| format!("invalid endpoint: {e}"))?),
         _ => {
             if role == Role::Client {
@@ -219,11 +240,15 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
     };
     let listen: SocketAddr = o
         .listen
+        .take()
         .unwrap_or_else(|| listen_default.to_string())
         .parse()
         .map_err(|e| format!("invalid --listen address: {e}"))?;
-    let tun_name = o.tun.unwrap_or_else(|| "wg0".to_string());
-    let allowed_raw = o.allowed_ips.unwrap_or_else(|| "0.0.0.0/0".to_string());
+    let tun_name = o.tun.take().unwrap_or_else(|| "wg0".to_string());
+    let allowed_raw = o
+        .allowed_ips
+        .take()
+        .unwrap_or_else(|| "0.0.0.0/0".to_string());
     let allowed: Vec<String> = allowed_raw
         .split(',')
         .map(|s| s.trim().to_string())
@@ -236,7 +261,7 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
         &allowed,
         o.persistent_keepalive,
     )?;
-    let dns = match o.dns {
+    let dns = match o.dns.take() {
         Some(d) => Some(d.parse().map_err(|e| format!("invalid --dns: {e}"))?),
         None => None,
     };
@@ -246,15 +271,15 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
         tun_name,
         peers: vec![peer],
         under_load: o.under_load,
-        address: o.address,
-        address6: o.address6,
+        address: o.address.take(),
+        address6: o.address6.take(),
         mtu: o.mtu,
         dns,
         redirect_gateway: o.redirect_gateway,
         gateway: o.gateway,
         workers: o.workers.unwrap_or_else(core_rs::runtime::default_workers),
         auto_under_load: o.auto_under_load,
-        uapi_path: o.uapi,
+        uapi_path: o.uapi.take(),
     };
     Ok((cfg, cli_rest))
 }
@@ -306,7 +331,7 @@ fn request_authorized(request: &str, token: Option<&str>) -> bool {
         return true;
     };
     if expected.is_empty() {
-        return true;
+        return false;
     }
     let expected = expected.as_bytes();
     let mut auth_bearer = false;
@@ -387,6 +412,16 @@ fn http_response_for(request: &str, analytics: &AnalyticsHandle, token: Option<&
             }
             "/prometheus" => ("200 OK", analytics.prometheus()),
             "/health" => ("200 OK", "{\"status\":\"ok\"}".to_string()),
+            "/ready" => {
+                if analytics.is_ready() {
+                    ("200 OK", "{\"status\":\"ready\"}".to_string())
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "{\"status\":\"not ready\"}".to_string(),
+                    )
+                }
+            }
             _ => ("404 Not Found", "{\"error\":\"not found\"}".to_string()),
         }
     };
@@ -500,11 +535,16 @@ impl RestServer {
     ) -> Result<Self, String> {
         if token.as_deref().is_none_or(|t| t.is_empty()) {
             return Err(
-                "REST server requires a non-empty token (--rest-token or WG_REST_TOKEN)"
+                "REST server requires a non-empty token (--rest-token-file, WG_REST_TOKEN_FILE, WG_REST_TOKEN or --rest-token)"
                     .to_string(),
             );
         }
         let token = token.map(|t| Arc::new(Zeroizing::new(t)));
+        if addr.starts_with("0.0.0.0") || addr.starts_with("[::]") || addr.starts_with("::") {
+            eprintln!(
+                "warning: REST API bound to a non-loopback address over plain HTTP; bind loopback or place it behind a TLS proxy"
+            );
+        }
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
@@ -643,6 +683,31 @@ fn serve_rest(
     }
 }
 
+fn read_token_file(path: &str) -> Result<Zeroizing<String>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).map_err(|e| format!("stat token file {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("token file {path} is not a regular file"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "token file {path} mode {mode:04o} is accessible by group/other; chmod 600 it"
+            ));
+        }
+    }
+    let mut text =
+        std::fs::read_to_string(path).map_err(|e| format!("read token file {path}: {e}"))?;
+    let token = text.trim().to_string();
+    text.zeroize();
+    if token.is_empty() {
+        return Err(format!("token file {path} is empty"));
+    }
+    Ok(Zeroizing::new(token))
+}
+
 pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     let mut opts = parse_args(args)?;
     if opts.help {
@@ -655,16 +720,38 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let print_stats = opts.print_stats;
-    let rest_token = opts.rest_token.take().map(Zeroizing::new).or_else(|| {
-        std::env::var("WG_REST_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new)
-    });
+    let mut cli_token = opts.rest_token.take().map(Zeroizing::new);
+    let cli_token_file = opts.rest_token_file.take();
+    let used_cli_token = cli_token.is_some();
     let (config, rest) = build_config(role, opts)?;
+    let rest_token: Option<Zeroizing<String>> = if rest.is_some() {
+        if let Some(t) = cli_token.take() {
+            Some(t)
+        } else if let Some(path) = cli_token_file {
+            Some(read_token_file(&path)?)
+        } else if let Ok(path) = std::env::var("WG_REST_TOKEN_FILE") {
+            if path.is_empty() {
+                None
+            } else {
+                Some(read_token_file(&path)?)
+            }
+        } else {
+            std::env::var("WG_REST_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(Zeroizing::new)
+        }
+    } else {
+        None
+    };
+    if used_cli_token {
+        eprintln!(
+            "warning: --rest-token exposes the token in process arguments; prefer --rest-token-file or WG_REST_TOKEN_FILE"
+        );
+    }
     if rest.is_some() && rest_token.as_deref().is_none_or(|t| t.is_empty()) {
         return Err(
-            "REST API requires a non-empty --rest-token or WG_REST_TOKEN environment variable"
+            "REST API requires a non-empty --rest-token-file, WG_REST_TOKEN_FILE, WG_REST_TOKEN or --rest-token"
                 .to_string(),
         );
     }
@@ -777,15 +864,25 @@ mod tests {
         let health = http_response_for("GET /health HTTP/1.1\r\n\r\n", &analytics, None);
         assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(health.contains("{\"status\":\"ok\"}"));
+        let ready = http_response_for("GET /ready HTTP/1.1\r\n\r\n", &analytics, None);
+        assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        analytics.set_ready(false);
+        let not_ready = http_response_for("GET /ready HTTP/1.1\r\n\r\n", &analytics, None);
+        assert!(not_ready.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        analytics.set_ready(true);
 
         let prom = http_response_for("GET /prometheus HTTP/1.1\r\n\r\n", &analytics, None);
         assert!(prom.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(prom.contains("wg_tcp_connections_opened_total 0"));
         assert!(prom.contains("wg_peers_total 2"));
         assert!(prom.contains("wg_handshakes_total 0"));
-        analytics.bind_runtime_counters(Arc::new(AtomicU64::new(7)), Arc::new(AtomicU64::new(3)));
+        analytics.bind_runtime_counters(
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicU64::new(3)),
+            Arc::new(AtomicU64::new(2)),
+        );
         let prom_bound = analytics.prometheus();
-        assert!(prom_bound.contains("wg_packets_dropped_total 7"));
+        assert!(prom_bound.contains("wg_packets_dropped_total 9"));
         assert!(prom_bound.contains("wg_cookies_sent_total 3"));
 
         let missing = http_response_for("GET /missing HTTP/1.1\r\n\r\n", &analytics, None);
@@ -803,6 +900,12 @@ mod tests {
             Some("secret"),
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        let empty_token = http_response_for(
+            "GET /analytics HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n",
+            &analytics,
+            Some(""),
+        );
+        assert!(empty_token.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         let bearer = http_response_for(
             "GET /analytics HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
             &analytics,
@@ -903,6 +1006,11 @@ mod tests {
             "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nWorkers=2\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
         );
         std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let opts = parse_args(&["--config".into(), path.into()]).unwrap();
         let (cfg, rest) = build_config(Role::Server, opts).unwrap();
         assert_eq!(cfg.peers.len(), 2);
@@ -1036,6 +1144,33 @@ mod tests {
         assert_eq!(scfg.listen.port(), 51820);
     }
     #[test]
+    fn token_file_reader_checks_permissions_and_trims() {
+        let path = format!("/tmp/wg-road-token-test-{}.txt", std::process::id());
+        std::fs::write(&path, "secret-token\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_token_file(&path).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_token_file(&path).unwrap().as_str(), "secret-token");
+        std::fs::write(&path, "\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_token_file(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cli_accepts_rest_token_file_option() {
+        let o = parse_args(&[
+            "--rest-token-file".into(),
+            "/tmp/token".into(),
+            "--workers".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        assert_eq!(o.rest_token_file.as_deref(), Some("/tmp/token"));
+    }
+
+    #[test]
     fn cli_rejects_rest_without_token() {
         let (priv_b64, _) = keygen_b64().unwrap();
         let pub_b64 = keygen_b64().unwrap().1;
@@ -1050,6 +1185,7 @@ mod tests {
             "127.0.0.1:0".into(),
         ];
         std::env::remove_var("WG_REST_TOKEN");
+        std::env::remove_var("WG_REST_TOKEN_FILE");
         let err = run(Role::Server, &args).expect_err("must reject missing token");
         assert!(err.contains("rest-token"), "unexpected error: {err}");
     }
