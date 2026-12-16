@@ -1225,6 +1225,45 @@ Kernel interop was also re-run locally on commit `417826b` before this pass:
 long fuzz campaigns were not re-run in this pass; independent audit remains a
 production gate.
 
+### Data-path optimization verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, Docker 29.10.1, `/dev/net/tun`, host
+kernel WireGuard module; Criterion quick local settings.
+
+Implemented and verified:
+
+- `Session::encrypt_into` writes header + padded plaintext + tag into a single
+  reusable buffer using detached ChaCha20-Poly1305 in-place encryption;
+  `Session::decrypt_in_place` authenticates/decrypts in place and strips
+  padding with `copy_within`. Allocating APIs remain as thin wrappers for
+  compatibility/tests.
+- Runtime shard workers consume `ShardTask::Udp` through
+  `Engine::handle_datagram_owned`, moving decrypted packets into
+  `Action::DeliverPacket` without extra copies.
+- UDP receive/batch path uses `RecvBatchScratch` + `recv_batch_into` with
+  reusable packet buffers; `SendBatchScratch` reuses `sendmmsg` address/iovec
+  storage; shard batch vectors are reused and shard loops drain up to 64 queued
+  tasks per iteration for batched send paths.
+- `core-rs/tests/allocation_path.rs` enforces **0 heap allocations** per
+  transport encrypt/decrypt pair with reused buffers.
+- Criterion benchmarks add reused-buffer encrypt and in-place decrypt variants;
+  `bench-compare.sh` adds baseline regression checking (default 10%),
+  `bench-interop.sh` iperf3 matrix and optional `wireguard-go`/`boringtun`
+  comparison via `bench-reference.sh`; `PERFORMANCE.md` documents methodology,
+  budget and local reference numbers.
+
+Verification results:
+
+- `cargo fmt`, clippy `-D warnings` — clean.
+- `test-unit.sh` — passed; workspace **172 tests** (core lib 119, allocation_path
+  1, engine 10, edge 23, property 4, cli-rs 15) + stress **7/7** = **179**.
+- Docker `conformance` — **32/32**, `gateway` — **4/4** (traffic/TCP analytics
+  and counters unchanged), kernel interop — **10/10**.
+- `bench-compare.sh` local run passed (Criterion + iperf3 matrix); reference
+  comparison run against a locally built wireguard-go binary passed
+  (`bench-reference.sh`).
+- Existing tests cover counters/analytics; no counter changes were introduced.
+
 ### What to record for future runs
 
 For each release include:

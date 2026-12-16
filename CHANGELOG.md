@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased] - data path optimization and benchmarks
+
+### Changed / optimized
+
+- In-place transport crypto: `Session::encrypt_into` writes header + padded
+  plaintext + tag into a single reusable buffer with detached ChaCha20-Poly1305;
+  `Session::decrypt_in_place` authenticates/decrypts in place and strips padding
+  with `copy_within`, eliminating intermediate AEAD/strip-padding allocations.
+- Runtime owned-datagram receive path (`Engine::handle_datagram_owned`) moves
+  decrypted packets into `Action::DeliverPacket` without extra copies.
+- UDP/TUN batching reuse: `RecvBatchScratch`/`recv_batch_into` return metadata
+  into reused buffers (one owned task copy), `SendBatchScratch` reuses
+  sendmmsg address/iovec/msghdr storage, and per-shard batch vectors are reused.
+- Added allocation-count integration test enforcing 0 allocations per
+  transport encrypt/decrypt pair with reused buffers; expanded Criterion
+  transport benchmarks with reused-buffer/in-place variants.
+- Added `bench-compare.sh` (Criterion baseline regression gate with default 10%
+  threshold, wg-road iperf3 matrix, optional wireguard-go/boringtun reference
+  comparison via `bench-reference.sh`) and `PERFORMANCE.md` with methodology,
+  budget, recording requirements and local reference numbers.
+- Shard workers drain up to 64 queued tasks per iteration so `send_batch` can
+  batch multiple outgoing packets; per-shard batch/scratch vectors are reused.
+- Verification: workspace 172 tests (core lib 119 + allocation_path 1) + stress
+  7/7, conformance 32/32, gateway 4/4, kernel interop 10/10, bench-compare and
+  wireguard-go reference benchmark executed locally.
+
 ## [Unreleased] - production hardening pass 5
 
 ### Fixed / hardened

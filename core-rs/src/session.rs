@@ -1,10 +1,11 @@
 //! Transport data sessions, replay window and padding.
 
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
-use crate::crypto::{aead_decrypt, aead_encrypt, Key32};
-use crate::messages::TransportData;
+use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place, Key32};
+use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
 use zeroize::Zeroize;
 
+/// Transport replay window size in packets.
 pub const REPLAY_WINDOW_SIZE: u64 = 2048;
 const REPLAY_WORDS: usize = (REPLAY_WINDOW_SIZE as usize) / 64;
 
@@ -179,7 +180,22 @@ impl Session {
         self.age_ms(now_ms) >= REJECT_AFTER_TIME_MS
     }
 
+    /// Encrypt a transport payload into a new wire packet.
     pub fn encrypt(&mut self, plaintext: &[u8], now_ms: u64) -> Result<Vec<u8>, TransportError> {
+        let mut out = Vec::new();
+        self.encrypt_into(plaintext, now_ms, &mut out)?;
+        Ok(out)
+    }
+
+    /// Encrypt a transport packet into `out`, reusing its allocation if it has
+    /// spare capacity. The header, padded plaintext and tag are written in one
+    /// buffer with a single in-place ChaCha20-Poly1305 call.
+    pub fn encrypt_into(
+        &mut self,
+        plaintext: &[u8],
+        now_ms: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), TransportError> {
         if self.is_expired(now_ms) {
             return Err(TransportError::TooOld);
         }
@@ -190,63 +206,102 @@ impl Session {
             return Err(TransportError::TooLarge);
         }
         let pad_len = (16 - (plaintext.len() % 16)) % 16;
-        let mut padded = Vec::with_capacity(plaintext.len() + pad_len);
-        padded.extend_from_slice(plaintext);
-        padded.resize(plaintext.len() + pad_len, 0);
-        let counter = self.send_counter;
-        let ciphertext = aead_encrypt(&self.send_key, counter, &padded, &[])
-            .map_err(|_| TransportError::Decrypt)?;
-        if ciphertext.len() + 16 > 65535 {
+        let padded_len = plaintext.len() + pad_len;
+        let ciphertext_len = padded_len + 16;
+        if ciphertext_len + 16 > 65535 {
             return Err(TransportError::TooLarge);
         }
-        let packet = TransportData::encode_header(self.remote_index, counter, &ciphertext);
+        let counter = self.send_counter;
+        out.clear();
+        out.reserve(16 + padded_len + 16);
+        out.resize(16 + padded_len, 0);
+        out[16..16 + plaintext.len()].copy_from_slice(plaintext);
+        let tag =
+            aead_encrypt_in_place(&self.send_key, counter, &mut out[16..16 + padded_len], &[])
+                .map_err(|_| TransportError::Decrypt)?;
+        out.extend_from_slice(&tag);
+        out[0] = MSG_TRANSPORT_DATA;
+        out[1..4].fill(0);
+        out[4..8].copy_from_slice(&self.remote_index.to_le_bytes());
+        out[8..16].copy_from_slice(&counter.to_le_bytes());
         self.send_counter = self.send_counter.saturating_add(1);
         self.send_packets += 1;
         self.send_bytes += plaintext.len() as u64;
+        Ok(())
+    }
+
+    /// Decrypt a transport packet into a new plaintext vector.
+    pub fn decrypt(&mut self, outer: &[u8], now_ms: u64) -> Result<Vec<u8>, TransportError> {
+        let mut packet = outer.to_vec();
+        self.decrypt_in_place(&mut packet, now_ms)?;
         Ok(packet)
     }
 
-    pub fn decrypt(&mut self, outer: &[u8], now_ms: u64) -> Result<Vec<u8>, TransportError> {
+    /// Authenticate and decrypt a complete transport packet in place, avoiding
+    /// intermediate plaintext allocations and copies. On success `packet`
+    /// contains only the unpadded inner IP packet (or is empty for keepalive).
+    pub fn decrypt_in_place(
+        &mut self,
+        packet: &mut Vec<u8>,
+        now_ms: u64,
+    ) -> Result<(), TransportError> {
         if self.is_expired(now_ms) {
             return Err(TransportError::TooOld);
         }
-        let msg = TransportData::parse(outer).ok_or(TransportError::InvalidPacket)?;
-        if msg.receiver_index != self.local_index {
+        let (receiver_index, counter) = {
+            let msg = TransportData::parse(packet).ok_or(TransportError::InvalidPacket)?;
+            (msg.receiver_index, msg.counter)
+        };
+        if receiver_index != self.local_index {
             return Err(TransportError::InvalidPacket);
         }
-        if msg.counter >= REJECT_AFTER_MESSAGES {
+        if counter >= REJECT_AFTER_MESSAGES {
             return Err(TransportError::TooManyMessages);
         }
-        let plain = aead_decrypt(&self.recv_key, msg.counter, msg.encrypted_packet, &[])
-            .map_err(|_| TransportError::Decrypt)?;
+        if packet.len() < 32 {
+            return Err(TransportError::InvalidPacket);
+        }
+        let tag_start = packet.len() - 16;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&packet[tag_start..]);
+        aead_decrypt_in_place(
+            &self.recv_key,
+            counter,
+            &mut packet[16..tag_start],
+            &tag,
+            &[],
+        )
+        .map_err(|_| TransportError::Decrypt)?;
         // Anti-replay is enforced only after successful authentication.
-        if !self.replay.would_accept(msg.counter) {
+        if !self.replay.would_accept(counter) {
             return Err(TransportError::Replay);
         }
-        self.replay.mark(msg.counter);
-        let packet = strip_padding(&plain);
+        self.replay.mark(counter);
+        let packet_len = strip_padding_len(&packet[16..tag_start]);
+        packet.copy_within(16..16 + packet_len, 0);
+        packet.truncate(packet_len);
         self.recv_packets += 1;
-        self.recv_bytes += packet.len() as u64;
-        Ok(packet)
+        self.recv_bytes += packet_len as u64;
+        Ok(())
     }
 }
 
-/// Remove WireGuard transport padding. Prefer the length from the inner IP header.
-pub fn strip_padding(plain: &[u8]) -> Vec<u8> {
+/// Compute the length of the inner IP packet after removing WireGuard padding.
+pub fn strip_padding_len(plain: &[u8]) -> usize {
     if plain.is_empty() {
-        return Vec::new();
+        return 0;
     }
     if plain.len() >= 20 && (plain[0] >> 4) == 4 {
         let total = u16::from_be_bytes([plain[2], plain[3]]) as usize;
         if total >= 20 && total <= plain.len() {
-            return plain[..total].to_vec();
+            return total;
         }
     }
     if plain.len() >= 40 && (plain[0] >> 4) == 6 {
         let payload = u16::from_be_bytes([plain[4], plain[5]]) as usize;
         let total = 40 + payload;
         if total <= plain.len() {
-            return plain[..total].to_vec();
+            return total;
         }
     }
     // Keepalive or non-IP test payload: strip at most 15 trailing zero padding bytes.
@@ -256,7 +311,12 @@ pub fn strip_padding(plain: &[u8]) -> Vec<u8> {
         end -= 1;
         stripped += 1;
     }
-    plain[..end].to_vec()
+    end
+}
+
+/// Remove WireGuard transport padding. Prefer the length from the inner IP header.
+pub fn strip_padding(plain: &[u8]) -> Vec<u8> {
+    plain[..strip_padding_len(plain)].to_vec()
 }
 
 #[cfg(test)]
@@ -386,5 +446,28 @@ mod tests {
         assert_eq!(c.len(), 32);
         let p = b.decrypt(&c, 0).unwrap();
         assert!(p.is_empty());
+    }
+    #[test]
+    fn in_place_roundtrip_matches_allocating_api() {
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
+        for len in [0usize, 1, 15, 16, 17, 100, 1420] {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(13) | 1).collect();
+            let mut a = Session::new(1, 2, key_a, key_b, 0, true);
+            let mut out = Vec::with_capacity(2048);
+            a.encrypt_into(&payload, 0, &mut out).unwrap();
+            let expected = {
+                let mut c = Session::new(1, 2, key_a, key_b, 0, true);
+                c.encrypt(&payload, 0).unwrap()
+            };
+            assert_eq!(out, expected, "len={len}");
+            let mut packet = out.clone();
+            let mut b = Session::new(2, 1, key_b, key_a, 0, false);
+            b.decrypt_in_place(&mut packet, 0).unwrap();
+            let mut ref_b = Session::new(2, 1, key_b, key_a, 0, false);
+            let reference = ref_b.decrypt(&expected, 0).unwrap();
+            assert_eq!(packet, reference, "len={len}");
+            assert_eq!(packet, payload, "len={len}");
+        }
     }
 }

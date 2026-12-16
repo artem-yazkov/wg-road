@@ -166,6 +166,41 @@ pub fn aead_decrypt(
         .map_err(|_| CryptoError::Aead)
 }
 
+/// Encrypt `buffer` in place with ChaCha20-Poly1305 and return the detached
+/// 16-byte authentication tag without allocating. `buffer` is both input and
+/// output (ciphertext length equals plaintext length).
+pub fn aead_encrypt_in_place(
+    key: &Key32,
+    counter: u64,
+    buffer: &mut [u8],
+    aad: &[u8],
+) -> Result<[u8; 16], CryptoError> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce = nonce12(counter);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), aad, buffer)
+        .map_err(|_| CryptoError::Aead)?;
+    let mut out = [0u8; 16];
+    out.copy_from_slice(tag.as_slice());
+    Ok(out)
+}
+
+/// Decrypt `buffer` in place with a detached 16-byte tag without allocating.
+pub fn aead_decrypt_in_place(
+    key: &Key32,
+    counter: u64,
+    buffer: &mut [u8],
+    tag: &[u8; 16],
+    aad: &[u8],
+) -> Result<(), CryptoError> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce = nonce12(counter);
+    cipher
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, buffer, Tag::from_slice(tag))
+        .map_err(|_| CryptoError::Aead)
+}
+
+/// Encrypt with XChaCha20-Poly1305 AEAD.
 pub fn xaead_encrypt(
     key: &Key32,
     nonce: &[u8; 24],

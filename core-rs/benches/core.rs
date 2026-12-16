@@ -64,6 +64,13 @@ fn bench_transport(c: &mut Criterion) {
     c.bench_function("transport_encrypt_1420", |b| {
         b.iter(|| black_box(enc.encrypt(black_box(&payload), 0).unwrap()))
     });
+    let mut out = Vec::with_capacity(4096);
+    c.bench_function("transport_encrypt_1420_into_reused", |b| {
+        b.iter(|| {
+            enc.encrypt_into(black_box(&payload), 0, &mut out).unwrap();
+            black_box(out.len())
+        })
+    });
     c.bench_function("transport_decrypt_1420", |b| {
         b.iter_batched(
             || {
@@ -72,6 +79,21 @@ fn bench_transport(c: &mut Criterion) {
                 (ct, Session::new(2, 1, kb, ka, 0, false))
             },
             |(ct, mut b_sess)| black_box(b_sess.decrypt(&ct, 0).unwrap()),
+            BatchSize::SmallInput,
+        )
+    });
+    c.bench_function("transport_decrypt_1420_in_place", |b| {
+        b.iter_batched(
+            || {
+                let mut a = Session::new(1, 2, ka, kb, 0, true);
+                let mut packet = Vec::with_capacity(4096);
+                a.encrypt_into(&payload, 0, &mut packet).unwrap();
+                (packet, Session::new(2, 1, kb, ka, 0, false))
+            },
+            |(mut packet, mut b_sess)| {
+                b_sess.decrypt_in_place(&mut packet, 0).unwrap();
+                black_box(packet.len())
+            },
             BatchSize::SmallInput,
         )
     });
