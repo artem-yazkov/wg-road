@@ -24,10 +24,13 @@ Before deploying a build in a security-sensitive environment:
   The runtime rejects group/world-accessible config and token files.
 - Prefer `--rest-token-file` or `WG_REST_TOKEN_FILE` over `--rest-token`
   (command-line arguments are visible to local users via `ps`).
-- The REST API speaks plain HTTP; bind it to loopback or place it behind a TLS
-  reverse proxy. It is not intended to be exposed directly to untrusted
-  networks. The CLI warns whenever the REST listener is bound to any
-  non-loopback address. Minimal nginx reverse-proxy example:
+- The REST API speaks plain HTTP and binds to loopback by default. Non-loopback
+  binds are rejected unless the explicit `--rest-allow-non-loopback` flag is
+  passed, and then emit a warning; use a TLS reverse proxy in front of it. It is
+  not intended to be exposed directly to untrusted networks. The Rust server has
+  a per-IP connection rate limit (100/s) and slow-client limits; the C server
+  uses libmicrohttpd connection/memory/timeout/per-IP limits. Minimal nginx
+  reverse-proxy example:
 
   ```nginx
   server {
@@ -62,11 +65,18 @@ Before deploying a build in a security-sensitive environment:
 - Endpoint hostnames in config/CLI/C ABI are resolved through the system
   resolver; DNS resolution happens before TUN setup and resolution failures
   abort startup. The UAPI accepts literal socket addresses only.
-- The daemon requires `CAP_NET_ADMIN` to manage TUN/routes/NAT/DNS and runs as
-  root under the provided systemd units (capability-bounded with
-  `NoNewPrivileges`, `ProtectSystem=full`, `RestrictAddressFamilies` and
-  related directives). Use a dedicated host/VM/container if stronger
-  privilege separation is required.
+- The systemd template units run as the dedicated unprivileged `wg-road`
+  user/group with bounded capabilities (`CAP_NET_ADMIN`, `CAP_NET_RAW`,
+  `CAP_NET_BIND_SERVICE` via `AmbientCapabilities` +
+  `CapabilityBoundingSet`), `NoNewPrivileges`, `ProtectSystem=full`,
+  `RestrictAddressFamilies`, `RuntimeDirectory=wg-road`/`StateDirectory=wg-road`
+  and `LoadCredential` for root-owned config files. `WG_RUNTIME_DIR` scopes
+  runtime state under the service-owned runtime directory. DNS fallback to
+  `/etc/resolv.conf` requires service-user write permission or a
+  systemd-resolved/polkit policy/privileged helper; otherwise startup fails
+  safely and rolls back. The package installs a `sysusers.d` entry for
+  `wg-road`. If running manually, ensure `/dev/net/tun` access and capabilities
+  are granted deliberately.
 - Network configuration uses `ip`, `nft` and `resolvectl` resolved only from
   `/usr/sbin`, `/sbin`, `/usr/bin` or `/bin` (fails closed if absent; no PATH
   fallback); commands have a 10 second timeout and egress interface names are

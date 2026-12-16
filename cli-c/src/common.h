@@ -20,6 +20,7 @@ typedef struct cli_opts {
     char *rest;
     char *rest_token;
     char *rest_token_file;
+    int rest_allow_non_loopback;
     int mtu;
     int persistent_keepalive;
     unsigned int workers;

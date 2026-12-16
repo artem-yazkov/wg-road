@@ -26,6 +26,28 @@
   7/7, conformance 32/32, gateway 4/4, kernel interop 10/10, bench-compare and
   wireguard-go reference benchmark executed locally.
 
+## [Unreleased] - privilege separation and secure REST defaults
+
+### Changed / hardened
+
+- Systemd template units now run as `User=wg-road`/`Group=wg-road` with bounded
+  `AmbientCapabilities`/`CapabilityBoundingSet`, `RuntimeDirectory=wg-road`,
+  `RuntimeDirectoryPreserve=yes`, `StateDirectory=wg-road`,
+  `Environment=WG_RUNTIME_DIR=/run/wg-road`, and `LoadCredential` delivery of
+  root-owned config files; added `sysusers.d` entry and package install hooks.
+- Added `WG_RUNTIME_DIR`/`RUNTIME_DIRECTORY` support for runtime state (default
+  `/run` behavior unchanged); non-root service runtime/state directories are
+  owned/validated by the service user.
+- REST now binds to loopback only by default; non-loopback plain-HTTP binds
+  require `--rest-allow-non-loopback` (Rust/C CLIs) and emit a warning. Added
+  Rust per-IP connection rate limiting (100/s) plus rate-limit/auth/non-loopback
+  tests; C REST enforces the same opt-in with existing MHD limits.
+- Added container non-root test suite (`test-nonroot.sh`) covering permission
+  denied/allowed cases for config/token/runtime/TUN and REST opt-in, wired into
+  CI.
+- Updated README/SECURITY/changelog deployment guidance (non-root units, token
+  ownership, TLS reverse proxy, DNS capability caveat).
+
 ## [Unreleased] - production hardening pass 5
 
 ### Fixed / hardened

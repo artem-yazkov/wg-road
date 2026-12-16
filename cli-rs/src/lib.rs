@@ -46,6 +46,7 @@ struct CliOptions {
     rest: Option<String>,
     rest_token: Option<String>,
     rest_token_file: Option<String>,
+    rest_allow_non_loopback: bool,
     workers: Option<usize>,
     persistent_keepalive: Option<u16>,
     under_load: bool,
@@ -76,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         rest: None,
         rest_token: None,
         rest_token_file: None,
+        rest_allow_non_loopback: false,
         workers: None,
         persistent_keepalive: None,
         under_load: false,
@@ -128,6 +130,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--rest" => o.rest = Some(need("--rest")?),
             "--rest-token" => o.rest_token = Some(need("--rest-token")?),
             "--rest-token-file" => o.rest_token_file = Some(need("--rest-token-file")?),
+            "--rest-allow-non-loopback" => o.rest_allow_non_loopback = true,
             "--workers" => {
                 let v = need("--workers")?;
                 let n = v
@@ -206,8 +209,11 @@ fn build_config(role: Role, mut o: CliOptions) -> Result<(RuntimeConfig, Option<
             );
         }
         let parsed = core_rs::config::parse_config_file(path)?;
-        let (cfg, file_rest) = parsed.into_runtime_config()?;
-        return Ok((cfg, cli_rest.or(file_rest)));
+        let (mut cfg, file_rest) = parsed.into_runtime_config()?;
+        if let Some(kind) = o.network_backend {
+            cfg.network_backend = kind;
+        }
+        return Ok((cfg, cli_rest.or(file_rest), o.rest_allow_non_loopback));
     }
 
     let private_key = {
@@ -450,6 +456,42 @@ const REST_WORKERS: usize = 8;
 const MAX_REST_QUEUE: usize = 1024;
 const MAX_REST_PENDING: usize = 1024;
 const MAX_REST_REQUEST: usize = 16 * 1024;
+const REST_RATE_WINDOW: Duration = Duration::from_secs(1);
+const REST_RATE_LIMIT_PER_IP: u32 = 100;
+const REST_RATE_MAX_IPS: usize = 4096;
+
+fn rest_rate_allow(limits: &mut HashMap<IpAddr, (Instant, u32)>, ip: IpAddr, now: Instant) -> bool {
+    if !limits.contains_key(&ip) && limits.len() >= REST_RATE_MAX_IPS {
+        limits.retain(|_, (start, _)| now.saturating_duration_since(*start) < REST_RATE_WINDOW);
+    }
+    if !limits.contains_key(&ip) && limits.len() >= REST_RATE_MAX_IPS {
+        return false;
+    }
+    let entry = limits.entry(ip).or_insert((now, 0));
+    if now.saturating_duration_since(entry.0) >= REST_RATE_WINDOW {
+        *entry = (now, 0);
+    }
+    if entry.1 >= REST_RATE_LIMIT_PER_IP {
+        return false;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    true
+}
+
+fn parse_rest_bind(addr: &str) -> Result<SocketAddr, String> {
+    addr.parse::<SocketAddr>()
+        .map_err(|e| format!("invalid REST bind address {addr:?}: expected IP:PORT ({e})"))
+}
+
+fn validate_rest_bind(addr: &str, allow_non_loopback: bool) -> Result<(), String> {
+    let parsed = parse_rest_bind(addr)?;
+    if !parsed.ip().is_loopback() && !allow_non_loopback {
+        return Err(format!(
+            "refusing to bind REST API to non-loopback address {parsed} over plain HTTP; bind loopback, use a TLS reverse proxy, or pass --rest-allow-non-loopback"
+        ));
+    }
+    Ok(())
+}
 
 struct RestRequest {
     stream: TcpStream,
@@ -567,14 +609,21 @@ impl RestServer {
                     .to_string(),
             );
         }
+        let bind_addr = parse_rest_bind(addr)?;
+        if !bind_addr.ip().is_loopback() && !allow_non_loopback {
+            return Err(format!(
+                "refusing to bind REST API to non-loopback address {bind_addr} over plain HTTP; bind loopback, use a TLS reverse proxy, or pass --rest-allow-non-loopback"
+            ));
+        }
         let token = token.map(|t| Arc::new(Zeroizing::new(t)));
-        let listener = TcpListener::bind(addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
+        let listener =
+            TcpListener::bind(bind_addr).map_err(|e| format!("bind REST API {addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("REST local_addr: {e}"))?;
         if !local_addr.ip().is_loopback() {
             eprintln!(
-                "warning: REST API is bound to non-loopback address {} over plain HTTP; bind loopback or place it behind a TLS reverse proxy",
+                "warning: REST API is bound to non-loopback address {} over plain HTTP; bind loopback, use a TLS reverse proxy, or disable this with --rest-allow-non-loopback",
                 local_addr.ip()
             );
         }
@@ -690,7 +739,21 @@ fn serve_rest(
         if pfds[0].revents & libc::POLLIN != 0 {
             loop {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        if let Ok(peer) = stream.peer_addr() {
+                            if !rest_rate_allow(&mut rate_limits, peer.ip(), Instant::now()) {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let body = "{\"error\":\"rate limit exceeded\"}";
+                                let resp = format!(
+                                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 1\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                continue;
+                            }
+                        }
                         if pending.len() >= MAX_REST_PENDING {
                             continue;
                         }
@@ -808,7 +871,7 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
     let mut cli_token = opts.rest_token.take().map(Zeroizing::new);
     let cli_token_file = opts.rest_token_file.take();
     let used_cli_token = cli_token.is_some();
-    let (config, rest) = build_config(role, opts)?;
+    let (config, rest, rest_allow_non_loopback) = build_config(role, opts)?;
     let rest_token: Option<Zeroizing<String>> = if rest.is_some() {
         if let Some(t) = cli_token.take() {
             Some(t)
@@ -840,12 +903,12 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if let Some(addr) = &rest {
+        validate_rest_bind(addr, rest_allow_non_loopback)?;
+    }
 
     STOP.store(false, Ordering::SeqCst);
-    unsafe {
-        libc::signal(libc::SIGINT, signal_handler as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, signal_handler as libc::sighandler_t);
-    }
+    install_signal_handlers(false);
 
     let mut runtime = Runtime::start(config)?;
     let rest_server = if let Some(addr) = rest.filter(|_| !runtime.is_secondary()) {
@@ -853,6 +916,7 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
             &addr,
             runtime.analytics_handle(),
             rest_token.as_deref().map(|t| t.to_string()),
+            rest_allow_non_loopback,
         ) {
             Ok(server) => Some(server),
             Err(e) => {
@@ -1028,8 +1092,14 @@ mod tests {
 
     #[test]
     fn rest_server_requires_token() {
-        assert!(RestServer::start("127.0.0.1:0", sample_analytics(), None).is_err());
-        assert!(RestServer::start("127.0.0.1:0", sample_analytics(), Some(String::new())).is_err());
+        assert!(RestServer::start("127.0.0.1:0", sample_analytics(), None, false).is_err());
+        assert!(RestServer::start(
+            "127.0.0.1:0",
+            sample_analytics(),
+            Some(String::new()),
+            false
+        )
+        .is_err());
     }
 
     #[test]
@@ -1123,6 +1193,77 @@ mod tests {
     }
 
     #[test]
+    fn rest_server_rejects_non_loopback_unless_explicitly_allowed() {
+        let analytics = sample_analytics();
+        let err = RestServer::start("0.0.0.0:0", analytics.clone(), Some("secret".into()), false)
+            .err()
+            .expect("non-loopback bind must be rejected by default");
+        assert!(err.contains("--rest-allow-non-loopback"), "{err}");
+        let server =
+            RestServer::start("0.0.0.0:0", analytics, Some("secret".into()), true).unwrap();
+        assert!(!server.local_addr().ip().is_loopback());
+    }
+
+    #[test]
+    fn rest_rate_limiter_enforces_per_ip_window() {
+        let mut limits = HashMap::new();
+        let now = Instant::now();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        for _ in 0..REST_RATE_LIMIT_PER_IP {
+            assert!(rest_rate_allow(&mut limits, ip, now));
+        }
+        assert!(!rest_rate_allow(&mut limits, ip, now));
+        // A different IP has its own bucket.
+        let other: IpAddr = "192.0.2.11".parse().unwrap();
+        assert!(rest_rate_allow(&mut limits, other, now));
+        // Window expiry resets the bucket.
+        assert!(rest_rate_allow(
+            &mut limits,
+            ip,
+            now + REST_RATE_WINDOW + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn rest_server_rate_limits_connection_bursts() {
+        let server = RestServer::start(
+            "127.0.0.1:0",
+            sample_analytics(),
+            Some("secret".to_string()),
+            false,
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let mut handles = Vec::new();
+        for _ in 0..(REST_RATE_LIMIT_PER_IP + 40) {
+            handles.push(std::thread::spawn(move || {
+                let mut stream = match TcpStream::connect(addr) {
+                    Ok(s) => s,
+                    Err(_) => return String::new(),
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream
+                    .write_all(b"GET /health HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n");
+                let mut out = String::new();
+                let _ = stream.read_to_string(&mut out);
+                out
+            }));
+        }
+        let mut limited = 0usize;
+        let mut ok = 0usize;
+        for h in handles {
+            let resp = h.join().unwrap();
+            if resp.starts_with("HTTP/1.1 429 ") {
+                limited += 1;
+            } else if resp.starts_with("HTTP/1.1 200 ") {
+                ok += 1;
+            }
+        }
+        assert!(ok > 0, "expected some successful requests");
+        assert!(limited > 0, "expected some 429 rate-limited requests");
+    }
+
+    #[test]
     fn cli_loads_multi_peer_config_file() {
         let (priv_b64, _) = keygen_b64().unwrap();
         let p1 = keygen_b64().unwrap().1;
@@ -1138,7 +1279,7 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let opts = parse_args(&["--config".into(), path.into()]).unwrap();
-        let (cfg, rest) = build_config(Role::Server, opts).unwrap();
+        let (cfg, rest, _) = build_config(Role::Server, opts).unwrap();
         assert_eq!(cfg.peers.len(), 2);
         assert_eq!(cfg.workers, 2);
         assert!(cfg.gateway);
@@ -1246,7 +1387,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let opts = parse_args(&["--config".into(), path.into()]).unwrap();
-        let (cfg, _) = build_config(Role::Server, opts).unwrap();
+        let (cfg, _, _) = build_config(Role::Server, opts).unwrap();
         assert!(cfg.auto_under_load);
         let opts = parse_args(&[
             "--config".into(),
@@ -1273,7 +1414,7 @@ mod tests {
             "10.0.0.0/24".into(),
         ];
         let o = parse_args(&args).unwrap();
-        let (cfg, _) = build_config(Role::Client, o).unwrap();
+        let (cfg, _, _) = build_config(Role::Client, o).unwrap();
         let ep = cfg.peers[0].endpoint.unwrap();
         assert_eq!(ep.port(), 51820);
         assert!(ep.ip().is_loopback());
@@ -1299,7 +1440,7 @@ mod tests {
             "--redirect-gateway".into(),
         ];
         let opts = parse_args(&args).unwrap();
-        let (cfg, rest) = build_config(Role::Client, opts).unwrap();
+        let (cfg, rest, _) = build_config(Role::Client, opts).unwrap();
         assert_eq!(rest, None);
         assert_eq!(cfg.address.as_deref(), Some("10.99.0.1/24"));
         assert!(cfg.redirect_gateway);
@@ -1317,7 +1458,7 @@ mod tests {
             "--gateway".into(),
         ];
         let sopts = parse_args(&server_args).unwrap();
-        let (scfg, _srest) = build_config(Role::Server, sopts).unwrap();
+        let (scfg, _srest, _) = build_config(Role::Server, sopts).unwrap();
         assert!(scfg.gateway);
         assert!(!scfg.redirect_gateway);
         assert_eq!(scfg.listen.port(), 51820);

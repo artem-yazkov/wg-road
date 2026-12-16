@@ -81,7 +81,8 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --mtu N                 TUN MTU (default 1420 with --address)\n"
             "  --redirect-gateway      redirect IPv4 (and IPv6 with --address6) default routes\n"
             "  --gateway               enable forwarding + NAT to egress interface\n"
-            "  --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics)\n"
+            "  --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics; loopback only by default)\n"
+            "  --rest-allow-non-loopback allow plain-HTTP REST bind to a non-loopback address (use a TLS proxy)\n"
             "  --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key (deprecated, visible in ps)\n"
             "  --rest-token-file PATH  read REST token from a 0600 file\n"
             "  --config FILE           load multi-peer [Interface]/[Peer] config file\n"
@@ -136,6 +137,8 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
         } else if (strcmp(a, "--no-auto-under-load") == 0) {
             o->auto_under_load = -1;
             o->auto_under_load_set = 1;
+        } else if (strcmp(a, "--rest-allow-non-loopback") == 0) {
+            o->rest_allow_non_loopback = 1;
         } else if (strcmp(a, "--genkey") == 0) {
             o->genkey = 1;
         } else if (cli_option_takes_value(a)) {
@@ -444,19 +447,19 @@ static int host_is_loopback(const char *host) {
     return 0;
 }
 
-static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ctx) {
-    char host[128];
+static int parse_rest_host(const char *listen, char *host, size_t host_cap,
+                           const char **port_str_out) {
     const char *port_str = NULL;
     if (listen[0] == '[') {
         const char *close = strchr(listen, ']');
         if (!close || close[1] != ':') {
             fprintf(stderr, "invalid --rest IPv6 address (expected [ADDR]:PORT): %s\n", listen);
-            return NULL;
+            return 0;
         }
         size_t host_len = (size_t)(close - listen - 1);
-        if (host_len == 0 || host_len >= sizeof(host)) {
+        if (host_len == 0 || host_len >= host_cap) {
             fprintf(stderr, "invalid --rest host: %s\n", listen);
-            return NULL;
+            return 0;
         }
         memcpy(host, listen + 1, host_len);
         host[host_len] = '\0';
@@ -465,12 +468,12 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
         const char *colon = strrchr(listen, ':');
         if (!colon || colon == listen) {
             fprintf(stderr, "invalid --rest address (expected IP:PORT): %s\n", listen);
-            return NULL;
+            return 0;
         }
         size_t host_len = (size_t)(colon - listen);
-        if (host_len >= sizeof(host)) {
+        if (host_len >= host_cap) {
             fprintf(stderr, "invalid --rest host: %s\n", listen);
-            return NULL;
+            return 0;
         }
         memcpy(host, listen, host_len);
         host[host_len] = '\0';
@@ -478,6 +481,31 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
     }
     if (port_str[0] == '\0') {
         fprintf(stderr, "invalid --rest port: %s\n", port_str);
+        return 0;
+    }
+    *port_str_out = port_str;
+    return 1;
+}
+
+static int rest_listen_allowed(const char *listen, int allow_non_loopback) {
+    char host[128];
+    const char *port_str = NULL;
+    if (!parse_rest_host(listen, host, sizeof(host), &port_str)) return 0;
+    (void)port_str;
+    if (!host_is_loopback(host) && !allow_non_loopback) {
+        fprintf(stderr,
+                "refusing to bind REST API to non-loopback address %s over plain HTTP; bind loopback, use a TLS reverse proxy, or pass --rest-allow-non-loopback\n",
+                host);
+        return 0;
+    }
+    return 1;
+}
+
+static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ctx,
+                                         int allow_non_loopback) {
+    char host[128];
+    const char *port_str = NULL;
+    if (!parse_rest_host(listen, host, sizeof(host), &port_str)) {
         return NULL;
     }
     char *end = NULL;
@@ -488,6 +516,12 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
     }
     unsigned int flags = MHD_USE_INTERNAL_POLLING_THREAD;
     if (!host_is_loopback(host)) {
+        if (!allow_non_loopback) {
+            fprintf(stderr,
+                    "refusing to bind REST API to non-loopback address %s over plain HTTP; bind loopback, use a TLS reverse proxy, or pass --rest-allow-non-loopback\n",
+                    host);
+            return NULL;
+        }
         fprintf(stderr,
                 "warning: REST API bound to a non-loopback address over plain HTTP; bind loopback or place it behind a TLS proxy\n");
     }
@@ -674,6 +708,11 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
         free_token(file_token);
         return 2;
     }
+    if (rest_listen && !rest_listen_allowed(rest_listen, o->rest_allow_non_loopback)) {
+        wg_ctx_free(ctx);
+        free_token(file_token);
+        return 2;
+    }
 
     stop_requested = 0;
     struct sigaction sa = {0};
@@ -691,7 +730,7 @@ int cli_run_tunnel(int is_client, const cli_opts *o) {
     struct MHD_Daemon *mhd = NULL;
     struct rest_ctx rctx = { .ctx = ctx, .token = rest_token };
     if (rest_listen && !wg_ctx_is_secondary(ctx)) {
-        mhd = start_rest_api(rest_listen, &rctx);
+        mhd = start_rest_api(rest_listen, &rctx, o->rest_allow_non_loopback);
         if (!mhd) {
             fprintf(stderr, "failed to start REST API on %s\n", rest_listen);
             wg_ctx_stop(ctx);

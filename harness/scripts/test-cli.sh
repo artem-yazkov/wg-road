@@ -24,7 +24,7 @@ value_flags=(
 )
 bool_flags=(
     --under-load --auto-under-load --no-auto-under-load --redirect-gateway --gateway
-    --stats --print-stats --help -h
+    --rest-allow-non-loopback --stats --print-stats --help -h
 )
 
 run_ok_help() {

@@ -91,7 +91,7 @@ int main(void) {
     int port = 20000 + (int)(getpid() % 20000);
     char listen_addr[64];
     snprintf(listen_addr, sizeof(listen_addr), "127.0.0.1:%d", port);
-    struct MHD_Daemon *d = start_rest_api(listen_addr, &rc);
+    struct MHD_Daemon *d = start_rest_api(listen_addr, &rc, 0);
     if (!d) return 18;
 
     char resp[8192];
@@ -113,6 +113,16 @@ int main(void) {
     if (!contains(resp, " 405 ")) return 34;
 
     MHD_stop_daemon(d);
+
+    /* Non-loopback plain-HTTP bind must be rejected unless explicitly allowed. */
+    int port2 = port + 1;
+    char listen_any[64];
+    snprintf(listen_any, sizeof(listen_any), "0.0.0.0:%d", port2);
+    if (start_rest_api(listen_any, &rc, 0) != NULL) return 35;
+    struct MHD_Daemon *d_any = start_rest_api(listen_any, &rc, 1);
+    if (!d_any) return 36;
+    MHD_stop_daemon(d_any);
+
     printf("C REST handler test OK\n");
     return 0;
 }

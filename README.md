@@ -1225,6 +1225,29 @@ Kernel interop was also re-run locally on commit `417826b` before this pass:
 long fuzz campaigns were not re-run in this pass; independent audit remains a
 production gate.
 
+### Privilege separation verification 2026-12-16
+
+Environment: Linux x86_64, Rust 1.86, Docker 29.10.1, privileged test container
+with `/dev/net/tun`.
+
+- Systemd units now run as `wg-road`/`wg-road` with bounded ambient
+  capabilities, `RuntimeDirectory=wg-road` + `WG_RUNTIME_DIR`, state directory,
+  `LoadCredential` config delivery, and `RuntimeDirectoryPreserve=yes`; package
+  installs a `sysusers.d` entry.
+- REST binds are loopback-only by default; non-loopback plain-HTTP binds require
+  `--rest-allow-non-loopback` and emit a warning. Rust REST has per-IP connection
+  rate limiting (100/s) and existing slowloris/auth tests; C REST validates the
+  same opt-in and retains libmicrohttpd limits.
+- Container tests (`harness/scripts/test-nonroot.sh`, wired into CI) verify:
+  root-only config denied to non-root; group/world-readable config and token
+  rejection; non-loopback REST rejection for Rust and C CLIs; root-owned
+  runtime directory rejection; non-root TUN creation denied without
+  CAP_NET_ADMIN; successful start/stop as non-root with ambient CAP_NET_ADMIN.
+- `test-unit.sh` (including CLI parity + C sanitizers), `test-stress.sh`,
+  Rust ASan/TSan, Docker conformance, gateway, kernel interop, packaging
+  install (Debian/Fedora), systemd unit checks and supply-chain checks passed
+  after these changes.
+
 ### Data-path optimization verification 2026-12-16
 
 Environment: Linux x86_64, Rust 1.86, Docker 29.10.1, `/dev/net/tun`, host

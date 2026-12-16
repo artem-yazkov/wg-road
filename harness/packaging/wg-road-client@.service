@@ -5,14 +5,18 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=wg-road
+Group=wg-road
 EnvironmentFile=-/etc/wg-road/%i.env
-ExecStart=/usr/bin/wg-client-rust --config /etc/wg-road/%i.conf
+Environment=WG_RUNTIME_DIR=/run/wg-road
+LoadCredential=%i.conf:/etc/wg-road/%i.conf
+ExecStart=/usr/bin/wg-client-rust --config %d/%i.conf
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s
 KillSignal=SIGTERM
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 UMask=0077
 ProtectSystem=full
@@ -28,6 +32,9 @@ LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 PrivateTmp=true
+RuntimeDirectory=wg-road
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 StateDirectory=wg-road
 StateDirectoryMode=0700
 ReadWritePaths=-/etc/resolv.conf

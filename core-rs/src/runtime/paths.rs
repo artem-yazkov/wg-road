@@ -14,8 +14,29 @@ pub(crate) fn netns_inode() -> u64 {
         .unwrap_or(0)
 }
 
+fn configured_runtime_base() -> Option<String> {
+    std::env::var("WG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("RUNTIME_DIRECTORY")
+                .ok()
+                .and_then(|s| s.split(':').next().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
+fn runtime_dir_for_inode_with_base(inode: u64, base: Option<&str>) -> String {
+    match base {
+        Some(base) if !base.trim().is_empty() => {
+            format!("{}/wg-rs-netns-{inode}", base.trim_end_matches('/'))
+        }
+        _ => format!("/run/wg-rs-netns-{inode}"),
+    }
+}
+
 fn runtime_dir_for_inode(inode: u64) -> String {
-    format!("/run/wg-rs-netns-{inode}")
+    runtime_dir_for_inode_with_base(inode, configured_runtime_base().as_deref())
 }
 
 pub(crate) fn runtime_dir() -> String {
@@ -137,6 +158,22 @@ pub(crate) fn helper_socket_path(tun: &str) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn runtime_dir_can_be_scoped_under_configured_base() {
+        assert_eq!(
+            runtime_dir_for_inode_with_base(42, Some("/run/wg-road/")),
+            "/run/wg-road/wg-rs-netns-42"
+        );
+        assert_eq!(
+            runtime_dir_for_inode_with_base(42, None),
+            "/run/wg-rs-netns-42"
+        );
+        assert_eq!(
+            runtime_dir_for_inode_with_base(42, Some("")),
+            "/run/wg-rs-netns-42"
+        );
+    }
 
     #[test]
     fn runtime_dir_validation_rejects_symlink_and_loose_permissions() {
