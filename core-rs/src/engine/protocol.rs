@@ -126,7 +126,15 @@ impl Engine {
         if !usable {
             return;
         }
-        let _ = send_transport_packet(peer, peer_idx, now_ms, &[], out, &mut self.stats);
+        let _ = send_transport_packet(
+            peer,
+            peer_idx,
+            now_ms,
+            &[],
+            out,
+            &mut self.stats,
+            &mut self.tcp_fragments,
+        );
         self.schedule_peer(peer_idx, now_ms);
     }
 
@@ -147,7 +155,15 @@ impl Engine {
         if has_session {
             let res = {
                 let peer = &mut self.peers[idx];
-                send_transport_packet(peer, idx, now_ms, packet, out, &mut self.stats)
+                send_transport_packet(
+                    peer,
+                    idx,
+                    now_ms,
+                    packet,
+                    out,
+                    &mut self.stats,
+                    &mut self.tcp_fragments,
+                )
             };
             match res {
                 Ok(()) => {
@@ -437,6 +453,7 @@ impl Engine {
                 out,
                 &mut self.stats,
                 &mut self.total_queued,
+                &mut self.tcp_fragments,
             );
         }
         self.schedule_peer(peer_idx, now_ms);
@@ -588,6 +605,7 @@ impl Engine {
                 out,
                 &mut self.stats,
                 &mut self.total_queued,
+                &mut self.tcp_fragments,
             );
         }
         if is_initiator
@@ -747,6 +765,7 @@ impl Engine {
     /// Advance timers to the given engine time and emit scheduled actions.
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<Action>) {
         self.rotate_cookie_secret(now_ms);
+        self.tcp_fragments.expire(now_ms);
         loop {
             let Some(&Reverse((due, idx, generation))) = self.timer_heap.peek() else {
                 break;

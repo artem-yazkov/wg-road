@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased] - IPv6 fragment reassembly for TCP analytics
+
+### Added / changed
+
+- Added bounded IPv6 fragment reassembly for TCP analytics:
+  `Ipv6FragmentReassembler` tracks fragments per peer/source/destination/
+  identification with hard caps (64 concurrent datagrams, 512 KiB buffered
+  bytes, 256 fragments/datagram, 65,535-byte payload, 30 s timeout), supports
+  out-of-order fragments, TCP/extension headers split across fragments,
+  duplicate suppression without lifetime refresh, overlap/conflict
+  invalidation, per-peer isolation and cleanup on peer removal/key rotation.
+- Outgoing fragments are reassembled in `Engine` before attaching
+  `TcpPacket` metadata to `Action::SendDatagram`; received fragments are fed
+  to `AnalyticsShard::observe` from the shard worker; `Analytics` and
+  `TcpTracker` expose the same reassembly behavior.
+- Added unit tests covering split TCP headers, extension-header fragments,
+  out-of-order and duplicate fragments, per-peer isolation, fragment-count and
+  memory caps, oversized/invalid fragments, timeouts, peer removal and engine
+  TX integration. Updated architecture/security/limitations documentation and
+  added ADR-0005.
+
+
 ## [Unreleased] - fuzzing, coverage, rustdoc and module split
 
 ### Added / changed

@@ -71,6 +71,20 @@ sequenceDiagram
     Shard->>TUN: write decrypted inner packet
 ```
 
+## TCP analytics and IPv6 fragment reassembly
+
+- TX: the engine parses plaintext TCP metadata (or feeds IPv6 fragments to a
+  per-shard bounded reassembler) and attaches `Option<TcpPacket>` to
+  `Action::SendDatagram`; the shard records analytics only after `sendmmsg`
+  succeeds.
+- RX: after a successful TUN write the shard records normal TCP metadata
+  directly; IPv6 fragments are forwarded as raw packets to
+  `AnalyticsShard::observe`, which owns the per-shard reassembler.
+- Reassembly is keyed by `(peer, src, dst, identification)` and bounded by
+  64 entries, 512 KiB buffered bytes, 256 fragments/datagram, 65,535-byte
+  payload and a 30 s timeout. Exact duplicates are ignored without extending
+  lifetime; overlaps/conflicts invalidate the partial datagram.
+
 ## UAPI transaction lifecycle
 
 `runtime/uapi/parser.rs` parses `set=1` lines into a pure `UapiSetRequest`.

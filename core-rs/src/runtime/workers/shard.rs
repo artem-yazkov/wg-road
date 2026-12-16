@@ -21,6 +21,10 @@ use zeroize::Zeroizing;
 
 const SHARD_DRAIN_BATCH: usize = 64;
 
+enum AnalyticsEvent {
+    Parsed { peer: usize, tcp: TcpPacket },
+    Reassemble { peer: usize, packet: Vec<u8> },
+}
 
 pub(super) struct WorkerShared {
     pub(super) udp: Arc<RwLock<Arc<UdpSocket>>>,
@@ -57,7 +61,7 @@ pub(super) fn shard_worker(
     type SendMeta = Option<(usize, usize, usize, Option<TcpPacket>)>;
     let mut udp_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     let mut send_meta: Vec<SendMeta> = Vec::new();
-    let mut analytics_events: Vec<(usize, TcpPacket)> = Vec::new();
+    let mut analytics_events: Vec<AnalyticsEvent> = Vec::new();
     let mut send_scratch = SendBatchScratch::default();
     let mut peer_traffic: HashMap<usize, TrafficStats> = HashMap::new();
     let mut last_stats_pub = 0u64;
@@ -221,7 +225,15 @@ pub(super) fn shard_worker(
                                 traffic.rx_packets += 1;
                                 traffic.rx_bytes += packet.len() as u64;
                                 if let Some(tcp) = crate::tcp::parse_tcp(&packet) {
-                                    analytics_events.push((global_peer, tcp));
+                                    analytics_events.push(AnalyticsEvent::Parsed {
+                                        peer: global_peer,
+                                        tcp,
+                                    });
+                                } else if crate::tcp::is_fragmented_ipv6(&packet) {
+                                    analytics_events.push(AnalyticsEvent::Reassemble {
+                                        peer: global_peer,
+                                        packet,
+                                    });
                                 }
                             }
                         }
@@ -253,14 +265,24 @@ pub(super) fn shard_worker(
                 traffic.tx_packets += 1;
                 traffic.tx_bytes += plaintext_len as u64;
                 if let Some(tcp) = tcp {
-                    analytics_events.push((global_peer, tcp));
+                    analytics_events.push(AnalyticsEvent::Parsed {
+                        peer: global_peer,
+                        tcp,
+                    });
                 }
             }
         }
         if !analytics_events.is_empty() {
             if let Ok(mut a) = shared.analytics.lock() {
-                for (global_peer, packet) in &analytics_events {
-                    a.observe_parsed(*global_peer, packet, now_ms);
+                for event in &analytics_events {
+                    match event {
+                        AnalyticsEvent::Parsed { peer, tcp } => {
+                            a.observe_parsed(*peer, tcp, now_ms);
+                        }
+                        AnalyticsEvent::Reassemble { peer, packet } => {
+                            a.observe(*peer, packet, now_ms);
+                        }
+                    }
                 }
             }
         }

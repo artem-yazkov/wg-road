@@ -688,24 +688,29 @@ is persisted atomically and merged over configured peers on startup.
 #### TCP analytics and REST
 
 The runtime observes TCP/TX packets only after `sendmmsg` reports them sent
-(`Action::SendDatagram` carries `plaintext_len` and optional parsed `TcpPacket`
-metadata, including queued packets flushed later; the full plaintext packet is
-no longer copied into the action) and observes RX only after a successful TUN
-write; traffic counters are maintained from those successful sends/writes and
-published periodically. `TcpTracker` counts a
+(`Action::SendDatagram` carries `plaintext_len` and optional parsed/reassembled
+`TcpPacket` metadata, including queued packets flushed later; the full
+plaintext packet is no longer copied into the action) and observes RX only
+after a successful TUN write; traffic counters are maintained from those
+successful sends/writes and published periodically. `TcpTracker` counts a
 connection on the three-way handshake (`SYN -> SYN-ACK -> ACK`), closes it on
 both FINs, RST, or 120 s idle timeout, caps tracked flows per peer
 (`MAX_TRACKED_FLOWS_PER_PEER = 262_144`) and per shard
 (`MAX_TRACKED_FLOWS_PER_SHARD = 524_288`, dropping new SYN tracking beyond the
 cap; full-table idle sweeps triggered by SYN floods are throttled while the
 periodic tick sweep still runs), handles IPv4 and IPv6 (including IPv6
-extension headers; the first fragment with offset 0 is parsed even with M=1,
-while non-first fragments are ignored because they carry no TCP header), and
-tracks traffic and
-handshake counters. Analytics use a sparse per-shard map and shared peer-key
-registry; removed peer keys/slots are reused, cumulative opened/closed/failed
-counters stay monotonic for Prometheus while only the active gauge decreases on
-peer removal.
+extension headers) and tracks traffic and handshake counters. IPv6 fragments
+are reassembled for both RX and TX analytics (TCP header or extension header
+split across fragments, out-of-order fragments, duplicates, overlaps and
+conflicts) with bounded state per shard/engine: at most 64 concurrent
+datagrams, 512 KiB buffered bytes, 256 fragments per datagram, 64 KiB
+reassembled payload and a 30 s incomplete-datagram timeout; duplicates are
+ignored without refreshing lifetime, overlaps/conflicting lengths invalidate
+the datagram, and fragmented non-TCP datagrams are rejected once their next
+header is known. Analytics use a sparse
+per-shard map and shared peer-key registry; removed peer keys/slots are reused,
+cumulative opened/closed/failed counters stay monotonic for Prometheus while
+only the active gauge decreases on peer removal.
 
 Rust CLIs expose REST with a fixed pool of 8 worker threads and a bounded
 connection queue (1024), request header limit 16 KiB, per-request deadline,
@@ -1416,6 +1421,8 @@ Implemented in this pass:
   header), while non-first fragments (offset != 0) remain ignored. Tested with
   atomic fragments, first fragments with M=1, non-first fragments with offset 1,
   truncated first fragments too short for a TCP header, and parsed observation.
+  (Superseded by bounded full IPv6 fragment reassembly in the 2026-12-17
+  verification below.)
 
 Verification commands and results in this pass:
 
@@ -1707,6 +1714,61 @@ Verification results:
   **4/4**, kernel interop **10/10**, `test-nonroot.sh` and packaging/build
   checks re-run after the refactor.
 
+### IPv6 fragment reassembly verification 2026-12-17
+
+Environment: Linux x86_64, Rust 1.86, Docker 29.10.1.
+
+Implemented and verified:
+
+- Added `Ipv6FragmentReassembler` in `core-rs/src/tcp.rs`, used by:
+  - `Engine` for outgoing plaintext transport packets (per shard, keyed by
+    local peer); reassembled `TcpPacket` metadata is attached to the action
+    that completes the datagram so TX analytics still observe only successful
+    `sendmmsg` sends;
+  - `AnalyticsShard::observe` for received fragmented packets, wired through
+    `ShardTask`/`Action::DeliverPacket` analytics events;
+  - `Analytics::observe` and `TcpTracker::observe` for library/test callers.
+- Reassembly supports IPv6 Fragment headers anywhere in the extension-header
+  chain, out-of-order fragments, TCP headers split across fragments and
+  extension headers split across fragments, per-peer isolation, and exact
+  duplicate suppression. Overlaps, conflicting final lengths, non-8-byte
+  non-last fragments, non-TCP fragments and fragments past the IPv6 payload
+  limit invalidate the partial datagram.
+- Bounded memory/CPU DoS controls: 64 concurrent datagrams, 512 KiB buffered
+  bytes, 256 fragments/datagram, 65,535-byte reassembled payload, 30 s
+  incomplete-datagram timeout (swept on new fragments and via `Engine::tick`,
+  `Analytics::tick`, `AnalyticsShard::tick`); duplicates do not extend entry
+  lifetime; peer removal/key rotation drops partial state.
+- Tests: `tcp::tests::ipv6_fragments_are_reassembled_for_tcp_analytics`,
+  `ipv6_fragment_reassembler_enforces_limits_and_isolation`,
+  `ipv6_fragment_reassembler_caps_fragment_count_and_payload_size`,
+  `tracker_and_analytics_wrappers_reassemble_fragments`, and engine unit test
+  `outgoing_ipv6_fragments_are_reassembled_before_tcp_analytics`.
+
+Verification results:
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` — clean.
+- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` — clean.
+- `cargo test --release --workspace` — **196 tests** passed (core lib 135,
+  allocation_path 1, edge 23, engine integration 10, property 4, stress 7,
+  cli-rs 16).
+- Fuzz crate compile (`cargo +nightly check --manifest-path
+  harness/fuzz/Cargo.toml --bins`) and full fuzz run (`FUZZ_RUNS=10000`, all
+  10 targets incl. new parser targets) — passed with no crashes.
+- Coverage gate (`check-coverage.sh`, `COVERAGE_MIN_LINES=65`) — passed;
+  current measured line coverage **70.80%** (12,560/17,740 lines).
+- Docker `unit` (fmt, clippy, rustdoc, CLI parity, C/Rust ASan/UBSan,
+  workspace tests, allocation test, C API smoke) and Docker `stress` —
+  passed.
+- Docker `conformance` — **32/32**; gateway — **4/4**; kernel interop —
+  **10/10**.
+- Docker `netlink`, Docker `wg-quick`, `test-nonroot.sh`, REST auth checks,
+  crash-reconciliation checks — passed.
+- `test-systemd-units.sh`, `cargo audit`/`cargo deny` supply-chain checks,
+  release build, checksums/SBOM/package metadata validation and clean
+  Debian/Fedora package installation (`test-package-install.sh`) — passed.
+
 ### What to record for future runs
 
 For each release include:
@@ -1742,9 +1804,9 @@ For each release include:
   request sizes and connection deadline;
 - TCP analytics REST `/analytics`, `/metrics`, `/prometheus`, `/health`,
   pagination, token auth, per-peer traffic/TCP counters; IPv4 and IPv6 TCP
-  including extension headers (first fragments with offset 0 parsed even with
-  M=1, non-first fragments ignored without reassembly); Rust REST accept loop
-  is non-blocking for pending/slow clients;
+  including extension headers and bounded full IPv6 fragment reassembly for
+  fragmented TCP/TX/RX analytics (memory/lifetime caps and overlap/duplicate
+  handling); Rust REST accept loop is non-blocking for pending/slow clients;
 - inner IPv4/IPv6 DSCP/ECN bits are preserved end-to-end as part of the
   encrypted payload (outer UDP DSCP marking/copying per RFC 6040 is out of
   scope);
@@ -1776,8 +1838,6 @@ For each release include:
   structured stderr events support `WG_LOG_JSON=1` and `WG_LOG_LEVEL`;
 - full systemd PID 1 boot testing in CI (units are statically verified and
   gateway/conformance behavior is exercised in containers);
-- IPv6 fragmented TCP analytics: first fragment (offset 0, including M=1) is
-  parsed, later fragments are ignored rather than reassembled;
 - fallback when OS randomness fails: crypto/engine/handshake APIs return
   errors (or runtime drops/counts the operation) instead of degrading to weak
   randomness; the void C helper `wg_generate_keypair` writes empty strings and
@@ -1800,9 +1860,11 @@ For each release include:
 - `--stats` engine counters are incremented when transport encryption succeeds,
   before the UDP batch send; per-peer REST/UAPI traffic counters are updated
   only after successful `sendmmsg`/TUN write operations;
-- `Action::SendDatagram` carries only inner length and optional parsed TCP
-  metadata for analytics; the data path does not allocate/copy the full
-  plaintext packet for TCP observation.
+- `Action::SendDatagram` carries only inner length and optional
+  parsed/reassembled TCP metadata for analytics; the data path does not
+  allocate/copy the full plaintext packet for TCP observation. IPv6 fragment
+  reassembly buffers fragments under the bounded caps described above and is
+  analytics-only (it never alters packet forwarding/delivery).
 - kernel WireGuard interop, 100k-connection load, long soak/day-long runs and
   long fuzz campaigns are not part of the default CI gate; run them on target
   infrastructure before a security-sensitive deployment.

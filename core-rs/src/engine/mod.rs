@@ -22,6 +22,7 @@ use crate::messages::{
     MAC2_OFFSET_INIT,
 };
 use crate::session::{Session, TransportError};
+use crate::tcp::Ipv6FragmentReassembler;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -61,6 +62,7 @@ pub struct Engine {
     cookie: CookieState,
     last_ts: [u8; 12],
     stats: Stats,
+    tcp_fragments: Ipv6FragmentReassembler,
 }
 
 fn next_timestamp(last: &mut [u8; 12]) -> [u8; 12] {
@@ -136,6 +138,7 @@ fn send_transport_packet(
     plaintext: &[u8],
     out: &mut Vec<Action>,
     stats: &mut Stats,
+    fragments: &mut Ipv6FragmentReassembler,
 ) -> Result<(), TransportError> {
     let dest = peer.endpoint.ok_or(TransportError::InvalidPacket)?;
     let Some(session) = peer.current.as_mut() else {
@@ -155,7 +158,7 @@ fn send_transport_packet(
     let tcp = if plaintext.is_empty() {
         None
     } else {
-        crate::tcp::parse_tcp(plaintext)
+        fragments.observe_packet(peer_idx, plaintext, now_ms)
     };
     out.push(Action::SendDatagram {
         peer: Some(peer_idx),
@@ -174,11 +177,12 @@ fn flush_peer_queue(
     out: &mut Vec<Action>,
     stats: &mut Stats,
     total_queued: &mut usize,
+    fragments: &mut Ipv6FragmentReassembler,
 ) {
     let mut sent_any = false;
     while let Some(mut pkt) = peer.queue.pop_front() {
         *total_queued = total_queued.saturating_sub(1);
-        if send_transport_packet(peer, peer_idx, now_ms, &pkt, out, stats).is_ok() {
+        if send_transport_packet(peer, peer_idx, now_ms, &pkt, out, stats, fragments).is_ok() {
             sent_any = true;
         } else {
             pkt.fill(0);
@@ -188,7 +192,7 @@ fn flush_peer_queue(
     }
     if !sent_any {
         // Key confirmation: initiator sends an empty transport packet if nothing else is queued.
-        let _ = send_transport_packet(peer, peer_idx, now_ms, &[], out, stats);
+        let _ = send_transport_packet(peer, peer_idx, now_ms, &[], out, stats, fragments);
     }
 }
 
@@ -221,6 +225,7 @@ impl Engine {
             cookie,
             last_ts: [0u8; 12],
             stats: Stats::default(),
+            tcp_fragments: Ipv6FragmentReassembler::default(),
         })
     }
 
@@ -267,6 +272,7 @@ impl Engine {
         self.initiator_map.clear();
         self.session_map.clear();
         self.timer_heap.clear();
+        self.tcp_fragments.clear();
         for deadline in &mut self.peer_deadlines {
             *deadline = None;
         }
@@ -388,6 +394,7 @@ impl Engine {
         peer.cookie = None;
         peer.endpoint = None;
         let public_key = peer.public_key;
+        self.tcp_fragments.remove_peer(peer_idx);
         if let Some(init) = peer.initiator.take() {
             self.initiator_map.remove(&init.sender_index);
         }
