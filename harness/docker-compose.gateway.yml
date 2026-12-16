@@ -81,6 +81,7 @@ services:
       WG_ADDRESS6: "fd00:99::2/64"
       WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
       WG_REST: "0.0.0.0:9090"
+      WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
 
   wg-server-c:
@@ -96,6 +97,7 @@ services:
       WG_ADDRESS6: "fd00:99::2/64"
       WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
       WG_REST: "0.0.0.0:9090"
+      WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
 
   wg-client-rust:
@@ -111,6 +113,7 @@ services:
       WG_ADDRESS6: "fd00:99::1/64"
       WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
       WG_REST: "0.0.0.0:9090"
+      WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
       WG_REDIRECT_GATEWAY: "1"
 
@@ -127,6 +130,7 @@ services:
       WG_ADDRESS6: "fd00:99::1/64"
       WG_PRESHARED_KEY: "${WG_TEST_PSK:-}"
       WG_REST: "0.0.0.0:9090"
+      WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
       WG_REDIRECT_GATEWAY: "1"
 

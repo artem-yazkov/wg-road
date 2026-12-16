@@ -24,7 +24,7 @@ next start.
 `--dns IP` writes `/etc/resolv.conf` (with backup in `/run/wg-rs-resolv-backup-<tun>`)
 or, when systemd-resolved is active, uses `resolvectl dns <tun> <ip>` and
 `resolvectl revert <tun>` on cleanup. The template units keep `ProtectSystem=full`
-and explicitly allow `/etc/resolv.conf` writes via `ReadWritePaths=`, and include
+and explicitly allow `/etc/resolv.conf` writes via `ReadWritePaths=-/etc/resolv.conf`, and include
 `CAP_NET_BIND_SERVICE` so ports below 1024 can be configured.
 
 Structured JSON logging: set `WG_LOG_JSON=1` to emit runtime start/stop events

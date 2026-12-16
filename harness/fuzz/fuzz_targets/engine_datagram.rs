@@ -9,7 +9,7 @@ fuzz_target!(|data: &[u8]| {
     let server_priv = [5u8; 32];
     let client_priv = [6u8; 32];
     let client_pub = public_key(&client_priv);
-    let mut server = Engine::new(server_priv, data.first().copied() == Some(1));
+    let mut server = Engine::new(server_priv, data.first().copied() == Some(1)).unwrap();
     server
         .add_peer(PeerConfig {
             public_key: client_pub,

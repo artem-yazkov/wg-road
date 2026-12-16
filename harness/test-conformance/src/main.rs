@@ -368,8 +368,8 @@ fn run_one(
 
     let _guard = setup_namespaces()?;
 
-    let c_priv = generate_private_key();
-    let s_priv = generate_private_key();
+    let c_priv = generate_private_key().unwrap();
+    let s_priv = generate_private_key().unwrap();
     let c_pub = public_key(&c_priv);
     let s_pub = public_key(&s_priv);
     let c_priv_b64 = encode_key_base64(&c_priv);
@@ -377,7 +377,7 @@ fn run_one(
     let c_pub_b64 = encode_key_base64(&c_pub);
     let s_pub_b64 = encode_key_base64(&s_pub);
 
-    let psk = generate_private_key();
+    let psk = generate_private_key().unwrap();
     let psk_b64 = encode_key_base64(&psk);
     let use_psk = matches!(scenario.kind, ScenarioKind::Psk | ScenarioKind::Combined);
     let under_load = matches!(scenario.kind, ScenarioKind::Cookie | ScenarioKind::Combined);

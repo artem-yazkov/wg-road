@@ -14,6 +14,12 @@ jobs:
       - run: docker compose -f harness/docker-compose.yml run --rm stress
       - run: docker compose -f harness/docker-compose.yml run --rm conformance
 
+  rust-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/src" -w /src rust:nightly bash -c 'rustup component add rust-src && bash harness/scripts/test-rust-sanitizers.sh'
+
   gateway:
     runs-on: ubuntu-latest
     steps:
@@ -21,6 +27,7 @@ jobs:
       - run: docker compose -f harness/docker-compose.yml build
       - run: bash harness/scripts/test-gateway.sh
       - run: bash harness/scripts/test-rest-auth.sh
+      - run: bash harness/scripts/test-crash-reconcile.sh
 
   kernel-interop:
     # Kernel WireGuard interop needs a host kernel with CONFIG_WIREGUARD.

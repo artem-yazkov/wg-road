@@ -24,6 +24,9 @@ bash harness/scripts/test-cli.sh
 echo "== C sanitizer checks =="
 bash harness/scripts/test-c-sanitizers.sh
 
+echo "== Rust sanitizer checks =="
+bash harness/scripts/test-rust-sanitizers.sh
+
 echo "== core-rs unit tests =="
 cargo test --release -p core-rs --lib
 

@@ -1,0 +1,527 @@
+#!/usr/bin/env bash
+# Verify stale network state left by SIGKILL is reconciled on the next start.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+IMAGE="${WG_ROAD_IMAGE:-wg-road-local}"
+NAME="wg-crash-reconcile-test"
+PRIV="rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
+PEER="w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
+
+cleanup() {
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+cleanup
+
+docker run -d --name "$NAME" --privileged --device /dev/net/tun "$IMAGE" \
+    sleep infinity >/dev/null
+
+docker exec "$NAME" sh -c 'ip -4 route show default | head -n1 > /tmp/orig_default'
+
+# Start a redirect-gateway client, then kill it with SIGKILL so cleanup does
+# not run and /run/wg-rs-net-state-<tun> remains.
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/client.pid
+    exec /app/wg-road/build/wg-client-rust \
+        --private-key "'"$PRIV"'" \
+        --peer-public-key "'"$PEER"'" \
+        --endpoint 192.0.2.1:51820 \
+        --listen 127.0.0.1:0 \
+        --tun wgcrash0 --address 10.99.0.1/24 \
+        --allowed-ips 0.0.0.0/0 --redirect-gateway
+' >/dev/null
+
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgcrash0 && ip -4 route show default | grep -q "dev wgcrash0"' \
+        >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] redirect client did not create state/route" >&2
+    docker exec "$NAME" ip -4 route show >&2 || true
+    exit 1
+fi
+
+docker exec "$NAME" sh -c 'kill -9 "$(cat /tmp/client.pid)"'
+for _ in $(seq 1 100); do
+    if ! docker exec "$NAME" sh -c 'test -e /proc/"$(cat /tmp/client.pid)"' \
+        >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.05
+done
+if ! docker exec "$NAME" test -e /run/wg-rs-net-state-wgcrash0; then
+    echo "[FAIL] state file missing after SIGKILL" >&2
+    exit 1
+fi
+
+# A subsequent non-redirect server start must reconcile the stale state and
+# restore the original default route.
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/reconcile.pid
+    exec /app/wg-road/build/wg-server-rust \
+        --private-key "'"$PRIV"'" \
+        --peer-public-key "'"$PEER"'" \
+        --listen 127.0.0.1:0 \
+        --tun wgcrash0 --address 10.99.0.1/24 \
+        --allowed-ips 10.99.0.2/32
+' >/dev/null
+
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgcrash0' >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] stale state file was not reconciled/removed" >&2
+    docker exec "$NAME" cat /run/wg-rs-net-state-wgcrash0 >&2 || true
+    exit 1
+fi
+
+docker exec "$NAME" sh -c 'ip -4 route show default | head -n1 > /tmp/restored_default'
+if ! docker exec "$NAME" cmp -s /tmp/orig_default /tmp/restored_default; then
+    echo "[FAIL] default route was not restored after crash reconcile" >&2
+    echo "orig: $(docker exec "$NAME" cat /tmp/orig_default)" >&2
+    echo "new:  $(docker exec "$NAME" cat /tmp/restored_default)" >&2
+    exit 1
+fi
+
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/reconcile.pid)" 2>/dev/null || true'
+sleep 0.2
+
+# DNS fallback crash reconciliation.
+docker exec "$NAME" cp /etc/resolv.conf /tmp/orig_resolv
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/dns.pid
+    exec /app/wg-road/build/wg-server-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --listen 127.0.0.1:0 --tun wgdns0 --address 10.99.3.1/24 \
+        --allowed-ips 10.99.3.2/32 --dns 1.1.1.1
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgdns0 && grep -q "nameserver 1.1.1.1" /etc/resolv.conf && test -e /run/wg-rs-resolv-backup-wgdns0' \
+        >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] DNS state/backup not created" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -9 "$(cat /tmp/dns.pid)"'
+sleep 0.2
+if ! docker exec "$NAME" test -e /run/wg-rs-net-state-wgdns0; then
+    echo "[FAIL] DNS state file missing after SIGKILL" >&2
+    exit 1
+fi
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/dns-reconcile.pid
+    exec /app/wg-road/build/wg-server-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --listen 127.0.0.1:0 --tun wgdns0 --address 10.99.3.1/24 \
+        --allowed-ips 10.99.3.2/32
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        '! test -e /run/wg-rs-net-state-wgdns0 && cmp -s /etc/resolv.conf /tmp/orig_resolv && ! test -e /run/wg-rs-resolv-backup-wgdns0' \
+        >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] DNS state was not reconciled after SIGKILL" >&2
+    docker exec "$NAME" cat /etc/resolv.conf >&2 || true
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/dns-reconcile.pid)" 2>/dev/null || true'
+sleep 0.2
+
+# Gateway NAT/forwarding crash reconciliation.
+docker exec "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/gw.pid
+    exec /app/wg-road/build/wg-server-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --listen 127.0.0.1:0 --tun wgcrash2 --address 10.99.4.1/24 \
+        --allowed-ips 10.99.4.2/32 --gateway
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgcrash2 && nft list table ip wg_rs_nat_wgcrash2 >/dev/null 2>&1 && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' \
+        >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] gateway state/NAT/forwarding not created" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -9 "$(cat /tmp/gw.pid)"'
+sleep 0.2
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/gw-reconcile.pid
+    exec /app/wg-road/build/wg-server-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --listen 127.0.0.1:0 --tun wgcrash2 --address 10.99.4.1/24 \
+        --allowed-ips 10.99.4.2/32
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        '! test -e /run/wg-rs-net-state-wgcrash2 && ! nft list table ip wg_rs_nat_wgcrash2 >/dev/null 2>&1 && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0' \
+        >/dev/null 2>&1; then
+        ok=1
+        break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] gateway NAT/forwarding state was not reconciled after SIGKILL" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/gw-reconcile.pid)" 2>/dev/null || true'
+sleep 0.2
+
+# Multi-instance redirect cleanup: A stops while B is active, then B restores
+# the original host default (A's tunnel device is already gone).
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/multiA.pid
+    exec /app/wg-road/build/wg-client-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
+        --tun wgmultiA --address 10.99.5.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgmultiA && ip -4 route show default | grep -q "dev wgmultiA"' \
+        >/dev/null 2>&1; then ok=1; break; fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then echo "[FAIL] multi-instance A did not start" >&2; exit 1; fi
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/multiB.pid
+    exec /app/wg-road/build/wg-client-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
+        --tun wgmultiB --address 10.99.6.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgmultiB && ip -4 route show default | grep -q "dev wgmultiB"' \
+        >/dev/null 2>&1; then ok=1; break; fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then echo "[FAIL] multi-instance B did not start" >&2; exit 1; fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/multiA.pid)" 2>/dev/null || true'
+sleep 0.3
+if ! docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgmultiA && ip -4 route show default | grep -q "dev wgmultiB" && ip -4 route show 192.0.2.1/32 | grep -q "192.0.2.1"' >/dev/null 2>&1; then
+    echo "[FAIL] stopping A disturbed active B/default/endpoint route" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/multiB.pid)" 2>/dev/null || true'
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgmultiB && ip -4 route show default | grep -q "dev eth0"' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] multi-instance cleanup did not restore original host default route" >&2
+    docker exec "$NAME" ip -4 route show >&2 || true
+    exit 1
+fi
+
+# Reverse stop order for stacked redirect clients: B stops first while A is
+# still active, so A's route must become default again.
+start_redirect_client() {
+    tun="$1"
+    pidfile="$2"
+    endpoint="$3"
+    docker exec -d "$NAME" sh -c "
+        echo \$\$ > $pidfile
+        exec /app/wg-road/build/wg-client-rust \
+            --private-key '$PRIV' --peer-public-key '$PEER' \
+            --endpoint $endpoint --listen 127.0.0.1:0 \
+            --tun $tun --address 10.99.7.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
+    " >/dev/null
+}
+
+wait_default_dev() {
+    tun="$1"
+    for _ in $(seq 1 100); do
+        if docker exec "$NAME" sh -c "ip -4 route show default | grep -q 'dev $tun'" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+start_redirect_client wgrevA /tmp/revA.pid 192.0.2.1:51820
+wait_default_dev wgrevA || { echo "[FAIL] reverse-order A did not start" >&2; exit 1; }
+start_redirect_client wgrevB /tmp/revB.pid 192.0.2.1:51820
+wait_default_dev wgrevB || { echo "[FAIL] reverse-order B did not start" >&2; exit 1; }
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/revB.pid)" 2>/dev/null || true'
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgrevB && ip -4 route show default | grep -q "dev wgrevA"' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] stopping B did not restore active A default route" >&2
+    docker exec "$NAME" ip -4 route show >&2 || true
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/revA.pid)" 2>/dev/null || true'
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgrevA && ip -4 route show default | grep -q "dev eth0"' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] reverse-order cleanup did not restore original default" >&2
+    exit 1
+fi
+
+# DNS fallback stacking in both stop orders.
+start_dns_server() {
+    tun="$1"
+    pidfile="$2"
+    dns="$3"
+    docker exec -d "$NAME" sh -c "
+        echo \$\$ > $pidfile
+        exec /app/wg-road/build/wg-server-rust \
+            --private-key '$PRIV' --peer-public-key '$PEER' \
+            --listen 127.0.0.1:0 --tun $tun --address 10.99.8.1/24 \
+            --allowed-ips 10.99.8.2/32 --dns $dns
+    " >/dev/null
+}
+
+start_dns_server wgdnsA /tmp/dnsA.pid 1.1.1.1
+for _ in $(seq 1 100); do docker exec "$NAME" grep -q 'nameserver 1.1.1.1' /etc/resolv.conf 2>/dev/null && break; sleep 0.1; done
+start_dns_server wgdnsB /tmp/dnsB.pid 8.8.8.8
+for _ in $(seq 1 100); do docker exec "$NAME" grep -q 'nameserver 8.8.8.8' /etc/resolv.conf 2>/dev/null && break; sleep 0.1; done
+if ! docker exec "$NAME" cmp -s /run/wg-rs-resolv-backup-wgdnsB /tmp/orig_resolv; then
+    echo "[FAIL] stacked DNS backup did not preserve original resolv.conf" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsA.pid)" 2>/dev/null || true'
+sleep 0.3
+if ! docker exec "$NAME" sh -c 'grep -q "nameserver 8.8.8.8" /etc/resolv.conf && ! test -e /run/wg-rs-resolv-backup-wgdnsA' >/dev/null 2>&1; then
+    echo "[FAIL] stopping A disturbed active B DNS" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsB.pid)" 2>/dev/null || true'
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c 'cmp -s /etc/resolv.conf /tmp/orig_resolv && ! test -e /run/wg-rs-net-state-wgdnsB' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
+if ! docker exec "$NAME" cmp -s /etc/resolv.conf /tmp/orig_resolv; then
+    echo "[FAIL] stacked DNS did not restore original resolv.conf" >&2
+    exit 1
+fi
+
+# Gateway forwarding stack: A starts gateway, B starts second gateway; stopping
+# A then B must restore ip_forward=0.
+docker exec "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
+start_gateway_server() {
+    tun="$1"
+    pidfile="$2"
+    addr="$3"
+    docker exec -d "$NAME" sh -c "
+        echo \$\$ > $pidfile
+        exec /app/wg-road/build/wg-server-rust \
+            --private-key '$PRIV' --peer-public-key '$PEER' \
+            --listen 127.0.0.1:0 --tun $tun --address $addr \
+            --allowed-ips 10.99.9.2/32 --gateway
+    " >/dev/null
+}
+start_gateway_server wggwA /tmp/gwA.pid 10.99.9.1/24
+sleep 0.4
+start_gateway_server wggwB /tmp/gwB.pid 10.99.10.1/24
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c 'test -e /run/wg-rs-net-state-wggwB && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' >/dev/null 2>&1; then break; fi
+    sleep 0.1
+done
+if ! docker exec "$NAME" grep -q '^fwd4=0$' /run/wg-rs-net-state-wggwB; then
+    echo "[FAIL] second gateway did not inherit original forwarding value" >&2
+    docker exec "$NAME" cat /run/wg-rs-net-state-wggwB >&2 || true
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/gwA.pid)" 2>/dev/null || true'
+sleep 0.4
+if ! docker exec "$NAME" test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1; then
+    echo "[FAIL] stopping first gateway disabled forwarding while second is active" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/gwB.pid)" 2>/dev/null || true'
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wggwB && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 0' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] gateway forwarding was not restored after last gateway stopped" >&2
+    exit 1
+fi
+
+# Same-TUN multi-instance: a second process attaches as an additional
+# TUN-queue helper without reconfiguring network state, and exits when the
+# primary goes away.
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/sameA.pid
+    exec /app/wg-road/build/wg-client-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
+        --tun wgsame0 --address 10.99.11.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
+' >/dev/null
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        'test -e /run/wg-rs-net-state-wgsame0 && ip -4 route show default | grep -q "dev wgsame0"' \
+        >/dev/null 2>&1; then ok=1; break; fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then echo "[FAIL] same-TUN primary did not start" >&2; exit 1; fi
+primary_pid="$(docker exec "$NAME" cat /tmp/sameA.pid)"
+docker exec -d "$NAME" sh -c '
+    echo $$ > /tmp/sameB.pid
+    exec /app/wg-road/build/wg-client-rust \
+        --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
+        --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
+        --tun wgsame0 --address 10.99.11.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
+' >/dev/null
+secondary_pid="$(docker exec "$NAME" cat /tmp/sameB.pid)"
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c \
+        "test -S /run/wg-rs-tun-wgsame0.sock && kill -0 $primary_pid && kill -0 $secondary_pid && test -e /run/wg-rs-net-state-wgsame0" \
+        >/dev/null 2>&1; then ok=1; break; fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] same-TUN secondary helper did not attach" >&2
+    docker exec "$NAME" sh -c 'cat /tmp/sameA.pid /tmp/sameB.pid; ps -ef; ls -l /run/wg-rs-tun-*' >&2 || true
+    exit 1
+fi
+if ! docker exec "$NAME" sh -c \
+    "grep -q '^pid=$primary_pid$' /run/wg-rs-net-state-wgsame0 && ip -4 route show default | grep -q 'dev wgsame0'" \
+    >/dev/null 2>&1; then
+    echo "[FAIL] same-TUN secondary disturbed primary state/route" >&2
+    exit 1
+fi
+docker exec "$NAME" sh -c 'kill -TERM "$(cat /tmp/sameA.pid)" 2>/dev/null || true'
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec "$NAME" sh -c '! test -e /run/wg-rs-net-state-wgsame0 && ip -4 route show default | grep -q "dev eth0"' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then echo "[FAIL] primary cleanup failed with secondary attached" >&2; exit 1; fi
+ok=0
+for _ in $(seq 1 100); do
+    if ! docker exec "$NAME" sh -c "kill -0 $secondary_pid" >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] secondary helper did not exit after primary stopped" >&2
+    docker exec "$NAME" kill -9 "$secondary_pid" >/dev/null 2>&1 || true
+    exit 1
+fi
+
+# Dynamic UAPI peers persist across a process restart (and removals persist too).
+PERSIST_DIR=/tmp/wg-persist-state
+docker exec "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard/wgpersist0.sock; mkdir -p /var/run/wireguard"
+dummy_pub="$(docker exec "$NAME" sh -c 'wg genkey | wg pubkey' | tr -d '\r\n')"
+if [ -z "$dummy_pub" ]; then echo "[FAIL] failed to generate persistence test peer" >&2; exit 1; fi
+start_persist_server() {
+    tag="$1"
+    docker exec -d "$NAME" sh -c "
+        echo \$\$ > /tmp/persist-$tag.pid
+        export WG_STATE_DIR=$PERSIST_DIR
+        exec /app/wg-road/build/wg-server-rust \
+            --private-key '$PRIV' --peer-public-key '$PEER' \
+            --listen 127.0.0.1:0 --tun wgpersist0 --address 10.99.20.1/24 \
+            --allowed-ips 10.99.20.2/32 --uapi /var/run/wireguard/wgpersist0.sock
+    " >/dev/null
+    for _ in $(seq 1 100); do
+        if docker exec "$NAME" sh -c \
+            'test -S /var/run/wireguard/wgpersist0.sock && wg show wgpersist0 >/dev/null 2>&1' \
+            >/dev/null 2>&1; then return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+stop_persist_server() {
+    tag="$1"
+    docker exec "$NAME" sh -c "kill -TERM \$(cat /tmp/persist-$tag.pid) 2>/dev/null || true"
+    for _ in $(seq 1 100); do
+        if ! docker exec "$NAME" sh -c "test -e /proc/\$(cat /tmp/persist-$tag.pid)" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+start_persist_server A || { echo "[FAIL] persistence server A did not start" >&2; exit 1; }
+docker exec "$NAME" wg set wgpersist0 peer "$dummy_pub" \
+    allowed-ips 10.99.20.5/32 endpoint 192.0.2.9:51820 persistent-keepalive 25
+if ! docker exec "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
+    echo "[FAIL] dynamic peer not visible before restart" >&2; exit 1
+fi
+if ! docker exec "$NAME" test -f "$PERSIST_DIR/wgpersist0.peers"; then
+    echo "[FAIL] persisted peer state file was not written" >&2; exit 1
+fi
+stop_persist_server A || { echo "[FAIL] persistence server A did not stop" >&2; exit 1; }
+start_persist_server B || { echo "[FAIL] persistence server B did not start" >&2; exit 1; }
+if ! docker exec "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub' && wg show wgpersist0 | grep -q '$PEER'"; then
+    echo "[FAIL] dynamic peer did not survive restart" >&2
+    docker exec "$NAME" wg show wgpersist0 >&2 || true
+    exit 1
+fi
+docker exec "$NAME" wg set wgpersist0 peer "$dummy_pub" remove
+stop_persist_server B || { echo "[FAIL] persistence server B did not stop" >&2; exit 1; }
+start_persist_server C || { echo "[FAIL] persistence server C did not start" >&2; exit 1; }
+if docker exec "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
+    echo "[FAIL] removed dynamic peer reappeared after restart" >&2; exit 1
+fi
+if ! docker exec "$NAME" sh -c "wg show wgpersist0 | grep -q '$PEER'"; then
+    echo "[FAIL] static config peer missing after persistence restart" >&2; exit 1
+fi
+stop_persist_server C || { echo "[FAIL] persistence server C did not stop" >&2; exit 1; }
+docker exec "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard/wgpersist0.sock" >/dev/null 2>&1 || true
+
+echo "crash reconcile check OK"

@@ -1,7 +1,7 @@
 #![no_main]
 use core_rs::crypto::public_key;
 use core_rs::handshake::{
-    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply,
+    create_initiation, create_response, decrypt_cookie_reply, try_create_cookie_reply,
     process_initiation, process_response,
 };
 use core_rs::messages::CookieReply;
@@ -23,6 +23,11 @@ fuzz_target!(|data: &[u8]| {
         create_initiation(&c_priv, &c_pub, &s_pub, 77, [4u8; 12], None).unwrap();
     let pos = (data[0] as usize) % init.len();
     init[pos] ^= data[1];
+    if data.len() > 3 {
+        let pos2 = (data[2] as usize) % init.len();
+        init[pos2] ^= data[3];
+    }
+    let _ = process_initiation(&s_priv, &s_pub, data);
     if let Ok(rstate) = process_initiation(&s_priv, &s_pub, &init) {
         if let Ok((_keys, resp)) =
             create_response(&rstate, &s_priv, &s_pub, &psk, 88, None)
@@ -36,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let _ = create_initiation(&c_priv, &c_pub, &s_pub, 1, [0u8; 12], Some(&[0u8; 16]));
-    let reply = create_cookie_reply(&s_pub, 1, &[0u8; 16], &[0u8; 16]);
+    let Ok(reply) = try_create_cookie_reply(&s_pub, 1, &[0u8; 16], &[0u8; 16]) else { return; };
     let _ = decrypt_cookie_reply(&s_pub, &[0u8; 16], &reply);
     if let Some(parsed) = CookieReply::parse(data) {
         let _ = decrypt_cookie_reply(&s_pub, &[0u8; 16], &parsed);

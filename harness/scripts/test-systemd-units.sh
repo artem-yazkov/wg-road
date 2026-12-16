@@ -10,7 +10,7 @@ for unit in harness/packaging/wg-road-client@.service harness/packaging/wg-road-
   grep -q '^TimeoutStopSec=' "$unit"
   grep -q '^KillSignal=SIGTERM' "$unit"
   grep -q '^AmbientCapabilities=CAP_NET_ADMIN' "$unit"
-  grep -q '^ReadWritePaths=/etc/resolv.conf' "$unit"
+  grep -q '^ReadWritePaths=-/etc/resolv.conf' "$unit"
   grep -q '^\[Install\]' "$unit"
   grep -q '^WantedBy=multi-user.target' "$unit"
 done

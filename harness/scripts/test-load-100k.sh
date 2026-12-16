@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+REST_TOKEN="${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
 
 COUNT="${LOAD_CONNECTIONS:-100000}"
 CLIENT="${LOAD_CLIENT:-rust}"
@@ -107,7 +108,7 @@ check_analytics_ge() {
   local svc="$1" field="$2" expect="$3"
   local json val ok=0
   for _ in $(seq 1 600); do
-    json="$("${COMPOSE[@]}" exec -T "$svc" curl -fsS --max-time 3 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
+    json="$("${COMPOSE[@]}" exec -T "$svc" curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 3 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
     val="$(json_field "$json" "$field")"
     if [ "${val:-0}" -ge "$expect" ]; then
       ok=1
@@ -126,7 +127,7 @@ check_analytics_eq() {
   local svc="$1" field="$2" expect="$3"
   local json val ok=0
   for _ in $(seq 1 600); do
-    json="$("${COMPOSE[@]}" exec -T "$svc" curl -fsS --max-time 3 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
+    json="$("${COMPOSE[@]}" exec -T "$svc" curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 3 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
     val="$(json_field "$json" "$field")"
     if [ "${val:-1}" = "$expect" ]; then
       ok=1

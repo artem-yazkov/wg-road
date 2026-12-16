@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+REST_TOKEN="${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
 
 COMPOSE=(docker compose -f harness/docker-compose.gateway.yml)
 TARGET_PORT=18080
@@ -18,20 +19,20 @@ check_rest_basics() {
   local svc="$1"
   local health code post
   health="$("${COMPOSE[@]}" exec -T "$svc" \
-      curl -fsS --max-time 2 http://127.0.0.1:9090/health 2>/dev/null || true)"
+      curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/health 2>/dev/null || true)"
   if [ "$health" != '{"status":"ok"}' ]; then
     echo "REST health failed on $svc (got '$health')"
     return 1
   fi
   code="$("${COMPOSE[@]}" exec -T "$svc" \
-      curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+      curl -s -H "Authorization: Bearer $REST_TOKEN" -o /dev/null -w '%{http_code}' --max-time 2 \
       http://127.0.0.1:9090/does-not-exist 2>/dev/null || true)"
   if [ "$code" != "404" ]; then
     echo "REST 404 check failed on $svc (got '$code')"
     return 1
   fi
   post="$("${COMPOSE[@]}" exec -T "$svc" \
-      curl -s -o /dev/null -w '%{http_code}' -X POST --max-time 2 \
+      curl -s -H "Authorization: Bearer $REST_TOKEN" -o /dev/null -w '%{http_code}' -X POST --max-time 2 \
       http://127.0.0.1:9090/analytics 2>/dev/null || true)"
   if [ "$post" != "405" ]; then
     echo "REST 405 check failed on $svc (got '$post')"
@@ -39,7 +40,7 @@ check_rest_basics() {
   fi
   local prom
   prom="$("${COMPOSE[@]}" exec -T "$svc" \
-      curl -fsS --max-time 2 http://127.0.0.1:9090/prometheus 2>/dev/null || true)"
+      curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/prometheus 2>/dev/null || true)"
   if ! grep -q "^wg_tcp_connections_opened_total " <<< "$prom"; then
     echo "REST /prometheus check failed on $svc"
     return 1
@@ -193,7 +194,7 @@ for client in c rust; do
       client_analytics_ok=0
       for _ in $(seq 1 50); do
         client_json="$("${COMPOSE[@]}" exec -T "wg-client-$client" \
-            curl -fsS --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
+            curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
         if python3 - "$client_json" <<'PY' 2>/dev/null
 import json, sys
 d = json.loads(sys.argv[1])
@@ -217,7 +218,7 @@ PY
       server_analytics_ok=0
       for _ in $(seq 1 50); do
         server_json="$("${COMPOSE[@]}" exec -T "wg-server-$server" \
-            curl -fsS --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
+            curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
         if python3 - "$server_json" <<'PY' 2>/dev/null
 import json, sys
 d = json.loads(sys.argv[1])
