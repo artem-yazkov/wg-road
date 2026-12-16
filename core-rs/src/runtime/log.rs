@@ -86,6 +86,7 @@ fn critical_event(name: &str) -> bool {
             | "worker_panicked"
             | "primary_disconnected"
             | "peer_state_persist_failed"
+            | "peer_state_load_failed"
     )
 }
 

@@ -42,6 +42,7 @@ fn spawn_guarded<F>(
     name: &str,
     stop: Arc<AtomicBool>,
     panicked: Arc<AtomicBool>,
+    ready: Option<Arc<AtomicBool>>,
     f: F,
 ) -> io::Result<JoinHandle<()>>
 where
@@ -59,6 +60,9 @@ where
                 );
                 panicked.store(true, Ordering::SeqCst);
                 stop.store(true, Ordering::SeqCst);
+                if let Some(ready) = ready {
+                    ready.store(false, Ordering::SeqCst);
+                }
             }
         })
 }
@@ -87,6 +91,9 @@ fn udp_reader_loop(
             continue;
         }
         loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let batch = recv_batch_with(&udp, &mut recv_bufs);
             if batch.is_empty() {
                 break;
@@ -156,6 +163,9 @@ fn tun_reader_loop(
             continue;
         }
         loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             match n {
                 1.. => {
@@ -270,8 +280,11 @@ fn spawn_helper_server(
     workers: usize,
     stop: Arc<AtomicBool>,
     panicked: Arc<AtomicBool>,
+    ready: Option<Arc<AtomicBool>>,
     queue_drops: Arc<AtomicU64>,
 ) -> Result<JoinHandle<()>, String> {
+    super::paths::ensure_runtime_dir()
+        .map_err(|e| format!("prepare TUN helper runtime dir: {e}"))?;
     if Path::new(&path).exists() {
         let _ = std::fs::remove_file(&path);
     }
@@ -282,7 +295,7 @@ fn spawn_helper_server(
         .set_nonblocking(true)
         .map_err(|e| format!("TUN helper nonblocking: {e}"))?;
     let guard_stop = stop.clone();
-    let handle = spawn_guarded("wg-tun-helper", guard_stop, panicked, move || {
+    let handle = spawn_guarded("wg-tun-helper", guard_stop, panicked, ready, move || {
         let mut handlers: Vec<JoinHandle<()>> = Vec::new();
         let listener_fd = listener.as_raw_fd();
         while !stop.load(Ordering::Relaxed) {
@@ -406,6 +419,9 @@ fn run_secondary_loop(
             continue;
         }
         loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(Stats::default());
+            }
             let n = unsafe { libc::read(tun.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             match n {
                 1.. => {
@@ -720,8 +736,9 @@ fn spawn_handshake_worker(
     queue_drops: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     panicked: Arc<AtomicBool>,
+    ready: Option<Arc<AtomicBool>>,
 ) -> io::Result<JoinHandle<()>> {
-    spawn_guarded("wg-handshake", stop, panicked, move || {
+    spawn_guarded("wg-handshake", stop, panicked, ready, move || {
         while let Some((src, data)) = queue.pop() {
             if let Ok(rstate) = process_initiation(&local_private, &local_public, &data) {
                 let shard = dynamic_state
@@ -878,6 +895,7 @@ fn event_loop(
     ready: mpsc::Sender<Result<(SocketAddr, bool), String>>,
 ) -> Result<Stats, String> {
     let analytics_shards = analytics.shard_handles();
+    let ready_flag = analytics.ready_flag();
     let workers = config.workers.clamp(1, MAX_WORKERS);
     let start = Instant::now();
     let local_private = Zeroizing::new(config.private_key);
@@ -936,11 +954,23 @@ fn event_loop(
     let persisted = match PersistentPeers::load(&persist_path) {
         Ok(p) => p,
         Err(e) => {
-            let _ = ready.send(Err(e.clone()));
-            return Err(e);
+            super::log::event(
+                "error",
+                "peer_state_load_failed",
+                &format!("\"error\":\"{}\"", super::log::json_escape(&e)),
+            );
+            PersistentPeers::default()
         }
     };
     let initial_entries = merge_config_with_persisted(base_entries, &persisted);
+    // Keep the analytics registry aligned with the final startup peer list
+    // (persisted removals/overrides/additions can change global peer IDs).
+    analytics.initialize_peer_keys(
+        initial_entries
+            .iter()
+            .map(|p| crate::encode_key_base64(&p.public_key))
+            .collect(),
+    );
 
     // Global routing and peer ownership tables for sharding (mutable via UAPI).
     let mut dyn_state = DynamicState {
@@ -1059,6 +1089,7 @@ fn event_loop(
             &format!("wg-shard-{shard}"),
             stop.clone(),
             panicked.clone(),
+            Some(ready_flag.clone()),
             move || shard_worker(shard, engine, mapping, rx, shared, start),
         ) {
             Ok(h) => h,
@@ -1099,6 +1130,7 @@ fn event_loop(
             queue_drops.clone(),
             stop.clone(),
             panicked.clone(),
+            Some(ready_flag.clone()),
         )
         .map_err(|e| format!("spawn handshake worker: {e}"))?;
         threads.prep_handles.push(handle);
@@ -1120,6 +1152,7 @@ fn event_loop(
             "wg-udp-reader",
             stop_reader.clone(),
             panicked.clone(),
+            Some(ready_flag.clone()),
             move || {
                 udp_reader_loop(
                     sock,
@@ -1145,6 +1178,7 @@ fn event_loop(
             "wg-tun-reader",
             stop_reader.clone(),
             panicked.clone(),
+            Some(ready_flag.clone()),
             move || tun_reader_loop(fd, senders, state, workers, stop_reader, queue_drops_reader),
         )
         .map_err(|e| format!("spawn TUN reader: {e}"))?;
@@ -1158,6 +1192,7 @@ fn event_loop(
         workers,
         stop.clone(),
         panicked.clone(),
+        Some(ready_flag.clone()),
         queue_drops.clone(),
     ) {
         Ok(h) => threads.helper_handle = Some(h),
@@ -1456,20 +1491,28 @@ mod guard_tests {
     fn spawn_guarded_turns_panic_into_supervised_failure() {
         let stop = Arc::new(AtomicBool::new(false));
         let panicked = Arc::new(AtomicBool::new(false));
-        let handle = spawn_guarded("wg-test-panic", stop.clone(), panicked.clone(), || {
-            panic!("intentional test panic");
-        })
+        let ready = Arc::new(AtomicBool::new(true));
+        let handle = spawn_guarded(
+            "wg-test-panic",
+            stop.clone(),
+            panicked.clone(),
+            Some(ready.clone()),
+            || {
+                panic!("intentional test panic");
+            },
+        )
         .unwrap();
         handle.join().unwrap();
         assert!(panicked.load(Ordering::SeqCst));
         assert!(stop.load(Ordering::SeqCst));
+        assert!(!ready.load(Ordering::SeqCst));
     }
 
     #[test]
     fn spawn_guarded_normal_exit_does_not_mark_panic() {
         let stop = Arc::new(AtomicBool::new(false));
         let panicked = Arc::new(AtomicBool::new(false));
-        let handle = spawn_guarded("wg-test-ok", stop.clone(), panicked.clone(), || {
+        let handle = spawn_guarded("wg-test-ok", stop.clone(), panicked.clone(), None, || {
             let _ = 1 + 1;
         })
         .unwrap();

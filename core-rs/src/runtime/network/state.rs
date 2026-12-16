@@ -37,6 +37,22 @@ pub(super) fn current_starttime() -> u64 {
 }
 
 impl NetworkState {
+    pub(super) fn routes4(&self) -> Vec<&str> {
+        self.route4
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
+    pub(super) fn routes6(&self) -> Vec<&str> {
+        self.route6
+            .split(',')
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
     pub(super) fn parse(text: &str) -> Self {
         let mut st = Self::default();
         let mut saw_redirect4 = false;
@@ -172,6 +188,21 @@ mod tests {
         assert!(!gateway.redirect4);
         assert!(!gateway.redirect6);
     }
+    #[test]
+    fn multiple_endpoint_routes_roundtrip_and_legacy_single_route() {
+        let state = NetworkState {
+            route4: "192.0.2.1/32,198.51.100.7/32".to_string(),
+            route6: "2001:db8::1/128,2001:db8::2/128".to_string(),
+            ..Default::default()
+        };
+        let parsed = NetworkState::parse(&state.format());
+        assert_eq!(parsed.routes4(), vec!["192.0.2.1/32", "198.51.100.7/32"]);
+        assert_eq!(parsed.routes6(), vec!["2001:db8::1/128", "2001:db8::2/128"]);
+        let legacy = NetworkState::parse("tun=wg0\nroute4=192.0.2.9/32\n");
+        assert_eq!(legacy.routes4(), vec!["192.0.2.9/32"]);
+        assert!(legacy.routes6().is_empty());
+    }
+
     #[test]
     fn pid_reuse_is_rejected_when_starttime_differs() {
         if let Some(real) = proc_starttime(1) {

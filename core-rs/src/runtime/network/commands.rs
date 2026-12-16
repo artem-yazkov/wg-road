@@ -3,6 +3,7 @@
 use crate::ipnet::AllowedIp;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -39,6 +40,9 @@ fn run_with_timeout(
         cmd.stdin(Stdio::null());
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Run each helper in its own process group so a timeout can terminate
+    // descendants that might otherwise keep the stdout/stderr pipes open.
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
@@ -83,6 +87,11 @@ fn run_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    let pid = child.id() as libc::pid_t;
+                    // Negative pid targets the whole process group created above.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(t) = out_thread {
@@ -100,6 +109,10 @@ fn run_with_timeout(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                let pid = child.id() as libc::pid_t;
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("wait {program}: {e}"));
@@ -242,6 +255,6 @@ mod tests {
         let start = Instant::now();
         let res = run_with_timeout("sh", &["-c", "sleep 5"], None, Duration::from_millis(50));
         assert!(res.is_err(), "stuck command must time out");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }

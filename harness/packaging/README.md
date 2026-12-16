@@ -21,10 +21,10 @@ Config files and REST token files must be mode `0600` (group/other access is
 rejected). `ExecStart` uses `--config`; the runtime sets up routes/NAT/DNS and restores
 them on `SIGTERM`. `Restart=on-failure` keeps the service alive after crashes;
 stale network state left by `SIGKILL` (routes, DNS mode/backup, forwarding
-sysctls and NAT tables) is reconciled via `/run/wg-rs-net-state-<tun>` on the
+sysctls and NAT tables) is reconciled via `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` on the
 next start.
 
-`--dns IP` writes `/etc/resolv.conf` (with backup in `/run/wg-rs-resolv-backup-<tun>`)
+`--dns IP` writes `/etc/resolv.conf` (with backup in `/run/wg-rs-netns-<netns-inode>/wg-rs-resolv-backup-<tun>`)
 or, when systemd-resolved is active, uses `resolvectl dns <tun> <ip>` and
 `resolvectl revert <tun>` on cleanup. The template units keep `ProtectSystem=full`
 and explicitly allow `/etc/resolv.conf` writes via `ReadWritePaths=-/etc/resolv.conf`, and include

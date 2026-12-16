@@ -4,6 +4,7 @@ mod handshake;
 mod io;
 mod log;
 mod network;
+mod paths;
 mod uapi;
 mod workers;
 
@@ -186,6 +187,24 @@ impl AnalyticsHandle {
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
+    }
+
+    pub fn ready_flag(&self) -> Arc<AtomicBool> {
+        self.ready.clone()
+    }
+
+    /// Replace the peer registry after startup config + persisted peer state
+    /// have been merged. Must be called before runtime workers start publishing
+    /// analytics so global peer IDs stay aligned with the registry.
+    pub fn initialize_peer_keys(&self, keys: Vec<String>) {
+        if let Ok(mut registry) = self.registry.write() {
+            *registry = keys.into_iter().map(Some).collect();
+        }
+        for shard in self.shards.iter() {
+            if let Ok(mut shard) = shard.lock() {
+                *shard = crate::tcp::AnalyticsShard::new();
+            }
+        }
     }
 
     pub fn tick(&self, now_ms: u64) {

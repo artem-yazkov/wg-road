@@ -1,12 +1,13 @@
 //! WireGuard-compatible UAPI Unix socket and dynamic peer state.
 
 use super::network::sanitize_ifname;
+use super::paths::netns_inode;
 use super::{AnalyticsHandle, RuntimePeer};
 use crate::crypto::Key32;
 use crate::handshake::ResponderState;
 use crate::ipnet::{AllowedIp, RouteTable};
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
@@ -146,9 +147,10 @@ pub(super) fn persistent_state_path(tun: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/var/lib/wg-road".to_string());
     format!(
-        "{}/{}.peers",
+        "{}/{}.{}.peers",
         dir.trim_end_matches('/'),
-        sanitize_ifname(tun)
+        sanitize_ifname(tun),
+        netns_inode()
     )
 }
 
@@ -164,6 +166,32 @@ pub(super) fn peer_entry_from_runtime(peer: &RuntimePeer) -> PeerEntry {
 
 impl PersistentPeers {
     pub(super) fn load(path: &str) -> Result<Self, String> {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if !meta.is_file() {
+                return Err(format!("peer state {path} is not a regular file"));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(format!(
+                    "peer state {path} is accessible by group/other; chmod 600 it"
+                ));
+            }
+            if let Some(parent) = Path::new(path).parent() {
+                if let Ok(pm) = std::fs::metadata(parent) {
+                    if !pm.is_dir() {
+                        return Err(format!(
+                            "peer state path {} is not a directory",
+                            parent.display()
+                        ));
+                    }
+                    if pm.permissions().mode() & 0o077 != 0 {
+                        return Err(format!(
+                            "peer state dir {} is accessible by group/other; chmod 700 it",
+                            parent.display()
+                        ));
+                    }
+                }
+            }
+        }
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -366,6 +394,13 @@ impl PersistentPeers {
             f.write_all(data.as_bytes())?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)?;
+            // Best-effort directory fsync so the rename is durable across a
+            // power loss, not only across a process crash.
+            if let Some(parent) = p.parent() {
+                if let Ok(dir) = File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
             Ok(())
         })();
         if res.is_err() {
@@ -615,12 +650,20 @@ impl UapiContext {
             }
         }
         if let Some(e) = failure {
-            // Best-effort compensation for shards that may have applied a
-            // partially enqueued transaction. The published UAPI state has not
-            // changed, so once these inverse tasks are processed both sides are
-            // consistent again.
+            // Compensate for shards that may have applied a partially enqueued
+            // transaction, then flush them with a barrier so inverse tasks are
+            // applied before we return the error to the caller.
+            let mut inverse_ok = true;
             for (shard, inverse) in sent_inverses.into_iter().rev() {
-                let _ = self.send_task_to_shard(shard, inverse, Duration::from_millis(200));
+                if self
+                    .send_task_to_shard(shard, inverse, Duration::from_secs(2))
+                    .is_err()
+                {
+                    inverse_ok = false;
+                }
+            }
+            if inverse_ok {
+                let _ = self.sync_shards_with_timeout(Duration::from_secs(2));
             }
             return Err(e);
         }
@@ -833,7 +876,7 @@ impl UapiContext {
         };
         for line in lines {
             let Some((key, value)) = line.split_once('=') else {
-                continue;
+                return Err(format!("malformed UAPI line: {line}"));
             };
             let value = value.trim();
             match key.trim() {
@@ -849,7 +892,24 @@ impl UapiContext {
                         return Err("listen_port cannot be changed at runtime".to_string());
                     }
                 }
-                "fwmark" | "protocol_version" | "update_only" => {}
+                "fwmark" => {
+                    let mark: u32 = value.parse().map_err(|_| "bad fwmark".to_string())?;
+                    if mark != 0 {
+                        return Err("fwmark is not supported at runtime".to_string());
+                    }
+                }
+                "protocol_version" => {
+                    if value != "1" {
+                        return Err(format!("unsupported protocol_version: {value}"));
+                    }
+                }
+                "update_only" => {
+                    // Standard wg tooling may send update_only=false; true is
+                    // not implemented and must not be silently ignored.
+                    if parse_uapi_bool(value) {
+                        return Err("update_only is not supported at runtime".to_string());
+                    }
+                }
                 "replace_peers" => {
                     replace_peers = parse_uapi_bool(value);
                 }
@@ -904,7 +964,7 @@ impl UapiContext {
                     let b = current.as_mut().ok_or("remove without public_key")?;
                     b.remove = parse_uapi_bool(value);
                 }
-                _ => {}
+                other => return Err(format!("unsupported UAPI key: {other}")),
             }
         }
         flush(&mut current, &mut ops)?;
@@ -1054,9 +1114,9 @@ fn shard_task_global_id(task: &ShardTask) -> usize {
 }
 
 const MAX_UAPI_LINE_BYTES: usize = 64 * 1024;
-const MAX_UAPI_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-const MAX_UAPI_LINES: usize = 1_000_000;
-const UAPI_CONN_DEADLINE: Duration = Duration::from_secs(2);
+const MAX_UAPI_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_UAPI_LINES: usize = 4_000_000;
+const UAPI_CONN_DEADLINE: Duration = Duration::from_secs(30);
 
 fn read_bounded_line(
     reader: &mut BufReader<std::os::unix::net::UnixStream>,
@@ -1123,7 +1183,7 @@ fn read_uapi_line(
 }
 
 fn handle_uapi_conn(stream: &mut std::os::unix::net::UnixStream, ctx: &UapiContext) {
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let clone = match stream.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -1284,6 +1344,7 @@ pub(super) fn spawn_uapi(
             super::log::event("error", "worker_panicked", "\"worker\":\"wg-uapi\"");
             panicked.store(true, std::sync::atomic::Ordering::SeqCst);
             runtime_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            ctx.analytics.set_ready(false);
         }
     });
     Ok(handle)
@@ -1379,6 +1440,52 @@ mod uapi_tests {
         assert!(ctx
             .handle_set(&lines(&[&format!("private_key={other_key}")]))
             .is_err());
+    }
+
+    #[test]
+    fn uapi_rejects_unsupported_global_keys_and_accepts_supported_ones() {
+        let ctx = test_uapi_context();
+        for bad in [
+            "fwmark=1",
+            "protocol_version=2",
+            "update_only=true",
+            "unknown_key=value",
+        ] {
+            let err = ctx.handle_set(&lines(&[bad])).unwrap_err();
+            assert!(!err.is_empty(), "{bad} must be rejected");
+        }
+        ctx.handle_set(&lines(&[
+            "fwmark=0",
+            "protocol_version=1",
+            "update_only=false",
+        ]))
+        .unwrap();
+        assert!(ctx.handle_get().unwrap().contains("fwmark=0"));
+    }
+
+    #[test]
+    fn persistent_state_path_is_namespaced_and_state_load_checks_permissions() {
+        let path = persistent_state_path("wg0");
+        assert!(path.ends_with(&format!(".{}.peers", netns_inode())));
+        let dir = std::env::temp_dir().join(format!(
+            "wg-peer-state-perm-{}-{}",
+            std::process::id(),
+            netns_inode()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("wg0.peers");
+        std::fs::write(&file, "version=1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = PersistentPeers::load(file.to_str().unwrap()).err().unwrap();
+        assert!(err.contains("chmod 600"), "{err}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(PersistentPeers::load(file.to_str().unwrap()).is_ok());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = PersistentPeers::load(file.to_str().unwrap()).err().unwrap();
+        assert!(err.contains("chmod 700"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1546,6 +1653,17 @@ mod uapi_tests {
         assert!(page.contains("\"peer\":0"));
         assert!(page.contains("\"peer\":2"));
         assert!(!page.contains("\"peer\":1"));
+    }
+
+    #[test]
+    fn analytics_registry_can_be_reinitialized_after_startup_merge() {
+        let handle = AnalyticsHandle::new(2, vec!["old0".into(), "old1".into()]);
+        handle.initialize_peer_keys(vec!["new0".into(), "new1".into(), "new2".into()]);
+        let page = handle.json_page(0, 10, None);
+        assert!(page.contains("\"total_peers\":3"));
+        assert!(page.contains("new2"));
+        assert!(!page.contains("old0"));
+        assert_eq!(handle.peer_count(), 3);
     }
 
     #[test]

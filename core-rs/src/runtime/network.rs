@@ -3,6 +3,7 @@
 mod commands;
 mod state;
 
+use super::paths::{ensure_runtime_dir, runtime_dir, state_lock_path, tun_lock_path};
 use super::RuntimeConfig;
 use crate::ipnet::AllowedIp;
 use commands::{
@@ -14,8 +15,9 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+pub(super) use super::paths::helper_socket_path;
 pub(crate) use commands::sanitize_ifname;
 
 /// Network redirection/gateway setup with RAII cleanup on drop.
@@ -24,11 +26,11 @@ pub(super) struct NetworkGuard {
     redirect_default: bool,
     original_default: Option<String>,
     fallback_default: Option<String>,
-    endpoint_route: Option<String>,
+    endpoint_routes: Vec<String>,
     redirect_default_v6: bool,
     original_default_v6: Option<String>,
     fallback_default_v6: Option<String>,
-    endpoint_route_v6: Option<String>,
+    endpoint_routes_v6: Vec<String>,
     nft_table: bool,
     nft_table_v6: bool,
     forwarding_old: Option<String>,
@@ -61,6 +63,15 @@ fn acquire_lock(path: &str, nonblocking: bool) -> Result<File, String> {
     acquire_lock_io(path, nonblocking).map_err(|e| format!("lock {path}: {e}"))
 }
 
+fn route_exists(prefix: &str, v6: bool) -> bool {
+    let args: Vec<&str> = if v6 {
+        vec!["-6", "route", "list", "exact", prefix]
+    } else {
+        vec!["route", "list", "exact", prefix]
+    };
+    ip(&args).map(|out| !out.trim().is_empty()).unwrap_or(false)
+}
+
 pub(super) enum TunRole {
     Primary(File),
     Secondary,
@@ -69,7 +80,8 @@ pub(super) enum TunRole {
 /// Decide whether this process owns the TUN network/protocol state or attaches
 /// as an additional TUN-queue helper to the live primary instance.
 pub(super) fn acquire_tun_role(tun: &str) -> Result<TunRole, String> {
-    let path = format!("/run/wg-rs-tun-{}.lock", sanitize_ifname(tun));
+    ensure_runtime_dir()?;
+    let path = tun_lock_path(tun);
     match acquire_lock_io(&path, true) {
         Ok(file) => Ok(TunRole::Primary(file)),
         Err(e)
@@ -82,10 +94,6 @@ pub(super) fn acquire_tun_role(tun: &str) -> Result<TunRole, String> {
     }
 }
 
-pub(super) fn helper_socket_path(tun: &str) -> String {
-    format!("/run/wg-rs-tun-{}.sock", sanitize_ifname(tun))
-}
-
 impl NetworkGuard {
     fn new(tun: &str) -> Self {
         Self {
@@ -93,11 +101,11 @@ impl NetworkGuard {
             redirect_default: false,
             original_default: None,
             fallback_default: None,
-            endpoint_route: None,
+            endpoint_routes: Vec::new(),
             redirect_default_v6: false,
             original_default_v6: None,
             fallback_default_v6: None,
-            endpoint_route_v6: None,
+            endpoint_routes_v6: Vec::new(),
             nft_table: false,
             nft_table_v6: false,
             forwarding_old: None,
@@ -112,11 +120,19 @@ impl NetworkGuard {
     }
 
     fn state_path(&self) -> String {
-        format!("/run/wg-rs-net-state-{}", sanitize_ifname(&self.tun))
+        format!(
+            "{}/wg-rs-net-state-{}",
+            runtime_dir(),
+            sanitize_ifname(&self.tun)
+        )
     }
 
     fn resolv_backup_path(&self) -> String {
-        format!("/run/wg-rs-resolv-backup-{}", sanitize_ifname(&self.tun))
+        format!(
+            "{}/wg-rs-resolv-backup-{}",
+            runtime_dir(),
+            sanitize_ifname(&self.tun)
+        )
     }
 
     fn nft_table_v4(&self) -> String {
@@ -145,9 +161,10 @@ impl NetworkGuard {
             );
         }
 
+        ensure_runtime_dir()?;
         // Serialize global state mutations. The per-TUN lock was acquired by
         // the caller before selecting primary vs secondary-helper role.
-        let _state_lock = acquire_lock("/run/wg-rs-net-state.lock", false)?;
+        let _state_lock = acquire_lock(&state_lock_path(), false)?;
         guard.tun_lock = Some(tun_lock);
         // Reconcile stale state from a previous crashed run (SIGKILL) before touching routes.
         guard.reconcile_stale_state()?;
@@ -186,7 +203,13 @@ impl NetworkGuard {
                 let backup = guard.resolv_backup_path();
                 let inherited_backup = guard
                     .newest_other_state(|st| st.dns == "resolv", Some(guard.order))
-                    .map(|st| format!("/run/wg-rs-resolv-backup-{}", sanitize_ifname(&st.tun)))
+                    .map(|st| {
+                        format!(
+                            "{}/wg-rs-resolv-backup-{}",
+                            runtime_dir(),
+                            sanitize_ifname(&st.tun)
+                        )
+                    })
                     .filter(|p| Path::new(p).exists());
                 if let Some(src) = inherited_backup {
                     std::fs::copy(&src, &backup)
@@ -217,14 +240,17 @@ impl NetworkGuard {
                 .map(|line| guard.resolve_default_base(line, false, 0));
             guard.fallback_default = original_base.clone();
 
-            let endpoint_v4 = config.peers.iter().find_map(|p| match p.endpoint {
-                Some(ep) => match ep.ip() {
-                    IpAddr::V4(v4) => Some(v4),
-                    IpAddr::V6(_) => None,
-                },
-                None => None,
-            });
-            if let (Some(ep), Some(orig)) = (endpoint_v4, original_base.as_deref()) {
+            let mut endpoint_v4: Vec<std::net::Ipv4Addr> = Vec::new();
+            for peer in &config.peers {
+                if let Some(ep) = peer.endpoint {
+                    if let IpAddr::V4(v4) = ep.ip() {
+                        if !endpoint_v4.contains(&v4) {
+                            endpoint_v4.push(v4);
+                        }
+                    }
+                }
+            }
+            if let Some(orig) = original_base.as_deref() {
                 let toks: Vec<&str> = orig.split_whitespace().collect();
                 let via = toks
                     .iter()
@@ -232,17 +258,29 @@ impl NetworkGuard {
                     .and_then(|i| toks.get(i + 1).copied());
                 let dev = route_dev(orig);
                 if via.is_some() || dev.is_some() {
-                    let route = format!("{ep}/32");
-                    let mut args: Vec<&str> = vec!["route", "replace", &route];
-                    if let Some(gw) = via {
-                        args.extend(["via", gw]);
+                    for ep in endpoint_v4 {
+                        let route = format!("{ep}/32");
+                        if route_exists(&route, false) {
+                            // Share ownership if another managed instance added
+                            // this exact route; otherwise leave a pre-existing
+                            // host route untouched.
+                            if guard.other_active_uses_route(&route, false) {
+                                guard.endpoint_routes.push(route);
+                                guard.write_state();
+                            }
+                            continue;
+                        }
+                        let mut args: Vec<&str> = vec!["route", "add", &route];
+                        if let Some(gw) = via {
+                            args.extend(["via", gw]);
+                        }
+                        if let Some(d) = dev {
+                            args.extend(["dev", d]);
+                        }
+                        ip(&args)?;
+                        guard.endpoint_routes.push(route);
+                        guard.write_state();
                     }
-                    if let Some(d) = dev {
-                        args.extend(["dev", d]);
-                    }
-                    ip(&args)?;
-                    guard.endpoint_route = Some(route);
-                    guard.write_state();
                 }
             }
 
@@ -263,14 +301,17 @@ impl NetworkGuard {
                     .as_deref()
                     .map(|line| guard.resolve_default_base(line, true, 0));
                 guard.fallback_default_v6 = orig6_base.clone();
-                let endpoint_v6 = config.peers.iter().find_map(|p| match p.endpoint {
-                    Some(ep) => match ep.ip() {
-                        IpAddr::V6(v6) => Some(v6),
-                        IpAddr::V4(_) => None,
-                    },
-                    None => None,
-                });
-                if let (Some(ep), Some(orig)) = (endpoint_v6, orig6_base.as_deref()) {
+                let mut endpoint_v6: Vec<std::net::Ipv6Addr> = Vec::new();
+                for peer in &config.peers {
+                    if let Some(ep) = peer.endpoint {
+                        if let IpAddr::V6(v6) = ep.ip() {
+                            if !endpoint_v6.contains(&v6) {
+                                endpoint_v6.push(v6);
+                            }
+                        }
+                    }
+                }
+                if let Some(orig) = orig6_base.as_deref() {
                     let toks: Vec<&str> = orig.split_whitespace().collect();
                     let via = toks
                         .iter()
@@ -278,17 +319,26 @@ impl NetworkGuard {
                         .and_then(|i| toks.get(i + 1).copied());
                     let dev = route_dev(orig);
                     if via.is_some() || dev.is_some() {
-                        let route = format!("{ep}/128");
-                        let mut args: Vec<&str> = vec!["-6", "route", "replace", &route];
-                        if let Some(gw) = via {
-                            args.extend(["via", gw]);
+                        for ep in endpoint_v6 {
+                            let route = format!("{ep}/128");
+                            if route_exists(&route, true) {
+                                if guard.other_active_uses_route(&route, true) {
+                                    guard.endpoint_routes_v6.push(route);
+                                    guard.write_state();
+                                }
+                                continue;
+                            }
+                            let mut args: Vec<&str> = vec!["-6", "route", "add", &route];
+                            if let Some(gw) = via {
+                                args.extend(["via", gw]);
+                            }
+                            if let Some(d) = dev {
+                                args.extend(["dev", d]);
+                            }
+                            ip(&args)?;
+                            guard.endpoint_routes_v6.push(route);
+                            guard.write_state();
                         }
-                        if let Some(d) = dev {
-                            args.extend(["dev", d]);
-                        }
-                        ip(&args)?;
-                        guard.endpoint_route_v6 = Some(route);
-                        guard.write_state();
                     }
                 }
                 ip(&["-6", "route", "replace", "default", "dev", &tun_arg])?;
@@ -408,10 +458,10 @@ impl NetworkGuard {
             tun: self.tun.clone(),
             orig4: self.original_default.clone().unwrap_or_default(),
             fallback4: self.fallback_default.clone().unwrap_or_default(),
-            route4: self.endpoint_route.clone().unwrap_or_default(),
+            route4: self.endpoint_routes.join(","),
             orig6: self.original_default_v6.clone().unwrap_or_default(),
             fallback6: self.fallback_default_v6.clone().unwrap_or_default(),
-            route6: self.endpoint_route_v6.clone().unwrap_or_default(),
+            route6: self.endpoint_routes_v6.join(","),
             dns: dns_mode.to_string(),
             dns_server: self.dns_server.clone().unwrap_or_default(),
             fwd4: self.forwarding_old.clone().unwrap_or_default(),
@@ -527,11 +577,15 @@ impl NetworkGuard {
         }
         // Endpoint host routes are only removed when no other live instance
         // shares the same route.
-        if !state.route4.is_empty() && !self.other_active_uses_route(&state.route4, false) {
-            let _ = ip(&["route", "del", &state.route4]);
+        for route in state.routes4() {
+            if !self.other_active_uses_route(route, false) {
+                let _ = ip(&["route", "del", route]);
+            }
         }
-        if !state.route6.is_empty() && !self.other_active_uses_route(&state.route6, true) {
-            let _ = ip(&["-6", "route", "del", &state.route6]);
+        for route in state.routes6() {
+            if !self.other_active_uses_route(route, true) {
+                let _ = ip(&["-6", "route", "del", route]);
+            }
         }
         if state.dns == "systemd" {
             let _ = run_cmd("resolvectl", &["revert", &self.tun]);
@@ -541,7 +595,7 @@ impl NetworkGuard {
     }
 
     fn next_order(&self) -> u64 {
-        self.active_other_states_in(Path::new("/run"), Path::new("/sys/class/net"))
+        self.active_other_states_in(&PathBuf::from(runtime_dir()), Path::new("/sys/class/net"))
             .iter()
             .map(|st| st.order)
             .max()
@@ -556,7 +610,7 @@ impl NetworkGuard {
         self.newest_other_state_in(
             pred,
             max_order,
-            Path::new("/run"),
+            &PathBuf::from(runtime_dir()),
             Path::new("/sys/class/net"),
         )
     }
@@ -629,7 +683,7 @@ impl NetworkGuard {
     }
 
     fn other_resource_owners(&self) -> ResourceOwners {
-        self.other_resource_owners_in(Path::new("/run"), Path::new("/sys/class/net"))
+        self.other_resource_owners_in(&PathBuf::from(runtime_dir()), Path::new("/sys/class/net"))
     }
 
     fn other_resource_owners_in(&self, run_dir: &Path, sysfs_net: &Path) -> ResourceOwners {
@@ -694,7 +748,8 @@ impl NetworkGuard {
         let Some(dev) = route_dev(line) else {
             return line.to_string();
         };
-        let states = self.active_other_states_in(Path::new("/run"), Path::new("/sys/class/net"));
+        let states =
+            self.active_other_states_in(&PathBuf::from(runtime_dir()), Path::new("/sys/class/net"));
         for state in states {
             if state.tun == dev {
                 let prev = if v6 { &state.orig6 } else { &state.orig4 };
@@ -707,7 +762,12 @@ impl NetworkGuard {
     }
 
     fn other_active_uses_route(&self, route: &str, v6: bool) -> bool {
-        self.other_active_uses_route_in(route, v6, Path::new("/run"), Path::new("/sys/class/net"))
+        self.other_active_uses_route_in(
+            route,
+            v6,
+            &PathBuf::from(runtime_dir()),
+            Path::new("/sys/class/net"),
+        )
     }
 
     fn other_active_uses_route_in(
@@ -720,8 +780,8 @@ impl NetworkGuard {
         self.active_other_states_in(run_dir, sysfs_net)
             .iter()
             .any(|st| {
-                let other = if v6 { &st.route6 } else { &st.route4 };
-                !other.is_empty() && other == route
+                let routes = if v6 { st.routes6() } else { st.routes4() };
+                routes.iter().any(|other| *other == route)
             })
     }
 
@@ -805,12 +865,12 @@ impl NetworkGuard {
     }
 
     fn cleanup_endpoint_route(&mut self, v6: bool) {
-        let route = if v6 {
-            self.endpoint_route_v6.take()
+        let routes = if v6 {
+            std::mem::take(&mut self.endpoint_routes_v6)
         } else {
-            self.endpoint_route.take()
+            std::mem::take(&mut self.endpoint_routes)
         };
-        if let Some(route) = route {
+        for route in routes {
             if !self.other_active_uses_route(&route, v6) {
                 if v6 {
                     let _ = ip(&["-6", "route", "del", &route]);
@@ -852,7 +912,7 @@ impl NetworkGuard {
     }
 
     pub(super) fn cleanup(&mut self) {
-        let _state_lock = acquire_lock("/run/wg-rs-net-state.lock", false).ok();
+        let _state_lock = acquire_lock(&state_lock_path(), false).ok();
         self.cleanup_nft();
         let owners = self.other_resource_owners();
         self.cleanup_forwarding(&owners);
