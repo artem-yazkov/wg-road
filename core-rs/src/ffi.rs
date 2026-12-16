@@ -125,7 +125,7 @@ pub extern "C" fn wg_abi_version() -> u32 {
 #[no_mangle]
 pub extern "C" fn wg_version() -> *const c_char {
     // Static NUL-terminated version string.
-    b"core-rs 0.1.0\0".as_ptr() as *const c_char
+    c"core-rs 0.1.0".as_ptr()
 }
 
 #[no_mangle]
@@ -133,6 +133,11 @@ pub extern "C" fn wg_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
 
+/// Generate a Curve25519 keypair as NUL-terminated base64 strings.
+///
+/// # Safety
+/// Both buffers must be valid writable pointers to at least 45 bytes each
+/// (or NULL, in which case the corresponding output is skipped).
 #[no_mangle]
 pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mut c_char) {
     let private = crate::generate_private_key();
@@ -141,6 +146,11 @@ pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mu
     write_c_string(pub_b64, &encode_key_base64(&public));
 }
 
+/// Derive a base64 public key from a base64 private key.
+///
+/// # Safety
+/// `priv_b64` must be NULL or a valid NUL-terminated string; `pub_b64` must be
+/// a valid writable pointer to at least 45 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wg_public_key(priv_b64: *const c_char, pub_b64: *mut c_char) -> c_int {
     clear_last_error();
@@ -172,6 +182,11 @@ unsafe fn write_c_string(dst: *mut c_char, s: &str) {
     *dst.add(bytes.len()) = 0;
 }
 
+/// Create a tunnel context from a single-peer configuration.
+///
+/// # Safety
+/// `cfg` must be NULL or point to a valid `WgConfig` whose string fields are
+/// NULL or valid NUL-terminated UTF-8 strings for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
     clear_last_error();
@@ -295,6 +310,10 @@ fn box_ctx(config: RuntimeConfig) -> *mut WgCtx {
 
 /// Create a context from a multi-peer configuration file. If the file contains
 /// `Rest = ...`, it is copied into `rest_buf` (empty string when absent).
+///
+/// # Safety
+/// `path` must be a valid NUL-terminated string. If `rest_buf` is non-NULL,
+/// `rest_buf_len` must describe the writable buffer size in bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_new_from_file(
     path: *const c_char,
@@ -332,6 +351,11 @@ pub unsafe extern "C" fn wg_ctx_new_from_file(
     }
 }
 
+/// Stop (if running) and free a context.
+///
+/// # Safety
+/// `ctx` must be NULL or a pointer previously returned by `wg_ctx_new` /
+/// `wg_ctx_new_from_file` and not freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_free(ctx: *mut WgCtx) {
     if ctx.is_null() {
@@ -347,6 +371,10 @@ pub unsafe extern "C" fn wg_ctx_free(ctx: *mut WgCtx) {
     }
 }
 
+/// Start the background runtime for a context.
+///
+/// # Safety
+/// `ctx` must be NULL or a live pointer returned by the context constructors.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
     clear_last_error();
@@ -378,6 +406,10 @@ pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
     }
 }
 
+/// Stop the runtime (if started) and join its threads.
+///
+/// # Safety
+/// `ctx` must be NULL or a live pointer returned by the context constructors.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_stop(ctx: *mut WgCtx) -> c_int {
     clear_last_error();
@@ -394,24 +426,25 @@ pub unsafe extern "C" fn wg_ctx_stop(ctx: *mut WgCtx) -> c_int {
         }
     };
     match inner.runtime.take() {
-        Some(mut rt) => {
-            let snap = rt.analytics();
-            match rt.stop() {
-                Ok(stats) => {
-                    inner.last_stats = stats;
-                    inner.last_analytics = snap;
-                    0
-                }
-                Err(e) => {
-                    set_last_error(e);
-                    -1
-                }
+        Some(mut rt) => match rt.stop() {
+            Ok(stats) => {
+                inner.last_stats = stats;
+                inner.last_analytics = rt.analytics();
+                0
             }
-        }
+            Err(e) => {
+                set_last_error(e);
+                -1
+            }
+        },
         None => 0,
     }
 }
 
+/// Return 1 if the runtime thread has finished, 0 otherwise.
+///
+/// # Safety
+/// `ctx` must be NULL or a live pointer returned by the context constructors.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_is_finished(ctx: *const WgCtx) -> c_int {
     if ctx.is_null() {
@@ -433,6 +466,11 @@ pub unsafe extern "C" fn wg_ctx_is_finished(ctx: *const WgCtx) -> c_int {
     }
 }
 
+/// Copy current statistics into `*out`.
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer; `out` must be NULL or a valid
+/// writable pointer to a `WgStats`.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_stats(ctx: *const WgCtx, out: *mut WgStats) -> c_int {
     if ctx.is_null() || out.is_null() {
@@ -511,6 +549,10 @@ fn stopped_analytics_json(
 
 /// Write the current analytics snapshot (TCP connection counters per peer) as
 /// JSON into `buf`. Returns 0 on success, -1 on error (buffer too small/NULL).
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer; `buf` must be NULL or point to
+/// at least `buf_len` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_analytics_json(
     ctx: *const WgCtx,
@@ -547,6 +589,10 @@ pub unsafe extern "C" fn wg_ctx_analytics_json(
 
 /// Paginated analytics JSON: offset/limit over configured peers, optional
 /// peer_filter (< 0 means all peers). Returns 0 on success, -1 on error.
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer; `buf` must be NULL or point to
+/// at least `buf_len` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_analytics_json_page(
     ctx: *const WgCtx,
@@ -592,6 +638,10 @@ pub unsafe extern "C" fn wg_ctx_analytics_json_page(
 }
 
 /// Write Prometheus exposition text for TCP analytics into `buf`.
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer; `buf` must be NULL or point to
+/// at least `buf_len` writable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wg_ctx_prometheus(
     ctx: *const WgCtx,

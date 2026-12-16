@@ -25,7 +25,7 @@ typedef struct wg_config {
     int under_load;                     /* non-zero enables cookie replies */
     const char *address;                /* optional TUN CIDR, e.g. "10.99.0.1/24" */
     uint16_t mtu;                       /* optional TUN MTU, 0 -> default 1420 when address set */
-    int redirect_gateway;               /* client: redirect IPv4 default route through TUN */
+    int redirect_gateway;               /* client: redirect IPv4 default route (and IPv6 when address6 is set) through TUN */
     int gateway;                        /* server: enable forwarding + NAT to egress interface */
     uint32_t workers;                   /* protocol worker shards, 0 -> default */
     const char *address6;               /* optional IPv6 TUN CIDR */
@@ -87,17 +87,22 @@ int wg_ctx_is_finished(const wg_ctx *ctx);
 /* Copy current statistics into *out. Returns 0 on success. */
 int wg_ctx_stats(const wg_ctx *ctx, wg_stats *out);
 
-/* Write the current TCP connection analytics snapshot as JSON into buf.
+/* Write the current analytics snapshot as JSON into buf.
  * JSON shape: {"tcp":{"opened":N,"closed":N,"active":N,"failed":N},
- *              "peers":[{"peer":0,"public_key":"...","tcp":{...}}]}
+ *   "total_peers":N,"offset":0,"limit":N,"peers":[
+ *   {"peer":0,"public_key":"...","tcp":{...},
+ *    "traffic":{"tx_packets":N,"tx_bytes":N,"rx_packets":N,
+ *               "rx_bytes":N,"handshakes":N}}]}
  * Returns 0 on success, -1 on error (NULL/small buffer). */
 int wg_ctx_analytics_json(const wg_ctx *ctx, char *buf, size_t buf_len);
 
-/* Write Prometheus metrics text for TCP analytics. Returns 0 or -1. */
+/* Write Prometheus exposition text (global TCP totals plus per-peer traffic,
+ * handshake and TCP metrics). Returns 0 or -1. */
 int wg_ctx_prometheus(const wg_ctx *ctx, char *buf, size_t buf_len);
 
-/* Paginated analytics JSON. offset/limit select a range of peers; peer_filter
- * selects a single peer by index when >= 0, or all peers when < 0. */
+/* Paginated analytics JSON (same shape as wg_ctx_analytics_json).
+ * offset/limit select a range of peers; peer_filter selects a single peer
+ * by index when >= 0, or all peers when < 0. */
 int wg_ctx_analytics_json_page(const wg_ctx *ctx, size_t offset, size_t limit,
                                int peer_filter, char *buf, size_t buf_len);
 
