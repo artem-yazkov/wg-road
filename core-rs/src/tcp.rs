@@ -60,7 +60,8 @@ struct Flow {
     last_ms: u64,
 }
 
-struct TcpPacket {
+#[derive(Clone, Debug)]
+pub struct TcpPacket {
     src: Endpoint,
     dst: Endpoint,
     syn: bool,
@@ -74,7 +75,7 @@ pub fn is_tcp_packet(packet: &[u8]) -> bool {
     parse_tcp(packet).is_some()
 }
 
-fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
+pub(crate) fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
     if packet.is_empty() {
         return None;
     }
@@ -132,7 +133,10 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
                             return None;
                         }
                         let frag = u16::from_be_bytes([packet[off + 2], packet[off + 3]]);
-                        if frag & 0xfff9 != 0 {
+                        // Only the first fragment (offset 0) carries the TCP
+                        // header. It is parseable even when the more-fragments
+                        // bit (M=1) is set; later fragments have no TCP header.
+                        if frag & 0xfff8 != 0 {
                             return None;
                         }
                         next = packet[off];
@@ -251,13 +255,13 @@ impl TcpTracker {
     }
 
     pub fn observe(&mut self, packet: &[u8], now_ms: u64) {
-        self.observe_with_limit(packet, now_ms, usize::MAX);
-    }
-
-    fn observe_with_limit(&mut self, packet: &[u8], now_ms: u64, global_remaining: usize) {
         let Some(pkt) = parse_tcp(packet) else {
             return;
         };
+        self.observe_parsed_with_limit(&pkt, now_ms, usize::MAX);
+    }
+
+    fn observe_parsed_with_limit(&mut self, pkt: &TcpPacket, now_ms: u64, global_remaining: usize) {
         let (a, b, src_is_a) = if pkt.src <= pkt.dst {
             (pkt.src, pkt.dst, true)
         } else {
@@ -444,18 +448,25 @@ impl Analytics {
     }
 
     pub fn observe(&mut self, peer: usize, packet: &[u8], now_ms: u64) {
-        if peer >= self.stats.len() || parse_tcp(packet).is_none() {
+        let Some(pkt) = parse_tcp(packet) else {
+            return;
+        };
+        self.observe_parsed(peer, &pkt, now_ms);
+    }
+
+    pub(crate) fn observe_parsed(&mut self, peer: usize, pkt: &TcpPacket, now_ms: u64) {
+        if peer >= self.stats.len() {
             return;
         }
         let (before, after, empty) = if let Some(tracker) = self.trackers.get_mut(&peer) {
             let before = tracker.stats();
-            tracker.observe(packet, now_ms);
+            tracker.observe_parsed_with_limit(pkt, now_ms, usize::MAX);
             let after = tracker.stats();
             (before, after, tracker.active_flows() == 0)
         } else {
             let mut tracker = TcpTracker::new();
             let before = tracker.stats();
-            tracker.observe(packet, now_ms);
+            tracker.observe_parsed_with_limit(pkt, now_ms, usize::MAX);
             let after = tracker.stats();
             let empty = tracker.active_flows() == 0;
             if !empty {
@@ -591,15 +602,19 @@ impl AnalyticsShard {
     }
 
     pub fn observe(&mut self, peer: usize, packet: &[u8], now_ms: u64) {
-        if parse_tcp(packet).is_none() {
+        let Some(pkt) = parse_tcp(packet) else {
             return;
-        }
+        };
+        self.observe_parsed(peer, &pkt, now_ms);
+    }
+
+    pub(crate) fn observe_parsed(&mut self, peer: usize, pkt: &TcpPacket, now_ms: u64) {
         let global_remaining = self.max_flows.saturating_sub(self.total_flows);
         let (before, after, empty, flow_delta) = if let Some(tracker) = self.trackers.get_mut(&peer)
         {
             let before_flows = tracker.active_flows();
             let before = tracker.stats();
-            tracker.observe_with_limit(packet, now_ms, global_remaining);
+            tracker.observe_parsed_with_limit(pkt, now_ms, global_remaining);
             let after = tracker.stats();
             let after_flows = tracker.active_flows();
             (
@@ -611,7 +626,7 @@ impl AnalyticsShard {
         } else {
             let mut tracker = TcpTracker::new();
             let before = tracker.stats();
-            tracker.observe_with_limit(packet, now_ms, global_remaining);
+            tracker.observe_parsed_with_limit(pkt, now_ms, global_remaining);
             let after = tracker.stats();
             let empty = tracker.active_flows() == 0;
             let flows = tracker.active_flows();
@@ -1092,6 +1107,50 @@ mod tests {
         );
         assert_eq!(t.active_flows(), 1);
         assert_eq!(t.stats().failed, 1 + 48 + 1);
+    }
+
+    #[test]
+    fn ipv6_first_fragments_are_observed_and_later_fragments_ignored() {
+        let mut shard = AnalyticsShard::new();
+        let src: Ipv6Addr = "fd00::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00::2".parse().unwrap();
+        let build = |frag_flags: u16| -> Vec<u8> {
+            let base = tcp_ipv6(src, dst, 43000, 443, SYN);
+            let tcp = &base[40..];
+            let mut p = base[..40].to_vec();
+            p[6] = 44; // Fragment header
+            p.extend_from_slice(&[6, 0]);
+            p.extend_from_slice(&frag_flags.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, 1]);
+            p.extend_from_slice(tcp);
+            let plen = (p.len() - 40) as u16;
+            p[4..6].copy_from_slice(&plen.to_be_bytes());
+            p
+        };
+        // Atomic fragment (offset=0, M=0) is traversed normally.
+        shard.observe(1, &build(0), 0);
+        // First fragment of a fragmented datagram (offset=0, M=1) still
+        // contains the TCP header and must be observed.
+        shard.observe(2, &build(0x0001), 0);
+        // Non-first fragments (offset != 0) have no TCP header and are ignored.
+        shard.observe(3, &build(0x0009), 0); // offset=1, M=1
+        shard.observe(4, &build(0x0008), 0); // offset=1, M=0
+        let observed: Vec<usize> = {
+            let mut keys: Vec<usize> = shard.trackers.keys().copied().collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(observed, vec![1, 2]);
+        // A first fragment too short to contain a TCP header is ignored safely.
+        let mut short = build(0x0001);
+        short.truncate(40 + 8 + 8);
+        let plen = (short.len() - 40) as u16;
+        short[4..6].copy_from_slice(&plen.to_be_bytes());
+        shard.observe(5, &short, 0);
+        assert!(!shard.trackers.contains_key(&5));
+        // Parsed observation avoids re-parsing and preserves counters.
+        shard.observe_parsed(1, &parse_tcp(&build(0)).unwrap(), 1);
+        assert_eq!(shard.total_flows, 2);
     }
 
     #[test]
