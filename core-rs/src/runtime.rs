@@ -1,6 +1,8 @@
 //! Linux userspace runtime: TUN device + UDP socket + protocol engine event loop.
 
+mod handshake;
 mod io;
+mod log;
 mod network;
 mod uapi;
 mod workers;
@@ -12,7 +14,9 @@ use crate::crypto::Key32;
 use crate::ipnet::AllowedIp;
 use crate::tcp::{Analytics, AnalyticsShard, AnalyticsSnapshot};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone)]
 pub struct RuntimePeer {
@@ -21,6 +25,14 @@ pub struct RuntimePeer {
     pub endpoint: Option<SocketAddr>,
     pub allowed_ips: Vec<AllowedIp>,
     pub persistent_keepalive_secs: Option<u16>,
+}
+
+impl Drop for RuntimePeer {
+    fn drop(&mut self) {
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +63,12 @@ pub struct RuntimeConfig {
     pub uapi_path: Option<String>,
 }
 
+impl Drop for RuntimeConfig {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
+}
+
 pub fn default_workers() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -58,10 +76,13 @@ pub fn default_workers() -> usize {
         .clamp(1, 8)
 }
 
+type RuntimeCounters = Arc<Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>>;
+
 #[derive(Clone)]
 pub struct AnalyticsHandle {
     registry: Arc<RwLock<Vec<Option<String>>>>,
     shards: Arc<Vec<Arc<Mutex<AnalyticsShard>>>>,
+    runtime_counters: RuntimeCounters,
 }
 
 impl AnalyticsHandle {
@@ -73,6 +94,7 @@ impl AnalyticsHandle {
         Self {
             registry: Arc::new(RwLock::new(peer_keys.into_iter().map(Some).collect())),
             shards: Arc::new(shards),
+            runtime_counters: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -81,6 +103,7 @@ impl AnalyticsHandle {
         Self {
             registry: Arc::new(RwLock::new(keys.into_iter().map(Some).collect())),
             shards: Arc::new(vec![Arc::new(Mutex::new(shard))]),
+            runtime_counters: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -94,6 +117,12 @@ impl AnalyticsHandle {
 
     fn shard_for(&self, peer: usize) -> &Arc<Mutex<AnalyticsShard>> {
         &self.shards[peer % self.shard_count()]
+    }
+
+    pub fn bind_runtime_counters(&self, queue_drops: Arc<AtomicU64>, cookies_sent: Arc<AtomicU64>) {
+        if let Ok(mut c) = self.runtime_counters.lock() {
+            *c = Some((queue_drops, cookies_sent));
+        }
     }
 
     pub fn tick(&self, now_ms: u64) {
@@ -215,7 +244,16 @@ impl AnalyticsHandle {
 
     pub fn prometheus(&self) -> String {
         let snap = self.snapshot();
-        crate::tcp::prometheus_metrics(&snap.tcp, snap.peers.len(), &snap.peers)
+        let mut out = crate::tcp::prometheus_metrics(&snap.tcp, snap.peers.len(), &snap.peers);
+        let counters = self.runtime_counters.lock().ok().and_then(|c| c.clone());
+        if let Some((drops, cookies)) = counters {
+            out.push_str(&format!(
+                "# HELP wg_packets_dropped_total Packets dropped due to queue overflow or errors\n# TYPE wg_packets_dropped_total counter\nwg_packets_dropped_total {}\n# HELP wg_cookies_sent_total Cookie replies sent\n# TYPE wg_cookies_sent_total counter\nwg_cookies_sent_total {}\n",
+                drops.load(Ordering::Relaxed),
+                cookies.load(Ordering::Relaxed)
+            ));
+        }
+        out
     }
 
     pub fn add_peer_key(&self, key: String) {

@@ -74,15 +74,18 @@ fn open_tun_with_flags(name: &str, flags: libc::c_short) -> Result<TunDevice, St
 }
 
 pub(super) fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
-    let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
-    if n < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::Interrupted {
-            return Ok(false);
+    loop {
+        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(false),
+                _ => return Err(err),
+            }
         }
-        return Err(err);
+        return Ok(n as usize == data.len());
     }
-    Ok(n as usize == data.len())
 }
 
 pub(super) fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -203,12 +206,12 @@ fn libc_to_sockaddr(storage: &libc::sockaddr_storage, len: libc::socklen_t) -> O
     }
 }
 
-pub(super) fn recv_batch(udp: &UdpSocket, batch: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+pub(super) fn recv_batch_with(udp: &UdpSocket, bufs: &mut [Vec<u8>]) -> Vec<(SocketAddr, Vec<u8>)> {
     let mut out = Vec::new();
+    let batch = bufs.len();
     if batch == 0 {
         return out;
     }
-    let mut bufs: Vec<Vec<u8>> = (0..batch).map(|_| vec![0u8; 65535]).collect();
     let mut addrs: Vec<libc::sockaddr_storage> =
         (0..batch).map(|_| unsafe { std::mem::zeroed() }).collect();
     let mut iovs: Vec<libc::iovec> = bufs
@@ -250,6 +253,12 @@ pub(super) fn recv_batch(udp: &UdpSocket, batch: usize) -> Vec<(SocketAddr, Vec<
     out
 }
 
+#[cfg(test)]
+pub(super) fn recv_batch(udp: &UdpSocket, batch: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+    let mut bufs: Vec<Vec<u8>> = (0..batch).map(|_| vec![0u8; 65535]).collect();
+    recv_batch_with(udp, &mut bufs)
+}
+
 pub(super) fn send_batch(fd: RawFd, batch: &[(SocketAddr, Vec<u8>)]) -> usize {
     if batch.is_empty() {
         return 0;
@@ -278,11 +287,20 @@ pub(super) fn send_batch(fd: RawFd, batch: &[(SocketAddr, Vec<u8>)]) -> usize {
             m
         })
         .collect();
-    let sent = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), batch.len() as u32, 0) };
+    let sent = loop {
+        let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), batch.len() as u32, 0) };
+        if r < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+        }
+        break r;
+    };
     if sent < 0 {
-        batch.len()
+        0
     } else {
-        batch.len().saturating_sub(sent as usize)
+        (sent as usize).min(batch.len())
     }
 }
 
