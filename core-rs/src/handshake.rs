@@ -156,7 +156,7 @@ pub fn create_initiation(
     hbuf.extend_from_slice(&encrypted_timestamp);
     h = hash(&hbuf);
 
-    let mut msg = HandshakeInit {
+    let msg = HandshakeInit {
         sender_index,
         ephemeral: ephemeral_public,
         encrypted_static: encrypted_static.try_into().unwrap(),
@@ -173,8 +173,6 @@ pub fn create_initiation(
         None => [0u8; 16],
     };
     full.extend_from_slice(&m2);
-    msg.mac1 = m1;
-    msg.mac2 = m2;
 
     let state = InitiatorState {
         chaining_key,
@@ -390,6 +388,28 @@ pub fn process_response(
     })
 }
 
+/// Fallible cookie reply builder (used by the runtime to avoid panics on RNG
+/// or AEAD failure).
+pub fn try_create_cookie_reply(
+    local_public: &Key32,
+    receiver_index: u32,
+    last_mac1: &[u8; 16],
+    cookie: &[u8; 16],
+) -> Result<CookieReply, HandshakeError> {
+    let mut nonce = [0u8; 24];
+    getrandom::getrandom(&mut nonce).map_err(|_| HandshakeError::InvalidKey)?;
+    let key = cookie_key(local_public);
+    let encrypted =
+        xaead_encrypt(&key, &nonce, cookie, last_mac1).map_err(|_| HandshakeError::Decrypt)?;
+    let mut encrypted_cookie = [0u8; 32];
+    encrypted_cookie.copy_from_slice(&encrypted);
+    Ok(CookieReply {
+        receiver_index,
+        nonce,
+        encrypted_cookie,
+    })
+}
+
 /// Build a cookie reply for the received handshake message whose MAC1 is `last_mac1`.
 pub fn create_cookie_reply(
     local_public: &Key32,
@@ -397,17 +417,8 @@ pub fn create_cookie_reply(
     last_mac1: &[u8; 16],
     cookie: &[u8; 16],
 ) -> CookieReply {
-    let mut nonce = [0u8; 24];
-    crate::crypto::random_bytes(&mut nonce);
-    let key = cookie_key(local_public);
-    let encrypted = xaead_encrypt(&key, &nonce, cookie, last_mac1).expect("cookie encryption");
-    let mut encrypted_cookie = [0u8; 32];
-    encrypted_cookie.copy_from_slice(&encrypted);
-    CookieReply {
-        receiver_index,
-        nonce,
-        encrypted_cookie,
-    }
+    try_create_cookie_reply(local_public, receiver_index, last_mac1, cookie)
+        .expect("cookie encryption")
 }
 
 /// Decrypt a cookie reply sent by a peer. `last_mac1` is MAC1 of the message we sent.

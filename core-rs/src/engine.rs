@@ -178,7 +178,7 @@ fn random_u32() -> u32 {
     u32::from_le_bytes(b)
 }
 
-fn cookie_for_secret(secret: &Key32, ip: IpAddr) -> [u8; 16] {
+pub(crate) fn cookie_for_secret(secret: &Key32, ip: IpAddr) -> [u8; 16] {
     match ip {
         IpAddr::V4(v4) => mac(secret, &v4.octets()),
         IpAddr::V6(v6) => mac(secret, &v6.octets()),
@@ -872,9 +872,10 @@ impl Engine {
         self.complete_initiation(now_ms, src, rstate, out)
     }
 
-    /// Handle a handshake initiation whose expensive Noise preprocessing
-    /// (`process_initiation`) was performed by a worker thread on the same
-    /// local static key. Still validates MAC1/cookies and per-peer replay state.
+    /// Handle a handshake initiation whose MAC1/cookie checks and expensive
+    /// Noise preprocessing (`process_initiation`) were already performed by the
+    /// caller (see the runtime's `HandshakeGate`). Only per-peer replay state
+    /// and session creation remain here.
     pub fn handle_prepared_initiation(
         &mut self,
         now_ms: u64,
@@ -883,32 +884,7 @@ impl Engine {
         rstate: crate::handshake::ResponderState,
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
-        let msg = HandshakeInit::parse(data).ok_or(EngineError::InvalidMessage)?;
-        if !verify_mac1(&self.local_public, data, MAC1_OFFSET_INIT) {
-            return Err(EngineError::InvalidMac1);
-        }
-        if self.effective_under_load(src, now_ms) {
-            self.rotate_cookie_secret(now_ms);
-            let (cur, prev) = self.cookie_values(src);
-            let valid = verify_mac2(&cur, data, MAC2_OFFSET_INIT)
-                || verify_mac2(&prev, data, MAC2_OFFSET_INIT);
-            if !valid {
-                let mut last_mac1 = [0u8; 16];
-                last_mac1.copy_from_slice(&data[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16]);
-                let reply =
-                    create_cookie_reply(&self.local_public, msg.sender_index, &last_mac1, &cur);
-                self.stats.cookies_sent += 1;
-                out.push(Action::SendDatagram {
-                    peer: None,
-                    dest: src,
-                    data: reply.encode(),
-                });
-                return Ok(());
-            }
-        }
-        if !verify_mac1(&self.local_public, data, MAC1_OFFSET_INIT) {
-            return Err(EngineError::InvalidMac1);
-        }
+        HandshakeInit::parse(data).ok_or(EngineError::InvalidMessage)?;
         self.complete_initiation(now_ms, src, rstate, out)
     }
 
