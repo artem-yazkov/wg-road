@@ -140,10 +140,19 @@ pub extern "C" fn wg_last_error() -> *const c_char {
 /// (or NULL, in which case the corresponding output is skipped).
 #[no_mangle]
 pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mut c_char) {
-    let private = crate::generate_private_key();
-    let public = crate::public_key(&private);
-    write_c_string(priv_b64, &encode_key_base64(&private));
-    write_c_string(pub_b64, &encode_key_base64(&public));
+    clear_last_error();
+    match crate::generate_private_key() {
+        Ok(private) => {
+            let public = crate::public_key(&private);
+            write_c_string(priv_b64, &encode_key_base64(&private));
+            write_c_string(pub_b64, &encode_key_base64(&public));
+        }
+        Err(e) => {
+            set_last_error(e);
+            write_c_string(priv_b64, "");
+            write_c_string(pub_b64, "");
+        }
+    }
 }
 
 /// Derive a base64 public key from a base64 private key.
@@ -463,6 +472,26 @@ pub unsafe extern "C" fn wg_ctx_is_finished(ctx: *const WgCtx) -> c_int {
             None => 0,
         },
         Err(_) => 1,
+    }
+}
+
+/// Return 1 if this context attached as a secondary TUN-queue helper to a
+/// live primary instance on the same TUN, 0 otherwise.
+///
+/// # Safety
+/// `ctx` must be NULL or a live context pointer.
+#[no_mangle]
+pub unsafe extern "C" fn wg_ctx_is_secondary(ctx: *const WgCtx) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let ctx = &*ctx;
+    match ctx.inner.lock() {
+        Ok(inner) => match &inner.runtime {
+            Some(rt) => i32::from(rt.is_secondary()),
+            None => 0,
+        },
+        Err(_) => 0,
     }
 }
 

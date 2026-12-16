@@ -57,7 +57,8 @@ const char *wg_version(void);
 const char *wg_last_error(void);
 
 /* Generate a Curve25519 keypair as base64 strings.
- * Both buffers must be at least 45 bytes long. */
+ * Both buffers must be at least 45 bytes long. On OS RNG failure the buffers
+ * are set to empty strings and wg_last_error() describes the error. */
 void wg_generate_keypair(char *priv_b64, char *pub_b64);
 
 /* Derive base64 public key from base64 private key. pub_b64 needs >= 45 bytes.
@@ -83,6 +84,10 @@ int wg_ctx_stop(wg_ctx *ctx);
 
 /* Returns 1 if the runtime thread has finished, 0 if still running or not started. */
 int wg_ctx_is_finished(const wg_ctx *ctx);
+
+/* Returns 1 if this context is a secondary TUN-queue helper attached to a live
+ * primary instance on the same TUN (skips UDP/UAPI/network changes), else 0. */
+int wg_ctx_is_secondary(const wg_ctx *ctx);
 
 /* Copy current statistics into *out. Returns 0 on success. */
 int wg_ctx_stats(const wg_ctx *ctx, wg_stats *out);
