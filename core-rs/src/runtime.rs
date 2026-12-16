@@ -38,7 +38,8 @@ pub struct RuntimeConfig {
     pub mtu: Option<u16>,
     /// Optional DNS resolver written to /etc/resolv.conf while the client runs.
     pub dns: Option<IpAddr>,
-    /// Client mode: redirect the IPv4/IPv6 default routes through the tunnel.
+    /// Client mode: redirect the IPv4 default route (and IPv6 when `address6`
+    /// is set) through the tunnel.
     pub redirect_gateway: bool,
     /// Server mode: enable forwarding and NAT from the tunnel to the egress interface.
     pub gateway: bool,
