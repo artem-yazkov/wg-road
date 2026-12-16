@@ -11,11 +11,14 @@ installed by the `.deb`/`.rpm` packages):
 ```sh
 sudo install -m 0644 harness/packaging/wg-road-client@.service /etc/systemd/system/
 sudo install -m 0600 client.conf /etc/wg-road/client.conf
+# optional, preferred over --rest-token in argv:
+sudo install -m 0600 rest.token /etc/wg-road/rest.token
 sudo systemctl daemon-reload
 sudo systemctl enable --now wg-road-client@client
 ```
 
-`ExecStart` uses `--config`; the runtime sets up routes/NAT/DNS and restores
+Config files and REST token files must be mode `0600` (group/other access is
+rejected). `ExecStart` uses `--config`; the runtime sets up routes/NAT/DNS and restores
 them on `SIGTERM`. `Restart=on-failure` keeps the service alive after crashes;
 stale network state left by `SIGKILL` (routes, DNS mode/backup, forwarding
 sysctls and NAT tables) is reconciled via `/run/wg-rs-net-state-<tun>` on the

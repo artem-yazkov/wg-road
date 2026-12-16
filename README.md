@@ -134,7 +134,8 @@ Server:
 ./build/wg-server-rust \
   --private-key SERVER_PRIVATE --peer-public-key CLIENT_PUBLIC \
   --listen 0.0.0.0:51820 --address 10.99.0.2/24 \
-  --allowed-ips 10.99.0.1/32 --gateway --rest 0.0.0.0:9090 --rest-token CHANGE_ME
+  --allowed-ips 10.99.0.1/32 --gateway --rest 127.0.0.1:9090 \
+  --rest-token-file /etc/wg-road/rest.token
 ```
 
 Client:
@@ -168,7 +169,7 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --persistent-keepalive SECONDS  0 disables
 --under-load                    enable cookie replies
 --auto-under-load               enable cookies above 100 handshakes/s (per-IP or global)
---workers N                     protocol shards (1..256, default CPUs clamped 1..8)
+--workers N                     protocol shards (1..64, default CPUs clamped 1..8)
 --address CIDR                  assign IPv4 address/MTU to TUN and bring it up
 --address6 CIDR                 assign IPv6 address to TUN
 --mtu N                         TUN MTU, >= 68 (default 1420 when address is set)
@@ -176,7 +177,9 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --gateway                       server: forwarding + NAT to egress interface
 --dns IP                        configure DNS while running; restore on exit
 --rest IP:PORT                  analytics/REST HTTP server (IPv4 or [IPv6]:PORT)
---rest-token TOKEN              required with --rest: Bearer/X-API-Key token (or WG_REST_TOKEN env)
+--rest-token-file PATH          read required REST token from a 0600 file (preferred)
+--rest-token TOKEN              required with --rest: Bearer/X-API-Key token (deprecated: visible in ps)
+                                (or WG_REST_TOKEN_FILE / WG_REST_TOKEN env)
 --uapi PATH                     WireGuard UAPI Unix socket path
 --config FILE                   multi-peer INI config
 --stats / --print-stats         print JSON stats to stderr on exit
@@ -185,8 +188,9 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 ```
 
 Config-file mode cannot be combined with other tunnel options; `--rest`,
-`--rest-token`, `--stats` and `--help` may accompany `--config`. The config file
-must contain `[Interface]` and one or more `[Peer]` sections.
+`--rest-token`, `--rest-token-file`, `--stats` and `--help` may accompany `--config`. The config file
+must contain `[Interface]` and one or more `[Peer]` sections and must not be
+accessible by group/other (`chmod 600`).
 
 ### Multi-peer config file
 
@@ -199,7 +203,7 @@ unknown sections/keys are rejected.
 - `Address`, `Address6`, `Dns`
 - `Tun`/`TunName`, `MTU` (>= 68)
 - `UnderLoad`, `AutoUnderLoad`, `Gateway`, `RedirectGateway`
-- `Rest`, `Uapi`, `Workers` (1..256)
+- `Rest`, `Uapi`, `Workers` (1..64)
 
 `[Peer]`:
 
@@ -216,8 +220,8 @@ PrivateKey = BASE64_SERVER_PRIVATE_KEY
 Listen = 0.0.0.0:51820
 Address = 10.99.0.2/24
 Gateway = true
-Rest = 0.0.0.0:9090
-## --rest-token / WG_REST_TOKEN is still required at runtime
+Rest = 127.0.0.1:9090
+## --rest-token-file / WG_REST_TOKEN is still required at runtime
 
 [Peer]
 PublicKey = BASE64_CLIENT_PUBLIC_KEY
@@ -272,7 +276,8 @@ engine state.
 
 `--rest IP:PORT` exposes:
 
-- `GET /health` → `{"status":"ok"}`
+- `GET /health` → `{"status":"ok"}` (liveness)
+- `GET /ready` → `{"status":"ready"}` (200) or 503 when stopping/panicked
 - `GET /analytics` (also `GET /metrics`) → paginated JSON
 - `GET /prometheus` → Prometheus text
 - other paths → 404; other methods → 405
@@ -295,11 +300,17 @@ engine state.
 }
 ```
 
-Authentication: when `--rest` is configured, a non-empty `--rest-token TOKEN` or `WG_REST_TOKEN` is mandatory; startup fails without it. Clients must send `Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`; unauthenticated requests receive 401.
+Authentication: when `--rest` is configured, a non-empty token from
+`--rest-token-file PATH` (0600 file), `WG_REST_TOKEN_FILE`, `WG_REST_TOKEN`, or
+`--rest-token TOKEN` is mandatory; startup fails without it. Prefer token files
+or environment variables because `--rest-token` is visible in process arguments.
+Clients must send `Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`;
+unauthenticated requests receive 401. The server speaks plain HTTP: bind it to
+loopback or put it behind a TLS reverse proxy.
 
 Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,failed}_total`,
 `wg_peers_total`, `wg_handshakes_total`, `wg_packets_dropped_total`,
-`wg_cookies_sent_total` and per-peer `wg_peer_tx_packets_total`,
+`wg_cookies_sent_total`, `wg_ready` (0/1) and per-peer `wg_peer_tx_packets_total`,
 `wg_peer_tx_bytes_total`, `wg_peer_rx_packets_total`,
 `wg_peer_rx_bytes_total`, `wg_peer_handshakes_total`,
 `wg_peer_tcp_opened_total`, `wg_peer_tcp_closed_total`, `wg_peer_tcp_active`
@@ -312,13 +323,18 @@ Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,fail
   `runtime_stop`, `handshake_completed`, `packets_dropped`, and UAPI
   `uapi_set_failed` / `uapi_get_failed` errors; final drop counts include
   bounded-queue and failed-send drops.
-- `/health` is the liveness endpoint; Prometheus exposes handshake/drop/cookie
-  counters in addition to TCP/traffic metrics. Logs are written to stderr for
-  systemd/journald or host logrotate.
+- `/health` is the liveness endpoint; `/ready` reports whether the runtime is
+  running with healthy workers. Prometheus exposes handshake/drop/cookie
+  counters plus `wg_ready` in addition to TCP/traffic metrics. Repeated
+  non-critical log events are rate-limited (`suppressed` counter on resume).
+  Logs are written to stderr for systemd/journald or host logrotate.
 - `--stats` prints aggregated JSON stats on exit to stderr.
-- `WG_REST_TOKEN` sets the REST token when `--rest-token` is omitted.
+- `WG_REST_TOKEN_FILE` / `WG_REST_TOKEN` set the REST token when CLI token
+  options are omitted; token/config files must not be group/other accessible
+  (`chmod 600`).
 - `WG_STATE_DIR` overrides the directory for persistent UAPI peer deltas
-  (default `/var/lib/wg-road`; file `<sanitized-tun>.peers`, mode 0600).
+  (default `/var/lib/wg-road`; directory must be mode 0700, file
+  `<encoded-tun>.peers` mode 0600).
 
 ## Architecture
 
@@ -418,7 +434,10 @@ provides:
 
 #### Sharding and IO
 
-- One or more worker shards (`--workers N`, 1..=256), each owning an `Engine`.
+- One or more worker shards (`--workers N`, 1..=64), each owning an `Engine`.
+- Worker threads are panic-supervised: a panic is logged, marks the runtime
+  not ready, stops the tunnel and makes shutdown return an error so the
+  supervisor restarts it.
 - Local session/handshake indices embed the shard ID in the high byte so
   transport/response/cookie datagrams route directly to the owning shard.
 - UDP sockets bound with `SO_REUSEADDR`/`SO_REUSEPORT` share the configured port
@@ -648,7 +667,10 @@ sudo systemctl enable --now wg-road-client@client
   with the host logrotate policy (e.g. daily, compress, keep 7). The daemon
   itself does not reopen log files; prefer journald or supervise stderr with
   a rotating logger.
-- Network state uses `/run/wg-rs-net-state-<tun>` (PID included), a global
+- Per-TUN runtime file names use an injective encoding (`[A-Za-z0-9]` kept,
+  every other byte as `_xx`) so names like `wg-0` and `wg_0` remain distinct.
+- Network state uses `/run/wg-rs-net-state-<tun>` (PID + process start time
+  included to detect PID reuse), a global
   `/run/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-tun-<tun>.lock`; the
   first live instance on a TUN becomes the primary, while additional processes
   with the same TUN (and same listen/network args) automatically become
@@ -935,6 +957,28 @@ Implemented and verified in this hardening pass:
   external security audit were not re-run in this pass; use `test-soak.sh`,
   `test-load-100k.sh`, `test-interop.sh`, `test-fuzz.sh` on the target runners.
 
+### Production hardening pass 2 verification 2026-12-16
+
+Implemented in this repository pass (code review + local tests):
+
+- injective per-TUN path encoding; config/token/state-dir permission checks;
+  `/proc` start-time PID-reuse protection; timeout+absolute-path network
+  commands and egress ifname validation; nft interpolation hardening;
+- REST token-file support (Rust/C), `/ready`, C MHD connection/memory/timeout
+  limits, Prometheus `wg_ready`, empty-token rejection defense-in-depth;
+- secret zeroization/Debug redaction across config, UAPI, persistence, FFI,
+  CLI options and worker copies;
+- panic supervision for shard/handshake/UDP/TUN/helper workers, workers cap 64,
+  engine-drop metric aggregation, readiness tracking, log rate limiting;
+- C API `wg_ctx_is_ready`, ABI/thread-safety documentation, expanded C
+  sanitizer checks, toolchain pin, supply-chain audit script/CI job, RPM
+  versioning.
+- Local verification in this pass: `cargo test --workspace` passed (all
+  workspace unit/integration/edge/property/cli tests, 9 new guard/security
+  tests included); C sanitizer script and privileged Docker suites were not
+  re-run in every environment in this pass — run `harness/scripts/test-unit.sh`
+  and the Docker matrices on the target runners.
+
 ### What to record for future runs
 
 For each release include:
@@ -1026,7 +1070,7 @@ For each release include:
   when the primary disconnects. Different TUN names remain fully independent
   stacked instances.
 - Config-file mode cannot be mixed with other tunnel options except `--rest`,
-  `--rest-token`, `--stats` and `--help`.
+  `--rest-token`, `--rest-token-file`, `--stats` and `--help`.
 - Kernel interop requires a host kernel with `CONFIG_WIREGUARD`; GitHub-hosted
   CI runners may skip it with an explicit warning.
 - Load/benchmark figures are host-dependent; see [Verification results](#verification-results) for dated

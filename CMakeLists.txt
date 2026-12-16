@@ -35,7 +35,7 @@ if(CARGO_EXECUTABLE)
   message(STATUS "Using Cargo: ${CARGO_EXECUTABLE}")
   add_custom_target(wg_road ALL
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${WG_ROAD_BUILD_DIR}"
-    COMMAND "${CARGO_EXECUTABLE}" build --release
+    COMMAND "${CARGO_EXECUTABLE}" build --release --locked
             --target-dir "${WG_ROAD_CARGO_TARGET_DIR}"
             -p core-rs -p cli-rs -p test-conformance
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
