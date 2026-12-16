@@ -28,3 +28,15 @@ name = "config_parse"
 path = "fuzz_targets/config_parse.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "handshake_fuzz"
+path = "fuzz_targets/handshake_fuzz.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "engine_datagram"
+path = "fuzz_targets/engine_datagram.rs"
+test = false
+doc = false
