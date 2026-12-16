@@ -223,6 +223,18 @@ impl AnalyticsHandle {
         }
     }
 
+    /// Install or replace the key for a peer slot, reusing removed IDs.
+    pub fn set_peer_key(&self, peer: usize, key: String) {
+        if let Ok(mut reg) = self.registry.write() {
+            if peer < reg.len() {
+                reg[peer] = Some(key);
+            } else {
+                reg.resize(peer, None);
+                reg.push(Some(key));
+            }
+        }
+    }
+
     pub fn remove_peer_key(&self, peer: usize) {
         let existed = self
             .registry

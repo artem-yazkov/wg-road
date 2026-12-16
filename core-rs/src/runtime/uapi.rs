@@ -7,6 +7,7 @@ use crate::ipnet::{AllowedIp, RouteTable};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -36,6 +37,7 @@ pub(super) struct DynamicState {
     pub(super) route_table: RouteTable,
     pub(super) peer_owner: HashMap<Key32, usize>,
     pub(super) peers: Vec<Option<PeerEntry>>,
+    pub(super) free_gids: Vec<usize>,
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -107,6 +109,7 @@ struct UapiPeerBuilder {
     remove: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct UapiContext {
     pub(super) state: Arc<RwLock<DynamicState>>,
     pub(super) shard_senders: Vec<SyncSender<ShardTask>>,
@@ -132,6 +135,7 @@ impl UapiContext {
                 for net in &e.allowed_ips {
                     st.route_table.remove(net, gid);
                 }
+                st.free_gids.push(gid);
             }
             (gid, entry)
         };
@@ -158,12 +162,18 @@ impl UapiContext {
             if st.peer_owner.contains_key(&pubkey) {
                 return Err("peer already exists".to_string());
             }
-            let gid = st.peers.len();
+            let gid = if let Some(gid) = st.free_gids.pop() {
+                gid
+            } else {
+                let gid = st.peers.len();
+                st.peers.push(None);
+                gid
+            };
             for net in &entry.allowed_ips {
                 st.route_table.insert(net, gid);
             }
             st.peer_owner.insert(pubkey, gid);
-            st.peers.push(Some(entry.clone()));
+            st.peers[gid] = Some(entry.clone());
             gid
         };
         if let Ok(mut m) = self.metrics.lock() {
@@ -177,7 +187,7 @@ impl UapiContext {
             });
         }
         self.analytics
-            .add_peer_key(crate::encode_key_base64(&entry.public_key));
+            .set_peer_key(global_id, crate::encode_key_base64(&entry.public_key));
         Ok(())
     }
 
@@ -236,15 +246,21 @@ impl UapiContext {
             }
             st.route_table = RouteTable::new();
             st.peer_owner.clear();
-            let base = st.peers.len();
+            st.free_gids.extend(old_ids.iter().copied());
             let mut new_entries = Vec::with_capacity(entries.len());
-            for (i, entry) in entries.into_iter().enumerate() {
-                let gid = base + i;
+            for entry in entries {
+                let gid = if let Some(gid) = st.free_gids.pop() {
+                    gid
+                } else {
+                    let gid = st.peers.len();
+                    st.peers.push(None);
+                    gid
+                };
                 for net in &entry.allowed_ips {
                     st.route_table.insert(net, gid);
                 }
                 st.peer_owner.insert(entry.public_key, gid);
-                st.peers.push(Some(entry.clone()));
+                st.peers[gid] = Some(entry.clone());
                 new_entries.push((gid, entry));
             }
             (old_ids, new_entries)
@@ -275,7 +291,7 @@ impl UapiContext {
                 });
             }
             self.analytics
-                .add_peer_key(crate::encode_key_base64(&entry.public_key));
+                .set_peer_key(gid, crate::encode_key_base64(&entry.public_key));
         }
         Ok(())
     }
@@ -357,7 +373,13 @@ impl UapiContext {
                         return Err("private_key cannot be changed at runtime".to_string());
                     }
                 }
-                "listen_port" | "fwmark" | "protocol_version" | "update_only" => {}
+                "listen_port" => {
+                    let port: u16 = value.parse().map_err(|_| "bad listen_port".to_string())?;
+                    if port != self.listen_port {
+                        return Err("listen_port cannot be changed at runtime".to_string());
+                    }
+                }
+                "fwmark" | "protocol_version" | "update_only" => {}
                 "replace_peers" => {
                     replace_peers = parse_uapi_bool(value);
                 }
@@ -500,8 +522,8 @@ impl UapiContext {
 }
 
 fn handle_uapi_conn(stream: &mut std::os::unix::net::UnixStream, ctx: &UapiContext) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(750)));
     let clone = match stream.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -571,21 +593,62 @@ pub(super) fn spawn_uapi(
         .set_nonblocking(true)
         .map_err(|e| format!("UAPI nonblocking: {e}"))?;
     let path_for_thread = path.clone();
+    let ctx = Arc::new(ctx);
     let handle = thread::spawn(move || {
-        loop {
-            if stop_uapi.load(Ordering::Relaxed) {
+        const MAX_UAPI_CONNS: usize = 16;
+        let mut handlers: Vec<JoinHandle<()>> = Vec::new();
+        let listener_fd = listener.as_raw_fd();
+        while !stop_uapi.load(Ordering::Relaxed) {
+            let mut pfd = libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 break;
             }
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    handle_uapi_conn(&mut stream, &ctx);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+            if ready == 0 {
+                continue;
             }
+            let mut i = 0;
+            while i < handlers.len() {
+                if handlers[i].is_finished() {
+                    let h = handlers.swap_remove(i);
+                    let _ = h.join();
+                } else {
+                    i += 1;
+                }
+            }
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if handlers.len() >= MAX_UAPI_CONNS {
+                            let _ = stream.write_all(b"errno=-1\n\n# too many UAPI clients\n\n");
+                            continue;
+                        }
+                        let ctx = ctx.clone();
+                        if let Ok(h) = thread::Builder::new()
+                            .name("wg-uapi-client".to_string())
+                            .spawn(move || {
+                                handle_uapi_conn(&mut stream, &ctx);
+                            })
+                        {
+                            handlers.push(h);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        for h in handlers {
+            let _ = h.join();
         }
         let _ = std::fs::remove_file(&path_for_thread);
     });
@@ -636,6 +699,7 @@ mod uapi_tests {
             route_table: RouteTable::new(),
             peer_owner: HashMap::new(),
             peers: Vec::new(),
+            free_gids: Vec::new(),
         }));
         let (tx, _rx) = mpsc::sync_channel(SHARD_TASK_QUEUE_CAPACITY);
         UapiContext {
@@ -651,6 +715,23 @@ mod uapi_tests {
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn uapi_listen_port_is_read_only() {
+        let ctx = test_uapi_context();
+        let out = ctx.handle_get().unwrap();
+        assert!(out.contains("listen_port=51820"));
+        ctx.handle_set(&lines(&["listen_port=51820"])).unwrap();
+        let err = ctx.handle_set(&lines(&["listen_port=51821"])).unwrap_err();
+        assert!(err.contains("listen_port"));
+        let same_key = hex_encode(&[7u8; 32]);
+        ctx.handle_set(&lines(&[&format!("private_key={same_key}")]))
+            .unwrap();
+        let other_key = hex_encode(&[8u8; 32]);
+        assert!(ctx
+            .handle_set(&lines(&[&format!("private_key={other_key}")]))
+            .is_err());
     }
 
     #[test]
@@ -725,6 +806,51 @@ mod uapi_tests {
         let st = ctx.state.read().unwrap();
         assert_eq!(st.peer_owner.len(), 1);
         assert_eq!(st.peers.iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn uapi_peer_churn_reuses_slots_and_bounds_state() {
+        let ctx = test_uapi_context();
+        for i in 1..=100u8 {
+            let pk = key_hex(i);
+            ctx.handle_set(&lines(&[
+                &format!("public_key={pk}"),
+                &format!("allowed_ip=10.0.0.{i}/32"),
+            ]))
+            .unwrap();
+            ctx.handle_set(&lines(&[&format!("public_key={pk}"), "remove=true"]))
+                .unwrap();
+        }
+        {
+            let st = ctx.state.read().unwrap();
+            assert_eq!(st.peers.len(), 1);
+            assert!(st.peer_owner.is_empty());
+            assert_eq!(st.free_gids.len(), 1);
+        }
+        assert_eq!(ctx.analytics.peer_count(), 0);
+        assert_eq!(ctx.metrics.lock().unwrap().len(), 0);
+
+        let pk1 = key_hex(11);
+        let pk2 = key_hex(22);
+        for i in 0..100u8 {
+            let (pk, ip) = if i % 2 == 0 {
+                (&pk1, "10.0.0.11/32")
+            } else {
+                (&pk2, "10.0.0.22/32")
+            };
+            ctx.handle_set(&lines(&[
+                "replace_peers=true",
+                &format!("public_key={pk}"),
+                &format!("allowed_ip={ip}"),
+            ]))
+            .unwrap();
+        }
+        let st = ctx.state.read().unwrap();
+        assert_eq!(st.peers.len(), 1);
+        assert_eq!(st.peer_owner.len(), 1);
+        assert_eq!(st.peers.iter().flatten().count(), 1);
+        assert_eq!(ctx.analytics.peer_count(), 1);
+        assert_eq!(ctx.metrics.lock().unwrap().len(), 1);
     }
 
     #[test]

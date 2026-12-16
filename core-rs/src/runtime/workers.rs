@@ -1,4 +1,4 @@
-//! Runtime workers: shards, handshake pool, reader threads and event loop.
+//! Runtime workers: shards, handshake pool, gate, reader threads and event loop.
 
 use super::io::{
     bind_udp_reuseport, open_tun_extra_queue, open_tun_multi, recv_batch, send_batch, write_tun,
@@ -8,14 +8,15 @@ use super::network::NetworkGuard;
 use super::uapi::{spawn_uapi, DynamicState, PeerEntry, ShardTask, UapiContext, UapiPeerMetrics};
 use super::{AnalyticsHandle, RuntimeConfig, RuntimePeer};
 use crate::constants::*;
-use crate::crypto::Key32;
-use crate::engine::{ip_destination, Action, Engine, PeerConfig, Stats};
-use crate::handshake::process_initiation;
+use crate::crypto::{random_key, Key32};
+use crate::engine::{cookie_for_secret, ip_destination, Action, Engine, PeerConfig, Stats};
+use crate::handshake::{process_initiation, try_create_cookie_reply, verify_mac1, verify_mac2};
 use crate::ipnet::RouteTable;
+use crate::messages::{HandshakeInit, MAC1_OFFSET_INIT, MAC2_OFFSET_INIT};
 use crate::tcp::{AnalyticsShard, AnalyticsSnapshot};
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -79,35 +80,134 @@ fn tun_reader_loop(
         }
         loop {
             let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let pkt = &buf[..n as usize];
-                if let Some(dst) = ip_destination(pkt) {
-                    let global_peer = dynamic_state
-                        .read()
-                        .ok()
-                        .and_then(|st| st.route_table.lookup(dst));
-                    if let Some(global_peer) = global_peer {
-                        let shard = global_peer % workers;
-                        if shard_senders[shard]
-                            .try_send(ShardTask::Tun {
-                                packet: pkt.to_vec(),
-                            })
-                            .is_err()
-                        {
-                            queue_drops.fetch_add(1, Ordering::Relaxed);
+            match n {
+                1.. => {
+                    let pkt = &buf[..n as usize];
+                    if let Some(dst) = ip_destination(pkt) {
+                        let global_peer = dynamic_state
+                            .read()
+                            .ok()
+                            .and_then(|st| st.route_table.lookup(dst));
+                        if let Some(global_peer) = global_peer {
+                            let shard = global_peer % workers;
+                            if shard_senders[shard]
+                                .try_send(ShardTask::Tun {
+                                    packet: pkt.to_vec(),
+                                })
+                                .is_err()
+                            {
+                                queue_drops.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
-            } else if n == 0 {
-                break;
-            } else {
-                let err = io::Error::last_os_error();
-                match err.kind() {
-                    io::ErrorKind::WouldBlock => break,
-                    io::ErrorKind::Interrupted => continue,
-                    _ => break,
+                0 => break,
+                _ => {
+                    let err = io::Error::last_os_error();
+                    match err.kind() {
+                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::Interrupted => continue,
+                        _ => break,
+                    }
                 }
             }
+        }
+    }
+}
+
+struct CookieGateState {
+    secret: Key32,
+    prev_secret: Key32,
+    rotated_ms: u64,
+    handshake_rates: HashMap<IpAddr, (u64, u32)>,
+}
+
+/// Lightweight interface-wide gate that checks MAC1 and, when under load,
+/// MAC2/cookies before any expensive Noise DH/AEAD work is scheduled. This
+/// keeps DoS mitigation effective across all shards in the runtime.
+struct HandshakeGate {
+    local_public: Key32,
+    under_load: bool,
+    auto_under_load: bool,
+    state: Mutex<CookieGateState>,
+}
+
+enum GateDecision {
+    Pass,
+    CookieReply {
+        sender_index: u32,
+        mac1: [u8; 16],
+        cookie: [u8; 16],
+    },
+    Drop,
+}
+
+impl HandshakeGate {
+    fn new(local_public: Key32, under_load: bool, auto_under_load: bool, now_ms: u64) -> Self {
+        Self {
+            local_public,
+            under_load,
+            auto_under_load,
+            state: Mutex::new(CookieGateState {
+                secret: random_key(),
+                prev_secret: random_key(),
+                rotated_ms: now_ms,
+                handshake_rates: HashMap::new(),
+            }),
+        }
+    }
+
+    fn precheck(&self, now_ms: u64, src: SocketAddr, data: &[u8]) -> GateDecision {
+        let Some(msg) = HandshakeInit::parse(data) else {
+            return GateDecision::Drop;
+        };
+        if !verify_mac1(&self.local_public, data, MAC1_OFFSET_INIT) {
+            return GateDecision::Drop;
+        }
+        let secrets = {
+            let mut st = match self.state.lock() {
+                Ok(st) => st,
+                Err(_) => return GateDecision::Drop,
+            };
+            if now_ms.saturating_sub(st.rotated_ms) >= COOKIE_EXPIRATION_MS {
+                st.prev_secret = st.secret;
+                st.secret = random_key();
+                st.rotated_ms = now_ms;
+            }
+            let mut under_load = self.under_load;
+            if self.auto_under_load {
+                if st.handshake_rates.len() > 4096 {
+                    st.handshake_rates
+                        .retain(|_, (window, _)| now_ms.saturating_sub(*window) < 1000);
+                }
+                let entry = st.handshake_rates.entry(src.ip()).or_insert((now_ms, 0));
+                if now_ms.saturating_sub(entry.0) >= 1000 {
+                    *entry = (now_ms, 0);
+                }
+                entry.1 = entry.1.saturating_add(1);
+                under_load |= entry.1 > 100;
+            }
+            if !under_load {
+                None
+            } else {
+                Some((
+                    cookie_for_secret(&st.secret, src.ip()),
+                    cookie_for_secret(&st.prev_secret, src.ip()),
+                ))
+            }
+        };
+        let Some((cur, prev)) = secrets else {
+            return GateDecision::Pass;
+        };
+        if verify_mac2(&cur, data, MAC2_OFFSET_INIT) || verify_mac2(&prev, data, MAC2_OFFSET_INIT) {
+            return GateDecision::Pass;
+        }
+        let mut mac1 = [0u8; 16];
+        mac1.copy_from_slice(&data[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16]);
+        GateDecision::CookieReply {
+            sender_index: msg.sender_index,
+            mac1,
+            cookie: cur,
         }
     }
 }
@@ -127,13 +227,13 @@ fn shard_worker(
     mut local_to_global: Vec<usize>,
     rx: mpsc::Receiver<ShardTask>,
     shared: WorkerShared,
+    start: Instant,
 ) {
     let mut global_to_local: HashMap<usize, usize> = local_to_global
         .iter()
         .enumerate()
         .map(|(local, &global)| (global, local))
         .collect();
-    let start = Instant::now();
     let start_wall_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -155,7 +255,7 @@ fn shard_worker(
     loop {
         let now_for_timeout = start.elapsed().as_millis() as u64;
         let timeout = match engine.next_deadline_ms() {
-            Some(due) if due > now_for_timeout => (due - now_for_timeout).min(100) as u64,
+            Some(due) if due > now_for_timeout => (due - now_for_timeout).min(100),
             Some(_) => 1,
             None => 100,
         };
@@ -191,10 +291,10 @@ fn shard_worker(
                     persistent_keepalive_secs: peer.persistent_keepalive_secs,
                 });
                 if let Ok(local_idx) = res {
-                    if local_idx == local_to_global.len() {
-                        local_to_global.push(global_id);
-                    } else if local_idx < local_to_global.len() {
-                        local_to_global[local_idx] = global_id;
+                    match local_idx.cmp(&local_to_global.len()) {
+                        std::cmp::Ordering::Equal => local_to_global.push(global_id),
+                        std::cmp::Ordering::Less => local_to_global[local_idx] = global_id,
+                        std::cmp::Ordering::Greater => {}
                     }
                     global_to_local.insert(global_id, local_idx);
                 }
@@ -320,14 +420,21 @@ fn shard_worker(
     publish_stats(&engine, shard_id);
 }
 
+type HandshakeQueueRx = Arc<Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>>;
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_handshake_worker(
     local_private: Key32,
     local_public: Key32,
     dynamic_state: Arc<RwLock<DynamicState>>,
     senders: Vec<SyncSender<ShardTask>>,
     workers: usize,
-    queue_rx: Arc<Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>>,
+    queue_rx: HandshakeQueueRx,
     queue_drops: Arc<AtomicU64>,
+    gate: Arc<HandshakeGate>,
+    udp: Arc<UdpSocket>,
+    gate_cookies_sent: Arc<AtomicU64>,
+    start: Instant,
 ) -> JoinHandle<()> {
     thread::spawn(move || loop {
         let task = {
@@ -340,19 +447,42 @@ fn spawn_handshake_worker(
         let Ok((src, data)) = task else {
             break;
         };
-        if let Ok(rstate) = process_initiation(&local_private, &local_public, &data) {
-            let shard = dynamic_state
-                .read()
-                .ok()
-                .and_then(|st| st.peer_owner.get(&rstate.initiator_static).copied())
-                .map(|gid| gid % workers);
-            if let Some(shard) = shard {
-                if let Some(tx) = senders.get(shard) {
-                    if tx
-                        .try_send(ShardTask::PreparedInit { src, data, rstate })
-                        .is_err()
-                    {
+        let now_ms = start.elapsed().as_millis() as u64;
+        match gate.precheck(now_ms, src, &data) {
+            GateDecision::Drop => {}
+            GateDecision::CookieReply {
+                sender_index,
+                mac1,
+                cookie,
+            } => match try_create_cookie_reply(&local_public, sender_index, &mac1, &cookie) {
+                Ok(reply) => match udp.send_to(&reply.encode(), src) {
+                    Ok(_) => {
+                        gate_cookies_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
                         queue_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                Err(_) => {
+                    queue_drops.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            GateDecision::Pass => {
+                if let Ok(rstate) = process_initiation(&local_private, &local_public, &data) {
+                    let shard = dynamic_state
+                        .read()
+                        .ok()
+                        .and_then(|st| st.peer_owner.get(&rstate.initiator_static).copied())
+                        .map(|gid| gid % workers);
+                    if let Some(shard) = shard {
+                        if let Some(tx) = senders.get(shard) {
+                            if tx
+                                .try_send(ShardTask::PreparedInit { src, data, rstate })
+                                .is_err()
+                            {
+                                queue_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -480,7 +610,8 @@ fn event_loop(
     stats_shared: Arc<Mutex<Vec<Stats>>>,
     analytics: AnalyticsHandle,
     queue_drops: Arc<AtomicU64>,
-    ready: mpsc::Sender<Result<(), String>>,
+    gate_cookies_sent: Arc<AtomicU64>,
+    ready: mpsc::Sender<Result<SocketAddr, String>>,
 ) -> Result<Stats, String> {
     let analytics_shards = analytics.shard_handles();
     let workers = config.workers.clamp(1, 256);
@@ -493,6 +624,7 @@ fn event_loop(
         route_table: RouteTable::new(),
         peer_owner: HashMap::with_capacity(config.peers.len()),
         peers: Vec::with_capacity(config.peers.len()),
+        free_gids: Vec::new(),
     };
     let mut shard_peers: Vec<Vec<RuntimePeer>> = (0..workers).map(|_| Vec::new()).collect();
     let mut shard_global_ids: Vec<Vec<usize>> = (0..workers).map(|_| Vec::new()).collect();
@@ -514,7 +646,8 @@ fn event_loop(
     }
     let dynamic_state = Arc::new(RwLock::new(dyn_state));
 
-    let setup = (|| -> Result<(Vec<Arc<UdpSocket>>, Vec<TunDevice>, NetworkGuard), String> {
+    type SetupResult = Result<(Vec<Arc<UdpSocket>>, Vec<TunDevice>, NetworkGuard), String>;
+    let setup = (|| -> SetupResult {
         let first_udp = bind_udp_reuseport(config.listen)
             .map_err(|e| format!("bind UDP {}: {e}", config.listen))?;
         let local_port = first_udp
@@ -548,6 +681,10 @@ fn event_loop(
             return Err(e);
         }
     };
+    let local_listen = udps
+        .first()
+        .and_then(|s| s.local_addr().ok())
+        .unwrap_or(config.listen);
     let tun_fd = tuns[0].fd;
     let send_udp_socket = udps[0].clone();
 
@@ -584,7 +721,7 @@ fn event_loop(
         let mapping = shard_global_ids[shard].clone();
         let handle = match thread::Builder::new()
             .name(format!("wg-shard-{shard}"))
-            .spawn(move || shard_worker(shard, engine, mapping, rx, shared))
+            .spawn(move || shard_worker(shard, engine, mapping, rx, shared, start))
         {
             Ok(h) => h,
             Err(e) => {
@@ -597,6 +734,12 @@ fn event_loop(
     }
 
     // Spawn handshake preprocessing workers.
+    let gate = Arc::new(HandshakeGate::new(
+        local_public,
+        config.under_load,
+        config.auto_under_load,
+        start.elapsed().as_millis() as u64,
+    ));
     let (prep_tx, prep_rx) = mpsc::sync_channel::<(SocketAddr, Vec<u8>)>(HANDSHAKE_QUEUE_CAPACITY);
     threads.prep_tx = Some(prep_tx);
     let prep_rx = Arc::new(Mutex::new(prep_rx));
@@ -610,6 +753,10 @@ fn event_loop(
             workers,
             prep_rx.clone(),
             queue_drops.clone(),
+            gate.clone(),
+            send_udp_socket.clone(),
+            gate_cookies_sent.clone(),
+            start,
         );
         threads.prep_handles.push(handle);
     }
@@ -659,7 +806,7 @@ fn event_loop(
             "{{\"ts_ms\":{},\"level\":\"info\",\"event\":\"runtime_start\",\"tun\":\"{}\",\"listen\":\"{}\",\"workers\":{},\"peers\":{}}}",
             start.elapsed().as_millis(),
             config.tun_name.replace('"', ""),
-            config.listen,
+            local_listen,
             workers,
             config.peers.len()
         );
@@ -672,7 +819,7 @@ fn event_loop(
             metrics: peer_metrics.clone(),
             workers,
             local_private,
-            listen_port: config.listen.port(),
+            listen_port: local_listen.port(),
         };
         match spawn_uapi(path, uapi_ctx, uapi_stop.clone()) {
             Ok(h) => threads.uapi_handle = Some(h),
@@ -682,7 +829,7 @@ fn event_loop(
             }
         }
     }
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(local_listen));
 
     let mut last_analytics_tick = 0u64;
     while !stop.load(Ordering::Relaxed) {
@@ -715,6 +862,7 @@ fn event_loop(
         })
         .unwrap_or_default();
     final_stats.dropped += queue_drops.load(Ordering::Relaxed);
+    final_stats.cookies_sent += gate_cookies_sent.load(Ordering::Relaxed);
     if log_json {
         eprintln!(
             "{{\"ts_ms\":{},\"level\":\"info\",\"event\":\"runtime_stop\",\"workers\":{},\"handshakes\":{},\"tx_packets\":{},\"rx_packets\":{},\"dropped\":{}}}",
@@ -736,6 +884,8 @@ pub struct Runtime {
     stats: Arc<Mutex<Vec<Stats>>>,
     analytics: AnalyticsHandle,
     queue_drops: Arc<AtomicU64>,
+    gate_cookies_sent: Arc<AtomicU64>,
+    local_addr: SocketAddr,
 }
 
 impl Runtime {
@@ -757,7 +907,9 @@ impl Runtime {
         let analytics_thread = analytics.clone();
         let queue_drops = Arc::new(AtomicU64::new(0));
         let queue_drops_thread = queue_drops.clone();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let gate_cookies_sent = Arc::new(AtomicU64::new(0));
+        let gate_cookies_thread = gate_cookies_sent.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
         let stop_thread = stop.clone();
         let stats_thread = stats.clone();
         let join = thread::spawn(move || {
@@ -767,16 +919,19 @@ impl Runtime {
                 stats_thread,
                 analytics_thread,
                 queue_drops_thread,
+                gate_cookies_thread,
                 ready_tx,
             )
         });
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(local_addr)) => Ok(Self {
                 stop,
                 join: Some(join),
                 stats,
                 analytics,
                 queue_drops,
+                gate_cookies_sent,
+                local_addr,
             }),
             Ok(Err(e)) => {
                 let _ = join.join();
@@ -792,6 +947,11 @@ impl Runtime {
 
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Actual bound UDP address (resolves an ephemeral `:0` listen port).
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
     }
 
     pub fn is_finished(&self) -> bool {
@@ -819,6 +979,7 @@ impl Runtime {
             })
             .unwrap_or_default();
         total.dropped += self.queue_drops.load(Ordering::Relaxed);
+        total.cookies_sent += self.gate_cookies_sent.load(Ordering::Relaxed);
         total
     }
 
@@ -870,4 +1031,92 @@ pub fn wait_until_stopped(runtime: &mut Runtime, external_stop: &AtomicBool) {
         thread::sleep(std::time::Duration::from_millis(20));
     }
     let _ = runtime.stop();
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::crypto::public_key;
+    use crate::handshake::{
+        compute_mac1, create_cookie_reply, create_initiation, decrypt_cookie_reply,
+    };
+
+    fn keys() -> (Key32, Key32, Key32) {
+        let c_priv = random_key();
+        let c_pub = public_key(&c_priv);
+        let s_priv = random_key();
+        let s_pub = public_key(&s_priv);
+        (c_priv, c_pub, s_pub)
+    }
+
+    #[test]
+    fn gate_cookie_check_precedes_noise_preprocessing() {
+        let (c_priv, c_pub, s_pub) = keys();
+        let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let gate = HandshakeGate::new(s_pub, true, false, 0);
+        let (_state, init) =
+            create_initiation(&c_priv, &c_pub, &s_pub, 123, [1u8; 12], None).unwrap();
+
+        let cookie = match gate.precheck(1000, src, &init) {
+            GateDecision::CookieReply {
+                sender_index,
+                mac1,
+                cookie,
+            } => {
+                assert_eq!(sender_index, 123);
+                let reply = create_cookie_reply(&s_pub, sender_index, &mac1, &cookie);
+                assert_eq!(decrypt_cookie_reply(&s_pub, &mac1, &reply).unwrap(), cookie);
+                cookie
+            }
+            _ => panic!("expected cookie reply"),
+        };
+
+        // Even a corrupt Noise body with a valid MAC1 gets a cookie reply
+        // before any expensive process_initiation call.
+        let mut bad = init.clone();
+        bad[40] ^= 0xff;
+        let m1 = compute_mac1(&s_pub, &bad[..MAC1_OFFSET_INIT]);
+        bad[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16].copy_from_slice(&m1);
+        bad[MAC2_OFFSET_INIT..MAC2_OFFSET_INIT + 16].copy_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            gate.precheck(1001, src, &bad),
+            GateDecision::CookieReply { .. }
+        ));
+
+        let (_state2, init2) =
+            create_initiation(&c_priv, &c_pub, &s_pub, 124, [2u8; 12], Some(&cookie)).unwrap();
+        assert!(matches!(
+            gate.precheck(1002, src, &init2),
+            GateDecision::Pass
+        ));
+
+        let mut bad_mac1 = init.clone();
+        bad_mac1[10] ^= 1;
+        assert!(matches!(
+            gate.precheck(1003, src, &bad_mac1),
+            GateDecision::Drop
+        ));
+    }
+
+    #[test]
+    fn gate_auto_under_load_switches_to_cookies() {
+        let (c_priv, c_pub, s_pub) = keys();
+        let src: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        let gate = HandshakeGate::new(s_pub, false, true, 0);
+        for i in 0..100u32 {
+            let ts = [i as u8; 12];
+            let (_state, init) =
+                create_initiation(&c_priv, &c_pub, &s_pub, i + 1, ts, None).unwrap();
+            assert!(
+                matches!(gate.precheck(200, src, &init), GateDecision::Pass),
+                "attempt {i} unexpectedly got cookie reply"
+            );
+        }
+        let (_state, init) =
+            create_initiation(&c_priv, &c_pub, &s_pub, 999, [9u8; 12], None).unwrap();
+        assert!(matches!(
+            gate.precheck(200, src, &init),
+            GateDecision::CookieReply { .. }
+        ));
+    }
 }
