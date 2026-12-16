@@ -92,7 +92,11 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
             let mut dst_b = [0u8; 16];
             src_b.copy_from_slice(&packet[8..24]);
             dst_b.copy_from_slice(&packet[24..40]);
-            (IpAddr::V6(Ipv6Addr::from(src_b)), IpAddr::V6(Ipv6Addr::from(dst_b)), 40)
+            (
+                IpAddr::V6(Ipv6Addr::from(src_b)),
+                IpAddr::V6(Ipv6Addr::from(dst_b)),
+                40,
+            )
         }
         _ => return None,
     };
@@ -107,8 +111,14 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
     }
     let flags = packet[tcp_off + 13];
     Some(TcpPacket {
-        src: Endpoint { ip: src_ip, port: sport },
-        dst: Endpoint { ip: dst_ip, port: dport },
+        src: Endpoint {
+            ip: src_ip,
+            port: sport,
+        },
+        dst: Endpoint {
+            ip: dst_ip,
+            port: dport,
+        },
         fin: flags & 0x01 != 0,
         syn: flags & 0x02 != 0,
         rst: flags & 0x04 != 0,
@@ -273,9 +283,15 @@ pub struct Analytics {
 }
 
 fn merge_delta(dst: &mut TcpStats, before: &TcpStats, after: &TcpStats) {
-    dst.opened = dst.opened.wrapping_add(after.opened.wrapping_sub(before.opened));
-    dst.closed = dst.closed.wrapping_add(after.closed.wrapping_sub(before.closed));
-    dst.failed = dst.failed.wrapping_add(after.failed.wrapping_sub(before.failed));
+    dst.opened = dst
+        .opened
+        .wrapping_add(after.opened.wrapping_sub(before.opened));
+    dst.closed = dst
+        .closed
+        .wrapping_add(after.closed.wrapping_sub(before.closed));
+    dst.failed = dst
+        .failed
+        .wrapping_add(after.failed.wrapping_sub(before.failed));
     let active = dst.active as i128 + (after.active as i128 - before.active as i128);
     dst.active = if active < 0 { 0 } else { active as u64 };
 }
@@ -399,7 +415,10 @@ impl Analytics {
                 traffic: self.traffic[i],
             });
         }
-        AnalyticsSnapshot { tcp: self.total, peers }
+        AnalyticsSnapshot {
+            tcp: self.total,
+            peers,
+        }
     }
 
     pub fn snapshot(&self) -> AnalyticsSnapshot {
@@ -418,7 +437,10 @@ impl Analytics {
             } else {
                 Vec::new()
             };
-            let snap = AnalyticsSnapshot { tcp: self.total, peers };
+            let snap = AnalyticsSnapshot {
+                tcp: self.total,
+                peers,
+            };
             return analytics_json_page(&snap, total_peers, offset, limit);
         }
         let snap = self.snapshot_range(offset, limit);
@@ -622,11 +644,7 @@ pub fn analytics_json_page(
     )
 }
 
-pub fn prometheus_metrics(
-    totals: &TcpStats,
-    total_peers: usize,
-    peers: &[PeerTcpStats],
-) -> String {
+pub fn prometheus_metrics(totals: &TcpStats, total_peers: usize, peers: &[PeerTcpStats]) -> String {
     format!(
         "# HELP wg_tcp_connections_opened_total Total successfully opened TCP connections\n# TYPE wg_tcp_connections_opened_total counter\nwg_tcp_connections_opened_total {}\n# HELP wg_tcp_connections_closed_total Total closed TCP connections\n# TYPE wg_tcp_connections_closed_total counter\nwg_tcp_connections_closed_total {}\n# HELP wg_tcp_connections_active Current active TCP connections\n# TYPE wg_tcp_connections_active gauge\nwg_tcp_connections_active {}\n# HELP wg_tcp_connections_failed_total Failed TCP connection attempts\n# TYPE wg_tcp_connections_failed_total counter\nwg_tcp_connections_failed_total {}\n# HELP wg_peers_total Configured WireGuard peers\n# TYPE wg_peers_total gauge\nwg_peers_total {}\n",
         totals.opened, totals.closed, totals.active, totals.failed, total_peers
@@ -702,30 +720,71 @@ mod tests {
 
     fn open_flow(t: &mut TcpTracker, now: u64) {
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, SYN), now);
-        t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, SYN_ACK), now + 1);
-        t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, ACK), now + 2);
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, SYN_ACK),
+            now + 1,
+        );
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, ACK),
+            now + 2,
+        );
     }
 
     #[test]
     fn handshake_open_close_fin_and_rst() {
         let mut t = TcpTracker::new();
         open_flow(&mut t, 0);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
         // Retransmitted SYN/ACK/SYN must not double-count.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, SYN), 10);
-        t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, SYN_ACK), 11);
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, SYN_ACK),
+            11,
+        );
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, ACK), 12);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
         // One FIN keeps it active, the second FIN closes it.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, FIN), 20);
         assert_eq!(t.stats().active, 1);
         t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, FIN), 21);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 1, active: 0, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 1,
+                active: 0,
+                failed: 0
+            }
+        );
 
         // RST after establishment counts as closed.
         open_flow(&mut t, 100);
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, RST), 103);
-        assert_eq!(t.stats(), TcpStats { opened: 2, closed: 2, active: 0, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 2,
+                closed: 2,
+                active: 0,
+                failed: 0
+            }
+        );
     }
 
     #[test]
@@ -733,14 +792,30 @@ mod tests {
         let mut t = TcpTracker::new();
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 50000, 443, SYN), 0);
         t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 443, 50000, RST), 1);
-        assert_eq!(t.stats(), TcpStats { opened: 0, closed: 0, active: 0, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 0,
+                closed: 0,
+                active: 0,
+                failed: 1
+            }
+        );
 
         open_flow(&mut t, 10);
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, FIN), 20);
         t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, FIN), 21);
         // Reuse the same 5-tuple for a new connection.
         open_flow(&mut t, 30);
-        assert_eq!(t.stats(), TcpStats { opened: 2, closed: 1, active: 1, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 2,
+                closed: 1,
+                active: 1,
+                failed: 1
+            }
+        );
     }
 
     #[test]
@@ -749,9 +824,25 @@ mod tests {
         open_flow(&mut t, 0);
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 51000, 80, SYN), 100);
         t.cleanup(1000);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
         t.cleanup(TCP_IDLE_TIMEOUT_MS + 200);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 1, active: 0, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 1,
+                active: 0,
+                failed: 1
+            }
+        );
     }
 
     #[test]
@@ -762,7 +853,15 @@ mod tests {
         t.observe(&tcp_ipv6(src, dst, 40001, 443, SYN), 0);
         t.observe(&tcp_ipv6(dst, src, 443, 40001, SYN_ACK), 1);
         t.observe(&tcp_ipv6(src, dst, 40001, 443, ACK), 2);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
         // Non-TCP / malformed / fragmented packets are ignored.
         let mut udp = tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1, 2, SYN);
         udp[9] = 17;
@@ -773,7 +872,15 @@ mod tests {
         t.observe(&frag, 4);
         t.observe(&[0u8; 5], 5);
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 3, 4, SYN)[..25], 6);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
     }
 
     #[test]
@@ -781,34 +888,86 @@ mod tests {
         let mut t = TcpTracker::new();
         // Open three connections in an interleaved order.
         for (i, port) in [(1u64, 41000u16), (2, 41001), (3, 41002)] {
-            t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, SYN), i * 10);
+            t.observe(
+                &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, SYN),
+                i * 10,
+            );
         }
         for (i, port) in [(1u64, 41000u16), (2, 41001), (3, 41002)] {
-            t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, port, SYN_ACK), i * 10 + 1);
+            t.observe(
+                &tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, port, SYN_ACK),
+                i * 10 + 1,
+            );
         }
         for (i, port) in [(1u64, 41000u16), (2, 41001), (3, 41002)] {
-            t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, ACK), i * 10 + 2);
+            t.observe(
+                &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, ACK),
+                i * 10 + 2,
+            );
         }
-        assert_eq!(t.stats(), TcpStats { opened: 3, closed: 0, active: 3, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 3,
+                closed: 0,
+                active: 3,
+                failed: 0
+            }
+        );
         // Close only connection 2 with RST.
         t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 41001, RST), 100);
-        assert_eq!(t.stats(), TcpStats { opened: 3, closed: 1, active: 2, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 3,
+                closed: 1,
+                active: 2,
+                failed: 0
+            }
+        );
         // Half-close connection 1, then timeout closes it.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 41000, 80, FIN), 101);
-        assert_eq!(t.stats(), TcpStats { opened: 3, closed: 1, active: 2, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 3,
+                closed: 1,
+                active: 2,
+                failed: 0
+            }
+        );
         // Keep connection 3 alive while connection 1 expires.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 41002, 80, ACK), 150);
         t.cleanup(101 + TCP_IDLE_TIMEOUT_MS);
-        assert_eq!(t.stats(), TcpStats { opened: 3, closed: 2, active: 1, failed: 0 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 3,
+                closed: 2,
+                active: 1,
+                failed: 0
+            }
+        );
     }
 
     #[test]
     fn reset_after_synack_fails_and_duplicate_fin_ignored() {
         let mut t = TcpTracker::new();
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 42000, 443, SYN), 0);
-        t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 443, 42000, SYN_ACK), 1);
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 443, 42000, SYN_ACK),
+            1,
+        );
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 42000, 443, RST), 2);
-        assert_eq!(t.stats(), TcpStats { opened: 0, closed: 0, active: 0, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 0,
+                closed: 0,
+                active: 0,
+                failed: 1
+            }
+        );
 
         open_flow(&mut t, 10);
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, FIN), 20);
@@ -816,10 +975,26 @@ mod tests {
         // Retransmitted FIN after the flow was removed must not double count.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, FIN), 22);
         t.observe(&tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, FIN), 23);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 1, active: 0, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 1,
+                active: 0,
+                failed: 1
+            }
+        );
         // Pure ACK without a flow is ignored.
         t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 43000, 80, ACK), 30);
-        assert_eq!(t.stats(), TcpStats { opened: 1, closed: 1, active: 0, failed: 1 });
+        assert_eq!(
+            t.stats(),
+            TcpStats {
+                opened: 1,
+                closed: 1,
+                active: 0,
+                failed: 1
+            }
+        );
     }
 
     #[test]
@@ -848,13 +1023,34 @@ mod tests {
         ] {
             a.observe(50_000, &p, 10);
         }
-        assert_eq!(a.totals(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            a.totals(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
         assert_eq!(
             a.peer_stats(50_000).unwrap().tcp,
-            TcpStats { opened: 1, closed: 0, active: 1, failed: 0 }
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
         );
         assert_eq!(a.peer_stats(49_999).unwrap().tcp, TcpStats::default());
-        assert_eq!(a.totals(), TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
+        assert_eq!(
+            a.totals(),
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
     }
 
     #[test]
@@ -862,8 +1058,18 @@ mod tests {
         let snap = AnalyticsSnapshot {
             tcp: TcpStats::default(),
             peers: vec![
-                PeerTcpStats { peer: 0, public_key: "a\"b\\c".into(), tcp: TcpStats::default(), traffic: TrafficStats::default() },
-                PeerTcpStats { peer: 1, public_key: "peer1".into(), tcp: TcpStats::default(), traffic: TrafficStats::default() },
+                PeerTcpStats {
+                    peer: 0,
+                    public_key: "a\"b\\c".into(),
+                    tcp: TcpStats::default(),
+                    traffic: TrafficStats::default(),
+                },
+                PeerTcpStats {
+                    peer: 1,
+                    public_key: "peer1".into(),
+                    tcp: TcpStats::default(),
+                    traffic: TrafficStats::default(),
+                },
             ],
         };
         let json = analytics_json(&snap);
@@ -895,9 +1101,33 @@ mod tests {
             a.observe(1, &p, now);
         }
         let snap = a.snapshot();
-        assert_eq!(snap.peers[0].tcp, TcpStats { opened: 1, closed: 0, active: 1, failed: 0 });
-        assert_eq!(snap.peers[1].tcp, TcpStats { opened: 1, closed: 1, active: 0, failed: 0 });
-        assert_eq!(snap.tcp, TcpStats { opened: 2, closed: 1, active: 1, failed: 0 });
+        assert_eq!(
+            snap.peers[0].tcp,
+            TcpStats {
+                opened: 1,
+                closed: 0,
+                active: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            snap.peers[1].tcp,
+            TcpStats {
+                opened: 1,
+                closed: 1,
+                active: 0,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            snap.tcp,
+            TcpStats {
+                opened: 2,
+                closed: 1,
+                active: 1,
+                failed: 0
+            }
+        );
         let json = analytics_json(&snap);
         assert!(json.contains("\"peer\":0"));
         assert!(json.contains("\"public_key\":\"clientA\""));

@@ -5,6 +5,8 @@
 //! configures overlay IPs on the TUN interfaces and verifies connectivity.
 //! Any combination of Rust/C client and Rust/C server binaries can be tested.
 
+use core_rs::engine::Stats;
+use core_rs::{encode_key_base64, generate_private_key, public_key};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::SocketAddr;
@@ -12,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use core_rs::engine::Stats;
-use core_rs::{encode_key_base64, generate_private_key, public_key};
 
 const NS_CLIENT: &str = "wgconf_c";
 const NS_SERVER: &str = "wgconf_s";
@@ -80,14 +80,38 @@ struct Scenario {
 
 impl Scenario {
     const ALL: [Scenario; 8] = [
-        Scenario { kind: ScenarioKind::Basic, name: "basic" },
-        Scenario { kind: ScenarioKind::Psk, name: "psk" },
-        Scenario { kind: ScenarioKind::Cookie, name: "cookie" },
-        Scenario { kind: ScenarioKind::Flood, name: "flood" },
-        Scenario { kind: ScenarioKind::Ipv6, name: "ipv6" },
-        Scenario { kind: ScenarioKind::Mtu, name: "mtu" },
-        Scenario { kind: ScenarioKind::Impairment, name: "impairment" },
-        Scenario { kind: ScenarioKind::Combined, name: "combined" },
+        Scenario {
+            kind: ScenarioKind::Basic,
+            name: "basic",
+        },
+        Scenario {
+            kind: ScenarioKind::Psk,
+            name: "psk",
+        },
+        Scenario {
+            kind: ScenarioKind::Cookie,
+            name: "cookie",
+        },
+        Scenario {
+            kind: ScenarioKind::Flood,
+            name: "flood",
+        },
+        Scenario {
+            kind: ScenarioKind::Ipv6,
+            name: "ipv6",
+        },
+        Scenario {
+            kind: ScenarioKind::Mtu,
+            name: "mtu",
+        },
+        Scenario {
+            kind: ScenarioKind::Impairment,
+            name: "impairment",
+        },
+        Scenario {
+            kind: ScenarioKind::Combined,
+            name: "combined",
+        },
     ];
 }
 
@@ -198,17 +222,12 @@ fn stop_child(child: &mut Child, log_path: &Path) -> LogStats {
     LogStats::parse(&read_log(log_path))
 }
 
-fn spawn_tunnel(
-    ns: &str,
-    bin: &Path,
-    args: &[String],
-    log_path: &Path,
-) -> Result<Child, String> {
+fn spawn_tunnel(ns: &str, bin: &Path, args: &[String], log_path: &Path) -> Result<Child, String> {
     if !bin.exists() {
         return Err(format!("binary not found: {}", bin.display()));
     }
-    let log_file = File::create(log_path)
-        .map_err(|e| format!("create log {}: {e}", log_path.display()))?;
+    let log_file =
+        File::create(log_path).map_err(|e| format!("create log {}: {e}", log_path.display()))?;
     let err_file = log_file
         .try_clone()
         .map_err(|e| format!("clone log handle: {e}"))?;
@@ -296,9 +315,15 @@ fn ping(ns: &str, target: &str, extra: &[&str]) -> Result<(), String> {
 
 fn setup_namespaces() -> Result<NetnsGuard, String> {
     // Remove leftovers from an unclean previous run (ignore errors).
-    let _ = Command::new("ip").args(["netns", "del", NS_CLIENT]).output();
-    let _ = Command::new("ip").args(["netns", "del", NS_SERVER]).output();
-    let _ = Command::new("ip").args(["link", "del", "wgconf_vc"]).output();
+    let _ = Command::new("ip")
+        .args(["netns", "del", NS_CLIENT])
+        .output();
+    let _ = Command::new("ip")
+        .args(["netns", "del", NS_SERVER])
+        .output();
+    let _ = Command::new("ip")
+        .args(["link", "del", "wgconf_vc"])
+        .output();
 
     let guard = NetnsGuard::new(&[NS_CLIENT, NS_SERVER]);
     ip_cmd(&["netns", "add", NS_CLIENT])?;
@@ -315,8 +340,14 @@ fn setup_namespaces() -> Result<NetnsGuard, String> {
     ])?;
     ip_cmd(&["link", "set", "wgconf_vc", "netns", NS_CLIENT])?;
     ip_cmd(&["link", "set", "wgconf_vs", "netns", NS_SERVER])?;
-    ip_ns(NS_CLIENT, &["addr", "add", "172.31.70.1/24", "dev", "wgconf_vc"])?;
-    ip_ns(NS_SERVER, &["addr", "add", "172.31.70.2/24", "dev", "wgconf_vs"])?;
+    ip_ns(
+        NS_CLIENT,
+        &["addr", "add", "172.31.70.1/24", "dev", "wgconf_vc"],
+    )?;
+    ip_ns(
+        NS_SERVER,
+        &["addr", "add", "172.31.70.2/24", "dev", "wgconf_vs"],
+    )?;
     ip_ns(NS_CLIENT, &["link", "set", "wgconf_vc", "up"])?;
     ip_ns(NS_SERVER, &["link", "set", "wgconf_vs", "up"])?;
     ip_ns(NS_CLIENT, &["link", "set", "lo", "up"])?;
@@ -430,8 +461,16 @@ fn run_one(
 
         match scenario.kind {
             ScenarioKind::Basic => {
-                ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "3", "-W", "4", "-i", "0.2"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT, &["-c", "3", "-W", "4", "-i", "0.2"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER,
+                    &["-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT,
+                    &["-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
                 ping(
                     NS_CLIENT,
                     OVERLAY_SERVER,
@@ -439,14 +478,30 @@ fn run_one(
                 )?;
             }
             ScenarioKind::Psk => {
-                ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "3", "-W", "4", "-i", "0.2"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT, &["-c", "3", "-W", "4", "-i", "0.2"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER,
+                    &["-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT,
+                    &["-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
             }
             ScenarioKind::Cookie => {
                 // The first initiation receives a cookie reply; the client retries after
                 // REKEY_TIMEOUT (~5s) with MAC2. Allow enough time for that retry.
-                ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "2", "-W", "12", "-i", "1"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT, &["-c", "2", "-W", "4", "-i", "0.2"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER,
+                    &["-c", "2", "-W", "12", "-i", "1"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT,
+                    &["-c", "2", "-W", "4", "-i", "0.2"],
+                )?;
             }
             ScenarioKind::Flood => {
                 ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "1", "-W", "4"])?;
@@ -462,8 +517,16 @@ fn run_one(
                 )?;
             }
             ScenarioKind::Ipv6 => {
-                ping(NS_CLIENT, OVERLAY_SERVER_V6, &["-6", "-c", "3", "-W", "4", "-i", "0.2"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT_V6, &["-6", "-c", "3", "-W", "4", "-i", "0.2"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER_V6,
+                    &["-6", "-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT_V6,
+                    &["-6", "-c", "3", "-W", "4", "-i", "0.2"],
+                )?;
                 ping(
                     NS_CLIENT,
                     OVERLAY_SERVER_V6,
@@ -481,7 +544,9 @@ fn run_one(
                 ping(
                     NS_CLIENT,
                     OVERLAY_SERVER,
-                    &["-c", "2", "-s", "2000", "-M", "dont", "-W", "4", "-i", "0.2"],
+                    &[
+                        "-c", "2", "-s", "2000", "-M", "dont", "-W", "4", "-i", "0.2",
+                    ],
                 )?;
                 ping(
                     NS_SERVER,
@@ -490,12 +555,28 @@ fn run_one(
                 )?;
             }
             ScenarioKind::Impairment => {
-                ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "10", "-W", "10", "-i", "0.1"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT, &["-c", "10", "-W", "4", "-i", "0.1"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER,
+                    &["-c", "10", "-W", "10", "-i", "0.1"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT,
+                    &["-c", "10", "-W", "4", "-i", "0.1"],
+                )?;
             }
             ScenarioKind::Combined => {
-                ping(NS_CLIENT, OVERLAY_SERVER, &["-c", "2", "-W", "12", "-i", "1"])?;
-                ping(NS_SERVER, OVERLAY_CLIENT, &["-c", "2", "-W", "4", "-i", "0.2"])?;
+                ping(
+                    NS_CLIENT,
+                    OVERLAY_SERVER,
+                    &["-c", "2", "-W", "12", "-i", "1"],
+                )?;
+                ping(
+                    NS_SERVER,
+                    OVERLAY_CLIENT,
+                    &["-c", "2", "-W", "4", "-i", "0.2"],
+                )?;
             }
         }
         Ok(())
@@ -553,16 +634,38 @@ fn parse_impl(s: &str) -> Result<Impl, String> {
 
 fn parse_scenario(s: &str) -> Result<Scenario, String> {
     match s {
-        "basic" => Ok(Scenario { kind: ScenarioKind::Basic, name: "basic" }),
-        "psk" => Ok(Scenario { kind: ScenarioKind::Psk, name: "psk" }),
-        "cookie" | "under-load" => Ok(Scenario { kind: ScenarioKind::Cookie, name: "cookie" }),
-        "flood" | "stress" => Ok(Scenario { kind: ScenarioKind::Flood, name: "flood" }),
-        "ipv6" => Ok(Scenario { kind: ScenarioKind::Ipv6, name: "ipv6" }),
-        "mtu" => Ok(Scenario { kind: ScenarioKind::Mtu, name: "mtu" }),
-        "impairment" | "netem" | "loss" => {
-            Ok(Scenario { kind: ScenarioKind::Impairment, name: "impairment" })
-        }
-        "combined" | "combo" => Ok(Scenario { kind: ScenarioKind::Combined, name: "combined" }),
+        "basic" => Ok(Scenario {
+            kind: ScenarioKind::Basic,
+            name: "basic",
+        }),
+        "psk" => Ok(Scenario {
+            kind: ScenarioKind::Psk,
+            name: "psk",
+        }),
+        "cookie" | "under-load" => Ok(Scenario {
+            kind: ScenarioKind::Cookie,
+            name: "cookie",
+        }),
+        "flood" | "stress" => Ok(Scenario {
+            kind: ScenarioKind::Flood,
+            name: "flood",
+        }),
+        "ipv6" => Ok(Scenario {
+            kind: ScenarioKind::Ipv6,
+            name: "ipv6",
+        }),
+        "mtu" => Ok(Scenario {
+            kind: ScenarioKind::Mtu,
+            name: "mtu",
+        }),
+        "impairment" | "netem" | "loss" => Ok(Scenario {
+            kind: ScenarioKind::Impairment,
+            name: "impairment",
+        }),
+        "combined" | "combo" => Ok(Scenario {
+            kind: ScenarioKind::Combined,
+            name: "combined",
+        }),
         other => Err(format!("unknown scenario {other:?}")),
     }
 }
@@ -583,7 +686,10 @@ fn usage(prog: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let prog = args.first().cloned().unwrap_or_else(|| "test-conformance".to_string());
+    let prog = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "test-conformance".to_string());
     let mut paths = Paths {
         client_rust: PathBuf::from("build/wg-client-rust"),
         server_rust: PathBuf::from("build/wg-server-rust"),
@@ -670,7 +776,12 @@ fn main() {
     if list_only {
         for (c, s) in &combos {
             for sc in &scenarios {
-                println!("client={} server={} scenario={}", c.label(), s.label(), sc.name);
+                println!(
+                    "client={} server={} scenario={}",
+                    c.label(),
+                    s.label(),
+                    sc.name
+                );
             }
         }
         return;
@@ -707,7 +818,10 @@ fn main() {
                 }
                 Err(e) => {
                     failed += 1;
-                    println!("[FAIL] {title} ({:.2}s)\n{e}", start.elapsed().as_secs_f64());
+                    println!(
+                        "[FAIL] {title} ({:.2}s)\n{e}",
+                        start.elapsed().as_secs_f64()
+                    );
                     failures.push(title);
                 }
             }

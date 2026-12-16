@@ -61,9 +61,7 @@ impl PeerBuilder {
             .public_key
             .ok_or_else(|| format!("[Peer] near line {line_no} is missing PublicKey"))?;
         if self.allowed_ips.is_empty() {
-            return Err(format!(
-                "[Peer] near line {line_no} is missing AllowedIPs"
-            ));
+            return Err(format!("[Peer] near line {line_no} is missing AllowedIPs"));
         }
         Ok(RuntimePeer {
             public_key,
@@ -91,11 +89,7 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let line = raw_line
-            .split(['#', ';'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let line = raw_line.split(['#', ';']).next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
@@ -152,7 +146,8 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
                 }
                 "dns" => {
                     cfg.dns = Some(
-                        val.parse().map_err(|e| format!("invalid DNS at line {line_no}: {e}"))?,
+                        val.parse()
+                            .map_err(|e| format!("invalid DNS at line {line_no}: {e}"))?,
                     )
                 }
                 "autounderload" => cfg.auto_under_load = parse_bool(val, "AutoUnderLoad")?,
@@ -183,14 +178,16 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
                 other => return Err(format!("unknown Interface key {other:?} at line {line_no}")),
             },
             Section::Peer => {
-                let peer = current_peer.as_mut().ok_or_else(|| {
-                    format!("internal error: no peer builder at line {line_no}")
-                })?;
+                let peer = current_peer
+                    .as_mut()
+                    .ok_or_else(|| format!("internal error: no peer builder at line {line_no}"))?;
                 match key.as_str() {
                     "publickey" => {
                         let key = parse_key_base64(val)?;
                         if peer.public_key.is_some() {
-                            return Err(format!("duplicate PublicKey in [Peer] near line {line_no}"));
+                            return Err(format!(
+                                "duplicate PublicKey in [Peer] near line {line_no}"
+                            ));
                         }
                         peer.public_key = Some(key);
                     }
@@ -207,10 +204,9 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
                             if part.is_empty() {
                                 continue;
                             }
-                            peer.allowed_ips.push(
-                                AllowedIp::parse(part)
-                                    .map_err(|e| format!("invalid AllowedIPs at line {line_no}: {e}"))?,
-                            );
+                            peer.allowed_ips.push(AllowedIp::parse(part).map_err(|e| {
+                                format!("invalid AllowedIPs at line {line_no}: {e}")
+                            })?);
                         }
                     }
                     "persistentkeepalive" => {
@@ -246,9 +242,7 @@ impl ParsedConfig {
         let private_key = self
             .private_key
             .ok_or_else(|| "config is missing PrivateKey".to_string())?;
-        let listen = self
-            .listen
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+        let listen = self.listen.unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
         let tun_name = self.tun_name.unwrap_or_else(|| "wg0".to_string());
         let rest = self.rest;
         Ok((
@@ -334,11 +328,16 @@ mod tests {
     fn config_rejects_bad_inputs() {
         assert!(parse_config_str("[Interface]\nUnknown = 1\n").is_err());
         assert!(parse_config_str("PrivateKey = x\n").is_err());
-        assert!(parse_config_str("[Peer]\nPublicKey = not-base64\nAllowedIPs = 10.0.0.0/8\n").is_err());
+        assert!(
+            parse_config_str("[Peer]\nPublicKey = not-base64\nAllowedIPs = 10.0.0.0/8\n").is_err()
+        );
         assert!(parse_config_str("[Peer]\nAllowedIPs = 10.0.0.0/8\n").is_err());
         assert!(parse_config_str("[Interface]\nWorkers = 0\n").is_err());
         assert!(parse_config_str("[Interface]\nWorkers = 999\n").is_err());
-        assert!(parse_config_str("[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").is_err());
+        assert!(parse_config_str(
+            "[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        )
+        .is_err());
         let priv_b64 = encode_key_base64(&generate_private_key());
         let pub_b64 = encode_key_base64(&public_key(&generate_private_key()));
         let dup = format!(

@@ -1,7 +1,7 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core_rs::crypto::{public_key, random_key};
 use core_rs::engine::{ip_destination, ip_source, Action, Engine, EngineError, PeerConfig};
 use core_rs::ipnet::AllowedIp;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 fn ipv4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = 20 + payload.len();
@@ -64,23 +64,30 @@ impl Pair {
     }
 
     fn pump(&mut self, from_client: bool, actions: Vec<Action>) {
-        let mut stack: Vec<(bool, Action)> = actions.into_iter().map(|a| (from_client, a)).collect();
+        let mut stack: Vec<(bool, Action)> =
+            actions.into_iter().map(|a| (from_client, a)).collect();
         let mut guard = 0;
         while let Some((from_client, action)) = stack.pop() {
             guard += 1;
             assert!(guard < 10_000, "action loop");
             match action {
                 Action::SendDatagram { dest, data, .. } => {
-                    let src = if from_client { self.c_addr } else { self.s_addr };
+                    let src = if from_client {
+                        self.c_addr
+                    } else {
+                        self.s_addr
+                    };
                     let mut new_actions = Vec::new();
                     let res = if from_client {
                         if dest == self.s_addr {
-                            self.s.handle_datagram(self.now, src, &data, &mut new_actions)
+                            self.s
+                                .handle_datagram(self.now, src, &data, &mut new_actions)
                         } else {
                             panic!("unexpected dest from client: {dest}");
                         }
                     } else if dest == self.c_addr {
-                        self.c.handle_datagram(self.now, src, &data, &mut new_actions)
+                        self.c
+                            .handle_datagram(self.now, src, &data, &mut new_actions)
                     } else {
                         panic!("unexpected dest from server: {dest}");
                     };
@@ -132,7 +139,10 @@ impl Pair {
 fn ip_parse_helpers() {
     let p = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"abc");
     assert_eq!(ip_source(&p), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
-    assert_eq!(ip_destination(&p), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))));
+    assert_eq!(
+        ip_destination(&p),
+        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+    );
     assert_eq!(ip_source(&[]), None);
 }
 
@@ -144,7 +154,10 @@ fn basic_handshake_and_bidirectional_data() {
     assert!(p.c.peer_is_established(0));
     assert!(p.s.peer_is_established(0));
     assert_eq!(p.delivered_s.len(), 1);
-    assert_eq!(ip_source(&p.delivered_s[0]), Some("10.99.0.1".parse().unwrap()));
+    assert_eq!(
+        ip_source(&p.delivered_s[0]),
+        Some("10.99.0.1".parse().unwrap())
+    );
     assert_eq!(&p.delivered_s[0][20..], b"hello from client");
     assert_eq!(p.c.stats().handshakes, 1);
     assert_eq!(p.s.stats().handshakes, 1);
@@ -241,7 +254,10 @@ fn cookie_reply_under_load_and_retry() {
 
     // Retry after REKEY_TIMEOUT (+ up to 333ms jitter); use a safe time.
     p.tick_both(6000);
-    assert!(p.c.peer_is_established(0), "client should retry with cookie");
+    assert!(
+        p.c.peer_is_established(0),
+        "client should retry with cookie"
+    );
     assert!(p.s.peer_is_established(0));
     assert_eq!(p.delivered_s.len(), 1);
     assert_eq!(&p.delivered_s[0][20..], b"needs cookie");
@@ -273,7 +289,8 @@ fn handshake_initiation_replay_is_rejected() {
     })
     .unwrap();
     let mut a = Vec::new();
-    c.send_ip_packet(0, &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"x"), &mut a).unwrap();
+    c.send_ip_packet(0, &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"x"), &mut a)
+        .unwrap();
     let init = match &a[0] {
         Action::SendDatagram { data, .. } => data.clone(),
         _ => panic!(),
@@ -296,7 +313,10 @@ fn allowed_ips_are_enforced_on_receive_and_route() {
     // failure on client for an unroutable destination.
     let bad = ipv4([10, 99, 0, 1], [198, 51, 100, 1], b"no route");
     let mut a = Vec::new();
-    assert_eq!(p.c.send_ip_packet(p.now, &bad, &mut a), Err(EngineError::NoRoute));
+    assert_eq!(
+        p.c.send_ip_packet(p.now, &bad, &mut a),
+        Err(EngineError::NoRoute)
+    );
 }
 
 #[test]

@@ -185,7 +185,8 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
         let listen: SocketAddr = cstr_required(cfg.listen_addr, "listen_addr")?
             .parse()
             .map_err(|e| format!("invalid listen_addr: {e}"))?;
-        let tun_name = cstr_optional(cfg.tun_name, "tun_name")?.unwrap_or_else(|| "wg0".to_string());
+        let tun_name =
+            cstr_optional(cfg.tun_name, "tun_name")?.unwrap_or_else(|| "wg0".to_string());
         let peer_public_key =
             parse_key_base64(&cstr_required(cfg.peer_public_key, "peer_public_key")?)?;
         let preshared_key = match cstr_optional(cfg.preshared_key, "preshared_key")? {
@@ -227,7 +228,11 @@ pub unsafe extern "C" fn wg_ctx_new(cfg: *const WgConfig) -> *mut WgCtx {
             Some(s) => Some(s.parse().map_err(|e| format!("invalid dns: {e}"))?),
             None => None,
         };
-        let workers = if cfg.workers == 0 { default_workers() } else { cfg.workers as usize };
+        let workers = if cfg.workers == 0 {
+            default_workers()
+        } else {
+            cfg.workers as usize
+        };
         if workers == 0 || workers > 256 {
             return Err(format!("invalid workers: {}", cfg.workers));
         }
@@ -280,7 +285,10 @@ fn box_ctx(config: RuntimeConfig) -> *mut WgCtx {
             config,
             runtime: None,
             last_stats: Stats::default(),
-            last_analytics: AnalyticsSnapshot { tcp: TcpStats::default(), peers },
+            last_analytics: AnalyticsSnapshot {
+                tcp: TcpStats::default(),
+                peers,
+            },
         }),
     }))
 }
@@ -447,12 +455,7 @@ pub unsafe extern "C" fn wg_ctx_stats(ctx: *const WgCtx, out: *mut WgStats) -> c
     0
 }
 
-
-unsafe fn write_analytics_buffer(
-    json: String,
-    buf: *mut c_char,
-    buf_len: usize,
-) -> c_int {
+unsafe fn write_analytics_buffer(json: String, buf: *mut c_char, buf_len: usize) -> c_int {
     if buf.is_null() || buf_len == 0 {
         set_last_error("output buffer is NULL or empty");
         return -1;
@@ -491,7 +494,10 @@ fn stopped_analytics_json(
         } else {
             Vec::new()
         };
-        let part = AnalyticsSnapshot { tcp: snapshot.tcp, peers };
+        let part = AnalyticsSnapshot {
+            tcp: snapshot.tcp,
+            peers,
+        };
         return crate::tcp::analytics_json_page(&part, total, offset, limit);
     }
     let start = offset.min(total);
@@ -573,7 +579,11 @@ pub unsafe extern "C" fn wg_ctx_analytics_json_page(
     };
     let json = match handle {
         Some(handle) => {
-            let pf = if peer_filter < 0 { None } else { Some(peer_filter as usize) };
+            let pf = if peer_filter < 0 {
+                None
+            } else {
+                Some(peer_filter as usize)
+            };
             handle.json_page(offset, limit, pf)
         }
         None => stopped_analytics_json(stopped.as_ref().unwrap(), offset, limit, peer_filter),

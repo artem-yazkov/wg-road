@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use core_rs::crypto::{public_key, random_key, Key32};
 use core_rs::engine::{Action, Engine, PeerConfig};
 use core_rs::handshake::{
@@ -7,6 +6,7 @@ use core_rs::handshake::{
 };
 use core_rs::ipnet::AllowedIp;
 use core_rs::session::{Session, TransportError};
+use std::net::SocketAddr;
 
 struct XorShift(u64);
 
@@ -53,10 +53,20 @@ fn stress_handshake_500_random_sessions() {
         let mut ts = [0u8; 12];
         let t = (i as u64) + 1;
         ts[4..12].copy_from_slice(&t.to_be_bytes());
-        let cookie = if i % 5 == 0 { Some([(i as u8).wrapping_mul(3); 16]) } else { None };
-        let (init_state, init_msg) =
-            create_initiation(&i_priv, &i_pub, &r_pub, 1000 + i as u32, ts, cookie.as_ref())
-                .unwrap();
+        let cookie = if i % 5 == 0 {
+            Some([(i as u8).wrapping_mul(3); 16])
+        } else {
+            None
+        };
+        let (init_state, init_msg) = create_initiation(
+            &i_priv,
+            &i_pub,
+            &r_pub,
+            1000 + i as u32,
+            ts,
+            cookie.as_ref(),
+        )
+        .unwrap();
         assert_eq!(init_msg.len(), 148);
         if let Some(c) = cookie {
             assert!(verify_mac2(&c, &init_msg, 132));
@@ -123,7 +133,9 @@ fn stress_transport_5000_packets_reordered_and_replayed() {
             packets.swap(i, j);
         }
         for (counter, payload, ct) in &packets {
-            let got = b.decrypt(ct, 100).unwrap_or_else(|e| panic!("packet {counter} failed: {e:?}"));
+            let got = b
+                .decrypt(ct, 100)
+                .unwrap_or_else(|e| panic!("packet {counter} failed: {e:?}"));
             assert_eq!(&got, payload);
         }
         // Replaying a sample must be rejected.
@@ -210,7 +222,8 @@ fn stress_engine_burst_bidirectional_1000_packets() {
         c_addr: SocketAddr,
         s_addr: SocketAddr,
     ) {
-        let mut stack: Vec<(bool, Action)> = actions.into_iter().map(|a| (from_client, a)).collect();
+        let mut stack: Vec<(bool, Action)> =
+            actions.into_iter().map(|a| (from_client, a)).collect();
         let mut guard = 0;
         while let Some((fc, action)) = stack.pop() {
             guard += 1;
@@ -244,7 +257,16 @@ fn stress_engine_burst_bidirectional_1000_packets() {
     let first = ipv4([10, 50, 0, 1], [10, 50, 0, 2], b"start");
     let mut actions = Vec::new();
     c.send_ip_packet(7, &first, &mut actions).unwrap();
-    pump_pair(&mut c, &mut s, true, actions, &mut delivered_c, &mut delivered_s, c_addr, s_addr);
+    pump_pair(
+        &mut c,
+        &mut s,
+        true,
+        actions,
+        &mut delivered_c,
+        &mut delivered_s,
+        c_addr,
+        s_addr,
+    );
     assert!(c.peer_is_established(0));
     assert!(s.peer_is_established(0));
     delivered_s.clear();
@@ -256,13 +278,31 @@ fn stress_engine_burst_bidirectional_1000_packets() {
         let pkt = ipv4([10, 50, 0, 1], [10, 50, 0, 2], &payload);
         let mut a = Vec::new();
         c.send_ip_packet(100, &pkt, &mut a).unwrap();
-        pump_pair(&mut c, &mut s, true, a, &mut delivered_c, &mut delivered_s, c_addr, s_addr);
+        pump_pair(
+            &mut c,
+            &mut s,
+            true,
+            a,
+            &mut delivered_c,
+            &mut delivered_s,
+            c_addr,
+            s_addr,
+        );
 
         let payload = format!("server-packet-{i:04}").into_bytes();
         let pkt = ipv4([10, 50, 0, 2], [10, 50, 0, 1], &payload);
         let mut a = Vec::new();
         s.send_ip_packet(100, &pkt, &mut a).unwrap();
-        pump_pair(&mut c, &mut s, false, a, &mut delivered_c, &mut delivered_s, c_addr, s_addr);
+        pump_pair(
+            &mut c,
+            &mut s,
+            false,
+            a,
+            &mut delivered_c,
+            &mut delivered_s,
+            c_addr,
+            s_addr,
+        );
     }
     assert_eq!(delivered_s.len(), N);
     assert_eq!(delivered_c.len(), N);
@@ -330,7 +370,8 @@ fn stress_malformed_and_random_datagrams_do_not_crash_engine() {
             )
             .unwrap();
             let mut actions = Vec::new();
-            s.handle_datagram(2000, src, &fresh_msg, &mut actions).unwrap();
+            s.handle_datagram(2000, src, &fresh_msg, &mut actions)
+                .unwrap();
             assert!(matches!(actions.first(), Some(Action::SendDatagram { .. })));
         } else {
             let cookie = [7u8; 16];
@@ -346,7 +387,8 @@ fn stress_malformed_and_random_datagrams_do_not_crash_engine() {
             // Invalid cookie yields cookie reply, proving the engine is alive and responsive.
             let before = s.stats().cookies_sent;
             let mut actions = Vec::new();
-            s.handle_datagram(2000, src, &msg_with_cookie, &mut actions).unwrap();
+            s.handle_datagram(2000, src, &msg_with_cookie, &mut actions)
+                .unwrap();
             assert!(s.stats().cookies_sent > before);
             assert!(matches!(actions.first(), Some(Action::SendDatagram { .. })));
         }
@@ -489,45 +531,95 @@ fn stress_long_running_rekey_with_packet_loss_and_reordering() {
                 s.handle_datagram(now, c_addr, &data, &mut next).unwrap();
                 let stack: Vec<(bool, Action)> = next.into_iter().map(|a| (false, a)).collect();
                 process_stack(
-                    &mut c, &mut s, stack, now, step, c_addr, s_addr, &mut rng, &mut delayed,
-                    &mut delivered_s, &mut delivered_c,
+                    &mut c,
+                    &mut s,
+                    stack,
+                    now,
+                    step,
+                    c_addr,
+                    s_addr,
+                    &mut rng,
+                    &mut delayed,
+                    &mut delivered_s,
+                    &mut delivered_c,
                 );
             } else {
                 c.handle_datagram(now, s_addr, &data, &mut next).unwrap();
                 let stack: Vec<(bool, Action)> = next.into_iter().map(|a| (true, a)).collect();
                 process_stack(
-                    &mut c, &mut s, stack, now, step, c_addr, s_addr, &mut rng, &mut delayed,
-                    &mut delivered_s, &mut delivered_c,
+                    &mut c,
+                    &mut s,
+                    stack,
+                    now,
+                    step,
+                    c_addr,
+                    s_addr,
+                    &mut rng,
+                    &mut delayed,
+                    &mut delivered_s,
+                    &mut delivered_c,
                 );
             }
         }
 
         let mut ca = Vec::new();
         if step % 5 == 0 {
-            let pkt_c = ipv4([10, 77, 0, 1], [10, 77, 0, 2], format!("c{step}").as_bytes());
+            let pkt_c = ipv4(
+                [10, 77, 0, 1],
+                [10, 77, 0, 2],
+                format!("c{step}").as_bytes(),
+            );
             let _ = c.send_ip_packet(now, &pkt_c, &mut ca);
         }
         c.tick(now, &mut ca);
         let stack: Vec<(bool, Action)> = ca.into_iter().map(|a| (true, a)).collect();
         process_stack(
-            &mut c, &mut s, stack, now, step, c_addr, s_addr, &mut rng, &mut delayed,
-            &mut delivered_s, &mut delivered_c,
+            &mut c,
+            &mut s,
+            stack,
+            now,
+            step,
+            c_addr,
+            s_addr,
+            &mut rng,
+            &mut delayed,
+            &mut delivered_s,
+            &mut delivered_c,
         );
 
         let mut sa = Vec::new();
         if step % 5 == 2 {
-            let pkt_s = ipv4([10, 77, 0, 2], [10, 77, 0, 1], format!("s{step}").as_bytes());
+            let pkt_s = ipv4(
+                [10, 77, 0, 2],
+                [10, 77, 0, 1],
+                format!("s{step}").as_bytes(),
+            );
             let _ = s.send_ip_packet(now, &pkt_s, &mut sa);
         }
         s.tick(now, &mut sa);
         let stack: Vec<(bool, Action)> = sa.into_iter().map(|a| (false, a)).collect();
         process_stack(
-            &mut c, &mut s, stack, now, step, c_addr, s_addr, &mut rng, &mut delayed,
-            &mut delivered_s, &mut delivered_c,
+            &mut c,
+            &mut s,
+            stack,
+            now,
+            step,
+            c_addr,
+            s_addr,
+            &mut rng,
+            &mut delayed,
+            &mut delivered_s,
+            &mut delivered_c,
         );
     }
     assert!(c.stats().handshakes >= 1, "initial handshake");
     assert!(c.stats().rekeys >= 1, "long-running session must rekey");
-    assert!(delivered_s > 100, "client->server traffic delivered under loss: {delivered_s}");
-    assert!(delivered_c > 100, "server->client traffic delivered under loss: {delivered_c}");
+    assert!(
+        delivered_s > 100,
+        "client->server traffic delivered under loss: {delivered_s}"
+    );
+    assert!(
+        delivered_c > 100,
+        "server->client traffic delivered under loss: {delivered_c}"
+    );
 }

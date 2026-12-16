@@ -132,7 +132,6 @@ fn open_tun_with_flags(name: &str, flags: libc::c_short) -> Result<TunDevice, St
     Ok(TunDevice { fd })
 }
 
-
 fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
     let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
     if n < 0 {
@@ -254,7 +253,10 @@ impl AnalyticsHandle {
             .into_iter()
             .map(|(id, key)| self.peer_snapshot(id, key))
             .collect();
-        AnalyticsSnapshot { tcp: self.totals(), peers }
+        AnalyticsSnapshot {
+            tcp: self.totals(),
+            peers,
+        }
     }
 
     fn snapshot_range(&self, offset: usize, limit: usize) -> (usize, AnalyticsSnapshot) {
@@ -265,7 +267,10 @@ impl AnalyticsHandle {
             .collect();
         (
             total_peers,
-            AnalyticsSnapshot { tcp: self.totals(), peers },
+            AnalyticsSnapshot {
+                tcp: self.totals(),
+                peers,
+            },
         )
     }
 
@@ -278,11 +283,16 @@ impl AnalyticsHandle {
                 .ok()
                 .and_then(|reg| reg.get(peer).and_then(|k| k.clone()));
             let peers = if offset == 0 && limit > 0 {
-                key.map(|k| self.peer_snapshot(peer, k)).into_iter().collect()
+                key.map(|k| self.peer_snapshot(peer, k))
+                    .into_iter()
+                    .collect()
             } else {
                 Vec::new()
             };
-            let snap = AnalyticsSnapshot { tcp: self.totals(), peers };
+            let snap = AnalyticsSnapshot {
+                tcp: self.totals(),
+                peers,
+            };
             return crate::tcp::analytics_json_page(&snap, total_peers, offset, limit);
         }
         let (_, snap) = self.snapshot_range(offset, limit);
@@ -374,7 +384,9 @@ fn network_cidr(net: &AllowedIp) -> Result<String, String> {
             let n = Ipv4Addr::from(u32::from(a) & mask);
             Ok(format!("{n}/{}", net.prefix))
         }
-        IpAddr::V6(_) => Err("gateway NAT currently supports IPv4 overlay addresses only".to_string()),
+        IpAddr::V6(_) => {
+            Err("gateway NAT currently supports IPv4 overlay addresses only".to_string())
+        }
     }
 }
 
@@ -387,7 +399,13 @@ fn route_dev(line: &str) -> Option<&str> {
 
 fn sanitize_ifname(tun: &str) -> String {
     tun.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -450,10 +468,17 @@ impl NetworkGuard {
         if config.redirect_gateway && config.gateway {
             return Err("--redirect-gateway and --gateway cannot be used together".to_string());
         }
-        if (config.address.is_some() || config.address6.is_some() || config.redirect_gateway || config.gateway || config.mtu.is_some())
-            && config.address.is_none() && config.address6.is_none()
+        if (config.address.is_some()
+            || config.address6.is_some()
+            || config.redirect_gateway
+            || config.gateway
+            || config.mtu.is_some())
+            && config.address.is_none()
+            && config.address6.is_none()
         {
-            return Err("--address or --address6 is required when configuring the TUN link".to_string());
+            return Err(
+                "--address or --address6 is required when configuring the TUN link".to_string(),
+            );
         }
 
         // Reconcile stale state from a previous crashed run (SIGKILL) before touching routes.
@@ -473,7 +498,8 @@ impl NetworkGuard {
                 if addr6.is_empty() {
                     return Err("empty --address6".to_string());
                 }
-                AllowedIp::parse(addr6).map_err(|e| format!("invalid --address6 {addr6:?}: {e}"))?;
+                AllowedIp::parse(addr6)
+                    .map_err(|e| format!("invalid --address6 {addr6:?}: {e}"))?;
                 ip(&["-6", "addr", "add", addr6, "dev", tun])?;
             }
             let mtu = config.mtu.unwrap_or(1420).to_string();
@@ -583,8 +609,12 @@ impl NetworkGuard {
         }
 
         if config.gateway {
-            let addr = config.address.as_deref().ok_or("--address is required for --gateway")?;
-            let net = AllowedIp::parse(addr.trim()).map_err(|e| format!("invalid --address: {e}"))?;
+            let addr = config
+                .address
+                .as_deref()
+                .ok_or("--address is required for --gateway")?;
+            let net =
+                AllowedIp::parse(addr.trim()).map_err(|e| format!("invalid --address: {e}"))?;
             let overlay_network = network_cidr(&net)?;
 
             // Enable IPv4 forwarding and remember the previous value.
@@ -603,7 +633,9 @@ impl NetworkGuard {
                 .lines()
                 .filter_map(route_dev)
                 .find(|d| *d != tun && !d.starts_with("wg"))
-                .ok_or_else(|| format!("no default egress route found (route output: {defaults:?})"))?
+                .ok_or_else(|| {
+                    format!("no default egress route found (route output: {defaults:?})")
+                })?
                 .to_string();
 
             // Remove a stale table from a previous run, then install a clean NAT table.
@@ -614,12 +646,17 @@ impl NetworkGuard {
                 "table ip {table4} {{\n  chain postrouting {{\n    type nat hook postrouting priority srcnat; policy accept;\n    ip saddr {overlay_network} oifname \"{egress_iface}\" masquerade\n  }}\n}}\n"
             );
             if let Some(addr6) = &config.address6 {
-                let net6 = AllowedIp::parse(addr6.trim()).map_err(|e| format!("invalid --address6: {e}"))?;
+                let net6 = AllowedIp::parse(addr6.trim())
+                    .map_err(|e| format!("invalid --address6: {e}"))?;
                 let overlay_v6 = match net6.addr {
                     IpAddr::V6(a) => {
                         let prefix = net6.prefix;
                         let raw = u128::from(a);
-                        let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
+                        let mask = if prefix == 0 {
+                            0u128
+                        } else {
+                            u128::MAX << (128 - prefix)
+                        };
                         format!("{}/{}", std::net::Ipv6Addr::from(raw & mask), prefix)
                     }
                     IpAddr::V4(_) => return Err("--address6 must be IPv6".to_string()),
@@ -659,10 +696,22 @@ impl NetworkGuard {
         let path = self.state_path();
         let mut s = String::new();
         s.push_str(&format!("tun={}\n", self.tun));
-        s.push_str(&format!("orig4={}\n", self.original_default.clone().unwrap_or_default()));
-        s.push_str(&format!("route4={}\n", self.endpoint_route.clone().unwrap_or_default()));
-        s.push_str(&format!("orig6={}\n", self.original_default_v6.clone().unwrap_or_default()));
-        s.push_str(&format!("route6={}\n", self.endpoint_route_v6.clone().unwrap_or_default()));
+        s.push_str(&format!(
+            "orig4={}\n",
+            self.original_default.clone().unwrap_or_default()
+        ));
+        s.push_str(&format!(
+            "route4={}\n",
+            self.endpoint_route.clone().unwrap_or_default()
+        ));
+        s.push_str(&format!(
+            "orig6={}\n",
+            self.original_default_v6.clone().unwrap_or_default()
+        ));
+        s.push_str(&format!(
+            "route6={}\n",
+            self.endpoint_route_v6.clone().unwrap_or_default()
+        ));
         if std::fs::write(&path, s).is_ok() {
             self.state_file = Some(path);
         }
@@ -717,8 +766,7 @@ impl NetworkGuard {
         let own6 = format!("table ip6 {}", self.nft_table_v6());
         out.lines().any(|line| {
             let line = line.trim();
-            (line.starts_with("table ip wg_rs_nat_")
-                || line.starts_with("table ip6 wg_rs_nat6_"))
+            (line.starts_with("table ip wg_rs_nat_") || line.starts_with("table ip6 wg_rs_nat6_"))
                 && line != own4
                 && line != own6
         })
@@ -898,7 +946,10 @@ struct UapiContext {
 impl UapiContext {
     fn remove_peer(&self, public_key: &Key32) -> Result<(), String> {
         let (global_id, entry) = {
-            let mut st = self.state.write().map_err(|_| "state lock poisoned".to_string())?;
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| "state lock poisoned".to_string())?;
             let Some(gid) = st.peer_owner.remove(public_key) else {
                 return Ok(());
             };
@@ -926,7 +977,10 @@ impl UapiContext {
     fn add_peer(&self, entry: PeerEntry) -> Result<(), String> {
         let pubkey = entry.public_key;
         let global_id = {
-            let mut st = self.state.write().map_err(|_| "state lock poisoned".to_string())?;
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| "state lock poisoned".to_string())?;
             if st.peer_owner.contains_key(&pubkey) {
                 return Err("peer already exists".to_string());
             }
@@ -953,9 +1007,17 @@ impl UapiContext {
         Ok(())
     }
 
-    fn update_peer(&self, global_id: usize, old: &PeerEntry, entry: PeerEntry) -> Result<(), String> {
+    fn update_peer(
+        &self,
+        global_id: usize,
+        old: &PeerEntry,
+        entry: PeerEntry,
+    ) -> Result<(), String> {
         {
-            let mut st = self.state.write().map_err(|_| "state lock poisoned".to_string())?;
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| "state lock poisoned".to_string())?;
             let current = st
                 .peers
                 .get(global_id)
@@ -985,7 +1047,10 @@ impl UapiContext {
 
     fn replace_peers(&self, entries: Vec<PeerEntry>) -> Result<(), String> {
         let (old_ids, new_entries) = {
-            let mut st = self.state.write().map_err(|_| "state lock poisoned".to_string())?;
+            let mut st = self
+                .state
+                .write()
+                .map_err(|_| "state lock poisoned".to_string())?;
             let old_ids: Vec<usize> = st
                 .peers
                 .iter()
@@ -1042,10 +1107,19 @@ impl UapiContext {
     }
 
     fn handle_get(&self) -> Result<String, String> {
-        let st = self.state.read().map_err(|_| "state lock poisoned".to_string())?;
-        let metrics = self.metrics.lock().map_err(|_| "metrics lock poisoned".to_string())?;
+        let st = self
+            .state
+            .read()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let metrics = self
+            .metrics
+            .lock()
+            .map_err(|_| "metrics lock poisoned".to_string())?;
         let mut out = String::new();
-        out.push_str(&format!("private_key={}\n", hex_encode(&self.local_private)));
+        out.push_str(&format!(
+            "private_key={}\n",
+            hex_encode(&self.local_private)
+        ));
         out.push_str(&format!("listen_port={}\n", self.listen_port));
         out.push_str("fwmark=0\n");
         for (gid, peer) in st.peers.iter().enumerate() {
@@ -1070,8 +1144,13 @@ impl UapiContext {
                 Some(ms) => (ms / 1000, (ms % 1000) * 1_000_000),
                 None => (0, 0),
             };
-            out.push_str(&format!("last_handshake_time_sec={sec}\nlast_handshake_time_nsec={nsec}\n"));
-            out.push_str(&format!("rx_bytes={}\ntx_bytes={}\n", m.rx_bytes, m.tx_bytes));
+            out.push_str(&format!(
+                "last_handshake_time_sec={sec}\nlast_handshake_time_nsec={nsec}\n"
+            ));
+            out.push_str(&format!(
+                "rx_bytes={}\ntx_bytes={}\n",
+                m.rx_bytes, m.tx_bytes
+            ));
         }
         out.push_str("errno=0\n\n");
         Ok(out)
@@ -1081,7 +1160,9 @@ impl UapiContext {
         let mut replace_peers = false;
         let mut current: Option<UapiPeerBuilder> = None;
         let mut ops: Vec<UapiPeerBuilder> = Vec::new();
-        let flush = |cur: &mut Option<UapiPeerBuilder>, ops: &mut Vec<UapiPeerBuilder>| -> Result<(), String> {
+        let flush = |cur: &mut Option<UapiPeerBuilder>,
+                     ops: &mut Vec<UapiPeerBuilder>|
+         -> Result<(), String> {
             if let Some(b) = cur.take() {
                 if b.public_key.is_none() {
                     return Err("public_key missing in peer block".to_string());
@@ -1134,7 +1215,9 @@ impl UapiContext {
                     b.allowed_ips.push(AllowedIp::parse(value)?);
                 }
                 "replace_allowed_ips" => {
-                    let b = current.as_mut().ok_or("replace_allowed_ips without public_key")?;
+                    let b = current
+                        .as_mut()
+                        .ok_or("replace_allowed_ips without public_key")?;
                     b.replace_allowed_ips = parse_uapi_bool(value);
                 }
                 "persistent_keepalive_interval" => {
@@ -1181,7 +1264,10 @@ impl UapiContext {
                 continue;
             }
             let existing = {
-                let st = self.state.read().map_err(|_| "state lock poisoned".to_string())?;
+                let st = self
+                    .state
+                    .read()
+                    .map_err(|_| "state lock poisoned".to_string())?;
                 st.peer_owner.get(&pubkey).copied().and_then(|gid| {
                     st.peers
                         .get(gid)
@@ -1212,7 +1298,11 @@ impl UapiContext {
                     } else {
                         old.preshared_key
                     },
-                    endpoint: if b.endpoint_set { b.endpoint } else { old.endpoint },
+                    endpoint: if b.endpoint_set {
+                        b.endpoint
+                    } else {
+                        old.endpoint
+                    },
                     allowed_ips,
                     persistent_keepalive_secs: if b.keepalive_set {
                         b.keepalive
@@ -1329,12 +1419,29 @@ fn spawn_uapi(
 }
 
 enum ShardTask {
-    Udp { src: SocketAddr, data: Vec<u8> },
-    PreparedInit { src: SocketAddr, data: Vec<u8>, rstate: ResponderState },
-    Tun { packet: Vec<u8> },
-    AddPeer { global_id: usize, peer: RuntimePeer },
-    UpdatePeer { global_id: usize, peer: RuntimePeer },
-    RemovePeer { global_id: usize },
+    Udp {
+        src: SocketAddr,
+        data: Vec<u8>,
+    },
+    PreparedInit {
+        src: SocketAddr,
+        data: Vec<u8>,
+        rstate: ResponderState,
+    },
+    Tun {
+        packet: Vec<u8>,
+    },
+    AddPeer {
+        global_id: usize,
+        peer: RuntimePeer,
+    },
+    UpdatePeer {
+        global_id: usize,
+        peer: RuntimePeer,
+    },
+    RemovePeer {
+        global_id: usize,
+    },
     Shutdown,
 }
 
@@ -1355,11 +1462,35 @@ fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
     }
     let one: libc::c_int = 1;
     unsafe {
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one as *const _ as *const _, std::mem::size_of_val(&one) as _);
-        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one as *const _ as *const _, std::mem::size_of_val(&one) as _);
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &one as *const _ as *const _,
+            std::mem::size_of_val(&one) as _,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            &one as *const _ as *const _,
+            std::mem::size_of_val(&one) as _,
+        );
         let bufsize: libc::c_int = 4 * 1024 * 1024;
-        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &bufsize as *const _ as *const _, std::mem::size_of_val(&bufsize) as _);
-        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, &bufsize as *const _ as *const _, std::mem::size_of_val(&bufsize) as _);
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &bufsize as *const _ as *const _,
+            std::mem::size_of_val(&bufsize) as _,
+        );
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &bufsize as *const _ as *const _,
+            std::mem::size_of_val(&bufsize) as _,
+        );
     }
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let len = sockaddr_to_libc(addr, &mut storage);
@@ -1376,7 +1507,11 @@ fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
 
 fn sockaddr_to_libc(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
     unsafe {
-        std::ptr::write_bytes(storage as *mut _ as *mut u8, 0, std::mem::size_of::<libc::sockaddr_storage>());
+        std::ptr::write_bytes(
+            storage as *mut _ as *mut u8,
+            0,
+            std::mem::size_of::<libc::sockaddr_storage>(),
+        );
     }
     match addr {
         SocketAddr::V4(v4) => {
@@ -1384,7 +1519,9 @@ fn sockaddr_to_libc(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> l
             unsafe {
                 (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
                 (*sin).sin_port = v4.port().to_be();
-                (*sin).sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) };
+                (*sin).sin_addr = libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                };
             }
             std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
         }
@@ -1393,7 +1530,9 @@ fn sockaddr_to_libc(addr: SocketAddr, storage: &mut libc::sockaddr_storage) -> l
             unsafe {
                 (*sin6).sin6_family = libc::AF_INET6 as libc::sa_family_t;
                 (*sin6).sin6_port = v6.port().to_be();
-                (*sin6).sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+                (*sin6).sin6_addr = libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                };
                 (*sin6).sin6_flowinfo = v6.flowinfo();
                 (*sin6).sin6_scope_id = v6.scope_id();
             }
@@ -1430,22 +1569,35 @@ fn recv_batch(udp: &UdpSocket, batch: usize) -> Vec<(SocketAddr, Vec<u8>)> {
         return out;
     }
     let mut bufs: Vec<Vec<u8>> = (0..batch).map(|_| vec![0u8; 65535]).collect();
-    let mut addrs: Vec<libc::sockaddr_storage> = (0..batch).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let mut addrs: Vec<libc::sockaddr_storage> =
+        (0..batch).map(|_| unsafe { std::mem::zeroed() }).collect();
     let mut iovs: Vec<libc::iovec> = bufs
         .iter_mut()
-        .map(|b| libc::iovec { iov_base: b.as_mut_ptr() as *mut libc::c_void, iov_len: b.len() })
+        .map(|b| libc::iovec {
+            iov_base: b.as_mut_ptr() as *mut libc::c_void,
+            iov_len: b.len(),
+        })
         .collect();
     let mut msgs: Vec<libc::mmsghdr> = (0..batch)
         .map(|i| {
             let mut m: libc::mmsghdr = unsafe { std::mem::zeroed() };
             m.msg_hdr.msg_name = &mut addrs[i] as *mut _ as *mut libc::c_void;
-            m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            m.msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             m.msg_hdr.msg_iov = &mut iovs[i] as *mut libc::iovec;
             m.msg_hdr.msg_iovlen = 1;
             m
         })
         .collect();
-    let n = unsafe { libc::recvmmsg(udp.as_raw_fd(), msgs.as_mut_ptr(), batch as u32, libc::MSG_DONTWAIT as _, std::ptr::null_mut()) };
+    let n = unsafe {
+        libc::recvmmsg(
+            udp.as_raw_fd(),
+            msgs.as_mut_ptr(),
+            batch as u32,
+            libc::MSG_DONTWAIT as _,
+            std::ptr::null_mut(),
+        )
+    };
     if n <= 0 {
         return out;
     }
@@ -1462,14 +1614,19 @@ fn send_batch(fd: RawFd, batch: &[(SocketAddr, Vec<u8>)]) -> usize {
     if batch.is_empty() {
         return 0;
     }
-    let mut addrs: Vec<libc::sockaddr_storage> = (0..batch.len()).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let mut addrs: Vec<libc::sockaddr_storage> = (0..batch.len())
+        .map(|_| unsafe { std::mem::zeroed() })
+        .collect();
     let mut lens: Vec<libc::socklen_t> = Vec::with_capacity(batch.len());
     for (i, (dest, _)) in batch.iter().enumerate() {
         lens.push(sockaddr_to_libc(*dest, &mut addrs[i]));
     }
     let mut iovs: Vec<libc::iovec> = batch
         .iter()
-        .map(|(_, d)| libc::iovec { iov_base: d.as_ptr() as *mut libc::c_void, iov_len: d.len() })
+        .map(|(_, d)| libc::iovec {
+            iov_base: d.as_ptr() as *mut libc::c_void,
+            iov_len: d.len(),
+        })
         .collect();
     let mut msgs: Vec<libc::mmsghdr> = (0..batch.len())
         .map(|i| {
@@ -1499,7 +1656,11 @@ fn udp_reader_loop(
 ) {
     let fd = udp.as_raw_fd();
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let r = unsafe { libc::poll(&mut pfd, 1, 100) };
         if r <= 0 {
             continue;
@@ -1530,7 +1691,11 @@ fn tun_reader_loop(
 ) {
     let mut buf = vec![0u8; 65536];
     while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd { fd: tun_fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: tun_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let r = unsafe { libc::poll(&mut pfd, 1, 100) };
         if r <= 0 {
             continue;
@@ -1547,7 +1712,9 @@ fn tun_reader_loop(
                     if let Some(global_peer) = global_peer {
                         let shard = global_peer % workers;
                         if shard_senders[shard]
-                            .try_send(ShardTask::Tun { packet: pkt.to_vec() })
+                            .try_send(ShardTask::Tun {
+                                packet: pkt.to_vec(),
+                            })
                             .is_err()
                         {
                             queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -1584,8 +1751,11 @@ fn shard_worker(
     rx: mpsc::Receiver<ShardTask>,
     shared: WorkerShared,
 ) {
-    let mut global_to_local: HashMap<usize, usize> =
-        local_to_global.iter().enumerate().map(|(local, &global)| (global, local)).collect();
+    let mut global_to_local: HashMap<usize, usize> = local_to_global
+        .iter()
+        .enumerate()
+        .map(|(local, &global)| (global, local))
+        .collect();
     let start = Instant::now();
     let start_wall_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1710,7 +1880,9 @@ fn shard_worker(
         if !udp_batch.is_empty() {
             let dropped = send_batch(shared.udp.as_raw_fd(), &udp_batch);
             if dropped > 0 {
-                shared.queue_drops.fetch_add(dropped as u64, Ordering::Relaxed);
+                shared
+                    .queue_drops
+                    .fetch_add(dropped as u64, Ordering::Relaxed);
             }
         }
         if log_json {
@@ -1833,7 +2005,10 @@ fn dispatch_udp_to_shard(
             let shard = (idx >> 24) as usize;
             if shard < workers
                 && shard_senders[shard]
-                    .try_send(ShardTask::Udp { src, data: data.to_vec() })
+                    .try_send(ShardTask::Udp {
+                        src,
+                        data: data.to_vec(),
+                    })
                     .is_err()
             {
                 queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -1844,7 +2019,10 @@ fn dispatch_udp_to_shard(
             let shard = (idx >> 24) as usize;
             if shard < workers
                 && shard_senders[shard]
-                    .try_send(ShardTask::Udp { src, data: data.to_vec() })
+                    .try_send(ShardTask::Udp {
+                        src,
+                        data: data.to_vec(),
+                    })
                     .is_err()
             {
                 queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -2090,20 +2268,15 @@ fn event_loop(
         let handle = thread::Builder::new()
             .name("wg-tun-reader".to_string())
             .spawn(move || {
-                tun_reader_loop(
-                    fd,
-                    senders,
-                    state,
-                    workers,
-                    stop_reader,
-                    queue_drops_reader,
-                )
+                tun_reader_loop(fd, senders, state, workers, stop_reader, queue_drops_reader)
             })
             .map_err(|e| format!("spawn TUN reader: {e}"))?;
         threads.tun_reader_handles.push(handle);
     }
 
-    let log_json = std::env::var("WG_LOG_JSON").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let log_json = std::env::var("WG_LOG_JSON")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     if log_json {
         eprintln!(
             "{{\"ts_ms\":{},\"level\":\"info\",\"event\":\"runtime_start\",\"tun\":\"{}\",\"listen\":\"{}\",\"workers\":{},\"peers\":{}}}",
@@ -2221,7 +2394,13 @@ impl Runtime {
             )
         });
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { stop, join: Some(join), stats, analytics, queue_drops }),
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                join: Some(join),
+                stats,
+                analytics,
+                queue_drops,
+            }),
             Ok(Err(e)) => {
                 let _ = join.join();
                 Err(e)
@@ -2381,7 +2560,10 @@ mod batch_io_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         got.sort();
-        assert_eq!(got, vec![b"one".to_vec(), b"three".to_vec(), b"two".to_vec()]);
+        assert_eq!(
+            got,
+            vec![b"one".to_vec(), b"three".to_vec(), b"two".to_vec()]
+        );
     }
 }
 
@@ -2459,11 +2641,8 @@ mod uapi_tests {
         assert!(merged.contains("allowed_ip=10.0.0.3/32"));
 
         // Endpoint can be cleared explicitly.
-        ctx.handle_set(&lines(&[
-            &format!("public_key={pk}"),
-            "endpoint=",
-        ]))
-        .unwrap();
+        ctx.handle_set(&lines(&[&format!("public_key={pk}"), "endpoint="]))
+            .unwrap();
         assert!(!ctx.handle_get().unwrap().contains("endpoint="));
     }
 
@@ -2501,7 +2680,14 @@ mod uapi_tests {
             "allowed_ip=10.0.0.1/32",
         ]))
         .unwrap();
-        let gid = *ctx.state.read().unwrap().peer_owner.values().next().unwrap();
+        let gid = *ctx
+            .state
+            .read()
+            .unwrap()
+            .peer_owner
+            .values()
+            .next()
+            .unwrap();
         ctx.metrics.lock().unwrap().insert(
             gid,
             UapiPeerMetrics {

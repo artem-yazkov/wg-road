@@ -274,7 +274,8 @@ pub fn create_response(
     h = hash(&hbuf);
 
     chaining_key = kdf1(&chaining_key, &eph_public);
-    let ss = dh(&eph_private, &state.initiator_ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
+    let ss =
+        dh(&eph_private, &state.initiator_ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
     chaining_key = kdf1(&chaining_key, &ss);
     let ss = dh(&eph_private, &state.initiator_static).map_err(|_| HandshakeError::InvalidKey)?;
     chaining_key = kdf1(&chaining_key, &ss);
@@ -288,8 +289,7 @@ pub fn create_response(
     hbuf.extend_from_slice(&temp2);
     h = hash(&hbuf);
 
-    let encrypted_nothing =
-        aead_encrypt(&key, 0, &[], &h).map_err(|_| HandshakeError::Decrypt)?;
+    let encrypted_nothing = aead_encrypt(&key, 0, &[], &h).map_err(|_| HandshakeError::Decrypt)?;
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&encrypted_nothing);
@@ -367,8 +367,8 @@ pub fn process_response(
     hbuf.extend_from_slice(&temp2);
     h = hash(&hbuf);
 
-    let nothing = aead_decrypt(&key, 0, &msg.encrypted_nothing, &h)
-        .map_err(|_| HandshakeError::Decrypt)?;
+    let nothing =
+        aead_decrypt(&key, 0, &msg.encrypted_nothing, &h).map_err(|_| HandshakeError::Decrypt)?;
     if !nothing.is_empty() {
         return Err(HandshakeError::InvalidMessage);
     }
@@ -403,7 +403,11 @@ pub fn create_cookie_reply(
     let encrypted = xaead_encrypt(&key, &nonce, cookie, last_mac1).expect("cookie encryption");
     let mut encrypted_cookie = [0u8; 32];
     encrypted_cookie.copy_from_slice(&encrypted);
-    CookieReply { receiver_index, nonce, encrypted_cookie }
+    CookieReply {
+        receiver_index,
+        nonce,
+        encrypted_cookie,
+    }
 }
 
 /// Decrypt a cookie reply sent by a peer. `last_mac1` is MAC1 of the message we sent.
@@ -468,8 +472,7 @@ mod tests {
         let (init_state, init_msg) =
             create_initiation(&i_priv, &i_pub, &r_pub, 1, [1u8; 12], None).unwrap();
         let rstate = process_initiation(&r_priv, &r_pub, &init_msg).unwrap();
-        let (_rkeys, resp_msg) =
-            create_response(&rstate, &r_priv, &r_pub, &psk, 2, None).unwrap();
+        let (_rkeys, resp_msg) = create_response(&rstate, &r_priv, &r_pub, &psk, 2, None).unwrap();
         assert!(process_response(&init_state, &i_priv, &i_pub, &random_key(), &resp_msg).is_err());
 
         // tampered static ciphertext fails
@@ -509,7 +512,9 @@ mod tests {
         let mut bad = resp_msg.clone();
         bad[70] ^= 0x01;
         assert_eq!(
-            process_response(&init_state, &i_priv, &i_pub, &psk, &bad).err().unwrap(),
+            process_response(&init_state, &i_priv, &i_pub, &psk, &bad)
+                .err()
+                .unwrap(),
             HandshakeError::InvalidMac1
         );
     }

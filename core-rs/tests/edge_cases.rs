@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use core_rs::constants::REJECT_AFTER_MESSAGES;
 use core_rs::crypto::{public_key, random_key};
 use core_rs::engine::{Action, Engine, EngineError, PeerConfig};
@@ -7,6 +6,7 @@ use core_rs::ipnet::AllowedIp;
 use core_rs::messages::{CookieReply, TransportData};
 use core_rs::runtime::{parse_runtime_peer, Runtime, RuntimeConfig, RuntimePeer};
 use core_rs::session::{Session, TransportError};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 
 fn ipv4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = 20 + payload.len();
@@ -45,7 +45,14 @@ struct Pair {
 
 impl Pair {
     fn new(under_load_server: bool, psk: Option<[u8; 32]>) -> Self {
-        Self::new_custom(under_load_server, psk, "10.99.0.0/24", "10.99.0.0/24", false, None)
+        Self::new_custom(
+            under_load_server,
+            psk,
+            "10.99.0.0/24",
+            "10.99.0.0/24",
+            false,
+            None,
+        )
     }
 
     fn new_custom(
@@ -92,7 +99,8 @@ impl Pair {
     }
 
     fn pump(&mut self, from_client: bool, actions: Vec<Action>) {
-        let mut stack: Vec<(bool, Action)> = actions.into_iter().map(|a| (from_client, a)).collect();
+        let mut stack: Vec<(bool, Action)> =
+            actions.into_iter().map(|a| (from_client, a)).collect();
         let mut guard = 0;
         while let Some((fc, action)) = stack.pop() {
             guard += 1;
@@ -184,7 +192,9 @@ fn timer_handshake_attempt_gives_up_and_queue_is_cleared() {
     let mut actions = Vec::new();
     c.send_ip_packet(0, &pkt, &mut actions).unwrap();
     assert_eq!(c.queued_packets(0), 1);
-    assert!(actions.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)));
+    assert!(actions
+        .iter()
+        .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)));
 
     let mut t = 0u64;
     let mut saw_retry = false;
@@ -192,18 +202,30 @@ fn timer_handshake_attempt_gives_up_and_queue_is_cleared() {
         t += 2_500;
         actions.clear();
         c.tick(t, &mut actions);
-        if actions.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)) {
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1))
+        {
             saw_retry = true;
         }
     }
-    assert!(saw_retry, "handshake initiation should be retried before timeout");
-    assert_eq!(c.queued_packets(0), 0, "queue is cleared after REKEY_ATTEMPT_TIME");
+    assert!(
+        saw_retry,
+        "handshake initiation should be retried before timeout"
+    );
+    assert_eq!(
+        c.queued_packets(0),
+        0,
+        "queue is cleared after REKEY_ATTEMPT_TIME"
+    );
     assert!(!c.peer_is_established(0));
 
     // After giving up, ticks alone must not restart handshakes.
     actions.clear();
     c.tick(100_000, &mut actions);
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)));
+    assert!(!actions
+        .iter()
+        .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)));
 
     // A newly queued packet resets the attempt timer and eventually retries.
     let mut actions = Vec::new();
@@ -212,7 +234,10 @@ fn timer_handshake_attempt_gives_up_and_queue_is_cleared() {
     for step in 1..=5 {
         actions.clear();
         c.tick(100_001 + step * 6_000, &mut actions);
-        if actions.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)) {
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1))
+        {
             return;
         }
     }
@@ -252,7 +277,9 @@ fn timer_initiates_handshake_when_sent_without_receiving() {
     actions.clear();
     p.c.tick(16_000, &mut actions);
     assert!(
-        actions.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
         "expected new handshake initiation after send-without-receive timeout"
     );
 }
@@ -293,7 +320,11 @@ fn cookie_previous_secret_accepted_after_rotation() {
         .into_iter()
         .find(|d| d.len() == 148 && d[0] == 1)
         .expect("retry initiation with cookie");
-    assert_ne!(&init[132..148], &[0u8; 16], "mac2 must be populated with cookie");
+    assert_ne!(
+        &init[132..148],
+        &[0u8; 16],
+        "mac2 must be populated with cookie"
+    );
 
     // Rotate the server's cookie secret without delivering the initiation yet.
     p.now = 120_001;
@@ -302,13 +333,15 @@ fn cookie_previous_secret_accepted_after_rotation() {
 
     // The old cookie is still valid for one rotation (previous secret).
     let mut out = Vec::new();
-    p.s.handle_datagram(120_001, p.c_addr, &init, &mut out).unwrap();
+    p.s.handle_datagram(120_001, p.c_addr, &init, &mut out)
+        .unwrap();
     let resp = data_actions(&out)
         .into_iter()
         .find(|d| d.len() == 92 && d[0] == 2)
         .expect("handshake response after rotation");
     let mut out2 = Vec::new();
-    p.c.handle_datagram(120_001, p.s_addr, &resp, &mut out2).unwrap();
+    p.c.handle_datagram(120_001, p.s_addr, &resp, &mut out2)
+        .unwrap();
     assert!(p.c.peer_is_established(0));
     // Flush queued packet/confirmation to the server.
     p.pump(true, out2);
@@ -363,8 +396,12 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
     })
     .unwrap();
     let mut init_actions = Vec::new();
-    c.send_ip_packet(0, &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"x"), &mut init_actions)
-        .unwrap();
+    c.send_ip_packet(
+        0,
+        &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"x"),
+        &mut init_actions,
+    )
+    .unwrap();
     let init = data_actions(&init_actions)
         .into_iter()
         .find(|d| d[0] == 1)
@@ -377,19 +414,31 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
     // Wrong receiver index -> UnknownPeer.
     let wrong = create_cookie_reply(&s_pub, sender_index ^ 0xFFFF, &mac1, &cookie).encode();
     let mut out = Vec::new();
-    assert_eq!(c.handle_datagram(100, s_addr, &wrong, &mut out), Err(EngineError::UnknownPeer));
+    assert_eq!(
+        c.handle_datagram(100, s_addr, &wrong, &mut out),
+        Err(EngineError::UnknownPeer)
+    );
 
     // Tampered encrypted cookie -> Handshake error.
     let mut tampered = create_cookie_reply(&s_pub, sender_index, &mac1, &cookie).encode();
     tampered[40] ^= 0x80;
-    assert_eq!(c.handle_datagram(100, s_addr, &tampered, &mut out), Err(EngineError::Handshake));
+    assert_eq!(
+        c.handle_datagram(100, s_addr, &tampered, &mut out),
+        Err(EngineError::Handshake)
+    );
 
     // Malformed cookie reply length/type.
-    assert_eq!(c.handle_datagram(100, s_addr, &wrong[..10], &mut out), Err(EngineError::InvalidMessage));
+    assert_eq!(
+        c.handle_datagram(100, s_addr, &wrong[..10], &mut out),
+        Err(EngineError::InvalidMessage)
+    );
     let parsed = CookieReply::parse(&wrong).unwrap();
     let mut bad_type = parsed.encode();
     bad_type[0] = 99;
-    assert_eq!(c.handle_datagram(100, s_addr, &bad_type, &mut out), Err(EngineError::InvalidMessage));
+    assert_eq!(
+        c.handle_datagram(100, s_addr, &bad_type, &mut out),
+        Err(EngineError::InvalidMessage)
+    );
 
     // Under-load server must reject bad mac1 silently (no cookie reply).
     let mut s = Engine::new(s_priv, true);
@@ -401,7 +450,8 @@ fn cookie_reply_edge_cases_and_invalid_mac1_under_load() {
         persistent_keepalive_secs: None,
     })
     .unwrap();
-    let (_, mut bad_init) = create_initiation(&c_priv, &c_pub, &s_pub, 77, [5u8; 12], None).unwrap();
+    let (_, mut bad_init) =
+        create_initiation(&c_priv, &c_pub, &s_pub, 77, [5u8; 12], None).unwrap();
     bad_init[120] ^= 1; // corrupt mac1
     let mut server_out = Vec::new();
     assert_eq!(
@@ -434,16 +484,24 @@ fn timestamp_stale_and_equal_are_rejected() {
     s.handle_datagram(0, c_addr, &init10, &mut out).unwrap();
 
     let (_, init9) = create_initiation(&c_priv, &c_pub, &s_pub, 2, [9u8; 12], None).unwrap();
-    assert_eq!(s.handle_datagram(1, c_addr, &init9, &mut out), Err(EngineError::Replay));
+    assert_eq!(
+        s.handle_datagram(1, c_addr, &init9, &mut out),
+        Err(EngineError::Replay)
+    );
 
     let (_, init10_again) =
         create_initiation(&c_priv, &c_pub, &s_pub, 3, [10u8; 12], None).unwrap();
-    assert_eq!(s.handle_datagram(2, c_addr, &init10_again, &mut out), Err(EngineError::Replay));
+    assert_eq!(
+        s.handle_datagram(2, c_addr, &init10_again, &mut out),
+        Err(EngineError::Replay)
+    );
 
     let (_, init11) = create_initiation(&c_priv, &c_pub, &s_pub, 4, [11u8; 12], None).unwrap();
     out.clear();
     s.handle_datagram(3, c_addr, &init11, &mut out).unwrap();
-    assert!(out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 2)));
+    assert!(out
+        .iter()
+        .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 2)));
 }
 
 #[test]
@@ -453,10 +511,14 @@ fn handshake_response_wrong_receiver_index_and_replay() {
     let pkt = ipv4([10, 99, 0, 1], [10, 99, 0, 2], b"payload");
     let mut actions = Vec::new();
     p.c.send_ip_packet(0, &pkt, &mut actions).unwrap();
-    let init = data_actions(&actions).into_iter().find(|d| d[0] == 1).unwrap();
+    let init = data_actions(&actions)
+        .into_iter()
+        .find(|d| d[0] == 1)
+        .unwrap();
 
     let mut server_out = Vec::new();
-    p.s.handle_datagram(0, p.c_addr, &init, &mut server_out).unwrap();
+    p.s.handle_datagram(0, p.c_addr, &init, &mut server_out)
+        .unwrap();
     let resp = data_actions(&server_out)
         .into_iter()
         .find(|d| d[0] == 2)
@@ -466,7 +528,10 @@ fn handshake_response_wrong_receiver_index_and_replay() {
     let mut bad = resp.clone();
     bad[8] ^= 0x01;
     let mut out = Vec::new();
-    assert_eq!(p.c.handle_datagram(100, p.s_addr, &bad, &mut out), Err(EngineError::UnknownPeer));
+    assert_eq!(
+        p.c.handle_datagram(100, p.s_addr, &bad, &mut out),
+        Err(EngineError::UnknownPeer)
+    );
 
     // Valid response establishes the session.
     p.c.handle_datagram(100, p.s_addr, &resp, &mut out).unwrap();
@@ -474,7 +539,10 @@ fn handshake_response_wrong_receiver_index_and_replay() {
 
     // Replaying the response after the initiator state is consumed is rejected.
     let mut out2 = Vec::new();
-    assert_eq!(p.c.handle_datagram(101, p.s_addr, &resp, &mut out2), Err(EngineError::UnknownPeer));
+    assert_eq!(
+        p.c.handle_datagram(101, p.s_addr, &resp, &mut out2),
+        Err(EngineError::UnknownPeer)
+    );
 
     // Truncated response is malformed.
     let mut out3 = Vec::new();
@@ -498,18 +566,28 @@ fn simultaneous_handshake_both_sides() {
 
     // Both process the remote initiation and produce responses.
     let mut s_out = Vec::new();
-    p.s.handle_datagram(0, p.c_addr, &init_c, &mut s_out).unwrap();
-    let resp_s = data_actions(&s_out).into_iter().find(|d| d[0] == 2).unwrap();
+    p.s.handle_datagram(0, p.c_addr, &init_c, &mut s_out)
+        .unwrap();
+    let resp_s = data_actions(&s_out)
+        .into_iter()
+        .find(|d| d[0] == 2)
+        .unwrap();
     let mut c_out = Vec::new();
-    p.c.handle_datagram(0, p.s_addr, &init_s, &mut c_out).unwrap();
-    let resp_c = data_actions(&c_out).into_iter().find(|d| d[0] == 2).unwrap();
+    p.c.handle_datagram(0, p.s_addr, &init_s, &mut c_out)
+        .unwrap();
+    let resp_c = data_actions(&c_out)
+        .into_iter()
+        .find(|d| d[0] == 2)
+        .unwrap();
 
     // Both process responses to their own initiations.
     let mut c_after = Vec::new();
-    p.c.handle_datagram(1, p.s_addr, &resp_s, &mut c_after).unwrap();
+    p.c.handle_datagram(1, p.s_addr, &resp_s, &mut c_after)
+        .unwrap();
     p.pump(true, c_after);
     let mut s_after = Vec::new();
-    p.s.handle_datagram(1, p.c_addr, &resp_c, &mut s_after).unwrap();
+    p.s.handle_datagram(1, p.c_addr, &resp_c, &mut s_after)
+        .unwrap();
     p.pump(false, s_after);
     assert!(p.c.peer_is_established(0));
     assert!(p.s.peer_is_established(0));
@@ -519,7 +597,10 @@ fn simultaneous_handshake_both_sides() {
     p.delivered_s.clear();
     p.delivered_c.clear();
     p.client_send(b"to-server");
-    assert!(p.delivered_s.iter().any(|(_, pkt)| pkt.ends_with(b"to-server")));
+    assert!(p
+        .delivered_s
+        .iter()
+        .any(|(_, pkt)| pkt.ends_with(b"to-server")));
     p.server_send(b"to-client");
     assert!(p.delivered_c.iter().any(|pkt| pkt.ends_with(b"to-client")));
 }
@@ -539,21 +620,36 @@ fn duplicate_initiation_replaces_pending_session() {
     let init2 = data_actions(&a2).into_iter().find(|d| d[0] == 1).unwrap();
 
     let mut s_out1 = Vec::new();
-    p.s.handle_datagram(6000, p.c_addr, &init1, &mut s_out1).unwrap();
-    let resp1 = data_actions(&s_out1).into_iter().find(|d| d[0] == 2).unwrap();
+    p.s.handle_datagram(6000, p.c_addr, &init1, &mut s_out1)
+        .unwrap();
+    let resp1 = data_actions(&s_out1)
+        .into_iter()
+        .find(|d| d[0] == 2)
+        .unwrap();
     let mut s_out2 = Vec::new();
-    p.s.handle_datagram(6000, p.c_addr, &init2, &mut s_out2).unwrap();
-    let resp2 = data_actions(&s_out2).into_iter().find(|d| d[0] == 2).unwrap();
+    p.s.handle_datagram(6000, p.c_addr, &init2, &mut s_out2)
+        .unwrap();
+    let resp2 = data_actions(&s_out2)
+        .into_iter()
+        .find(|d| d[0] == 2)
+        .unwrap();
 
     // First response refers to the superseded initiation.
     let mut out = Vec::new();
-    assert_eq!(p.c.handle_datagram(6001, p.s_addr, &resp1, &mut out), Err(EngineError::UnknownPeer));
+    assert_eq!(
+        p.c.handle_datagram(6001, p.s_addr, &resp1, &mut out),
+        Err(EngineError::UnknownPeer)
+    );
     let mut out2 = Vec::new();
-    p.c.handle_datagram(6001, p.s_addr, &resp2, &mut out2).unwrap();
+    p.c.handle_datagram(6001, p.s_addr, &resp2, &mut out2)
+        .unwrap();
     assert!(p.c.peer_is_established(0));
     p.pump(true, out2);
     assert!(p.s.peer_is_established(0));
-    assert!(p.delivered_s.iter().any(|(_, pkt)| pkt.ends_with(b"payload")));
+    assert!(p
+        .delivered_s
+        .iter()
+        .any(|(_, pkt)| pkt.ends_with(b"payload")));
 }
 
 #[test]
@@ -668,10 +764,17 @@ fn longest_prefix_routing_duplicate_peer_and_ipv6() {
     assert_eq!(e.send_ip_packet(0, &to_10_1, &mut actions), Ok(1));
     let to_10_2 = ipv4([10, 0, 0, 1], [10, 2, 3, 4], b"b");
     assert_eq!(e.send_ip_packet(0, &to_10_2, &mut actions), Ok(0));
-    let to_v6 = ipv6([0; 16], Ipv6Addr::from_str_radix_fallback("fd00::1").octets(), b"c");
+    let to_v6 = ipv6(
+        [0; 16],
+        Ipv6Addr::from_str_radix_fallback("fd00::1").octets(),
+        b"c",
+    );
     assert_eq!(e.send_ip_packet(0, &to_v6, &mut actions), Ok(2));
     let no_route = ipv4([10, 0, 0, 1], [11, 0, 0, 1], b"d");
-    assert_eq!(e.send_ip_packet(0, &no_route, &mut actions), Err(EngineError::NoRoute));
+    assert_eq!(
+        e.send_ip_packet(0, &no_route, &mut actions),
+        Err(EngineError::NoRoute)
+    );
     assert_eq!(e.queued_packets(0), 1);
     assert_eq!(e.queued_packets(1), 1);
     assert_eq!(e.queued_packets(2), 1);
@@ -779,26 +882,36 @@ fn multiple_peers_exchange_data_on_one_engine() {
     let reply1 = ipv4([10, 99, 1, 2], [10, 99, 1, 1], b"reply1");
     let mut ra = Vec::new();
     assert_eq!(s.send_ip_packet(5, &reply1, &mut ra), Ok(0));
-    let d1 = ra.iter().find_map(|a| match a {
-        Action::SendDatagram { dest, data, .. } => Some((*dest, data.clone())),
-        _ => None,
-    }).unwrap();
+    let d1 = ra
+        .iter()
+        .find_map(|a| match a {
+            Action::SendDatagram { dest, data, .. } => Some((*dest, data.clone())),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(d1.0, c1_addr);
     let mut c1o = Vec::new();
     c1.handle_datagram(6, s_addr, &d1.1, &mut c1o).unwrap();
-    assert!(c1o.iter().any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"reply1"))));
+    assert!(c1o
+        .iter()
+        .any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"reply1"))));
 
     let reply2 = ipv4([10, 99, 2, 2], [10, 99, 2, 1], b"reply2");
     let mut ra2 = Vec::new();
     assert_eq!(s.send_ip_packet(7, &reply2, &mut ra2), Ok(1));
-    let d2 = ra2.iter().find_map(|a| match a {
-        Action::SendDatagram { dest, data, .. } => Some((*dest, data.clone())),
-        _ => None,
-    }).unwrap();
+    let d2 = ra2
+        .iter()
+        .find_map(|a| match a {
+            Action::SendDatagram { dest, data, .. } => Some((*dest, data.clone())),
+            _ => None,
+        })
+        .unwrap();
     assert_eq!(d2.0, c2_addr);
     let mut c2o = Vec::new();
     c2.handle_datagram(8, s_addr, &d2.1, &mut c2o).unwrap();
-    assert!(c2o.iter().any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"reply2"))));
+    assert!(c2o
+        .iter()
+        .any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"reply2"))));
 }
 
 #[test]
@@ -810,7 +923,8 @@ fn endpoint_roaming_only_updates_on_authenticated_packets() {
 
     // Garbage must not change the endpoint.
     let mut out = Vec::new();
-    let _ = p.s.handle_datagram(100, attacker, b"not wireguard", &mut out);
+    let _ =
+        p.s.handle_datagram(100, attacker, b"not wireguard", &mut out);
     assert_eq!(p.s.peer_endpoint(0), Some(p.c_addr));
 
     // Capture an authenticated transport packet and deliver it from a new source address.
@@ -820,9 +934,12 @@ fn endpoint_roaming_only_updates_on_authenticated_packets() {
     p.c.send_ip_packet(1000, &pkt, &mut ca).unwrap();
     let data = data_actions(&ca).into_iter().find(|d| d[0] == 4).unwrap();
     let mut s_out = Vec::new();
-    p.s.handle_datagram(1000, attacker, &data, &mut s_out).unwrap();
+    p.s.handle_datagram(1000, attacker, &data, &mut s_out)
+        .unwrap();
     assert_eq!(p.s.peer_endpoint(0), Some(attacker));
-    assert!(s_out.iter().any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"roamed"))));
+    assert!(s_out
+        .iter()
+        .any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"roamed"))));
 
     // Server reply now goes to the roamed endpoint.
     p.now = 1001;
@@ -862,12 +979,16 @@ fn transport_unknown_receiver_and_previous_session_decrypt() {
     p.delivered_s.clear();
     p.client_send(b"trigger-rekey");
     assert_eq!(p.c.stats().rekeys, 1);
-    assert!(p.delivered_s.iter().any(|(_, pkt)| pkt.ends_with(b"trigger-rekey")));
+    assert!(p
+        .delivered_s
+        .iter()
+        .any(|(_, pkt)| pkt.ends_with(b"trigger-rekey")));
 
     // Deliver the delayed old-session packet: it must be accepted via `previous`.
     p.now = 121_001;
     let mut out = Vec::new();
-    p.s.handle_datagram(121_001, p.c_addr, &delayed_data, &mut out).unwrap();
+    p.s.handle_datagram(121_001, p.c_addr, &delayed_data, &mut out)
+        .unwrap();
     assert!(out.iter().any(|a| matches!(a, Action::DeliverPacket { packet, .. } if packet.ends_with(b"delayed-old-session"))));
 }
 
@@ -901,15 +1022,28 @@ fn queue_overflow_drops_oldest_and_session_limits() {
     let too_big = vec![0x55u8; 65_520];
     assert_eq!(a.encrypt(&too_big, 0).err(), Some(TransportError::TooLarge));
     a.send_counter = REJECT_AFTER_MESSAGES;
-    assert_eq!(a.encrypt(b"x", 0).err(), Some(TransportError::TooManyMessages));
+    assert_eq!(
+        a.encrypt(b"x", 0).err(),
+        Some(TransportError::TooManyMessages)
+    );
     let high_counter = TransportData::encode_header(2, REJECT_AFTER_MESSAGES, &[0u8; 32]);
-    assert_eq!(b.decrypt(&high_counter, 0).err(), Some(TransportError::TooManyMessages));
+    assert_eq!(
+        b.decrypt(&high_counter, 0).err(),
+        Some(TransportError::TooManyMessages)
+    );
 }
 
 #[test]
 fn combined_psk_cookie_and_persistent_keepalive() {
     let psk = random_key();
-    let mut p = Pair::new_custom(true, Some(psk), "10.99.0.0/24", "10.99.0.0/24", false, Some(1));
+    let mut p = Pair::new_custom(
+        true,
+        Some(psk),
+        "10.99.0.0/24",
+        "10.99.0.0/24",
+        false,
+        Some(1),
+    );
     p.client_send(b"psk-cookie");
     assert_eq!(p.s.stats().cookies_sent, 1);
     assert!(!p.c.peer_is_established(0));
@@ -917,7 +1051,10 @@ fn combined_psk_cookie_and_persistent_keepalive() {
     p.tick_both(6000);
     assert!(p.c.peer_is_established(0));
     assert!(p.s.peer_is_established(0));
-    assert!(p.delivered_s.iter().any(|(_, pkt)| pkt.ends_with(b"psk-cookie")));
+    assert!(p
+        .delivered_s
+        .iter()
+        .any(|(_, pkt)| pkt.ends_with(b"psk-cookie")));
 
     // Persistent keepalive interval 1s sends an empty transport packet.
     let mut actions = Vec::new();
@@ -974,9 +1111,14 @@ fn runtime_start_error_paths() {
     let key = random_key();
     assert!(parse_runtime_peer(key, None, None, &[], None).is_err());
     assert!(parse_runtime_peer(key, None, None, &["bad-cidr".to_string()], None).is_err());
-    let peer: RuntimePeer =
-        parse_runtime_peer(key, None, Some("127.0.0.1:1234".parse().unwrap()), &["10.0.0.0/8".into()], Some(25))
-            .unwrap();
+    let peer: RuntimePeer = parse_runtime_peer(
+        key,
+        None,
+        Some("127.0.0.1:1234".parse().unwrap()),
+        &["10.0.0.0/8".into()],
+        Some(25),
+    )
+    .unwrap();
     assert_eq!(peer.allowed_ips.len(), 1);
     assert_eq!(peer.persistent_keepalive_secs, Some(25));
 }

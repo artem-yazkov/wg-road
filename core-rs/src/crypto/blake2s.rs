@@ -1,8 +1,7 @@
 //! Minimal, self-contained BLAKE2s (RFC 7693) with unkeyed and keyed modes.
 
 const IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
-    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
 const SIGMA: [[usize; 16]; 10] = [
@@ -49,7 +48,13 @@ impl Blake2s {
         assert!(key.len() <= 32);
         let mut h = IV;
         h[0] ^= 0x0101_0000 ^ ((key.len() as u32) << 8) ^ (outlen as u32);
-        let mut s = Self { h, t: 0, buf: [0u8; 64], buflen: 0, outlen };
+        let mut s = Self {
+            h,
+            t: 0,
+            buf: [0u8; 64],
+            buflen: 0,
+            outlen,
+        };
         if !key.is_empty() {
             let mut block = [0u8; 64];
             block[..key.len()].copy_from_slice(key);

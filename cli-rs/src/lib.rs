@@ -1,11 +1,11 @@
+use core_rs::engine::Stats;
+use core_rs::runtime::{parse_runtime_peer, AnalyticsHandle, Runtime, RuntimeConfig, RuntimePeer};
+use core_rs::{parse_key_base64, Engine};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use core_rs::engine::Stats;
-use core_rs::runtime::{parse_runtime_peer, AnalyticsHandle, Runtime, RuntimeConfig, RuntimePeer};
-use core_rs::{parse_key_base64, Engine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -124,7 +124,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--mtu" => {
                 let v = need("--mtu")?;
-                o.mtu = Some(v.parse::<u16>().map_err(|_| format!("invalid mtu value: {v}"))?);
+                o.mtu = Some(
+                    v.parse::<u16>()
+                        .map_err(|_| format!("invalid mtu value: {v}"))?,
+                );
             }
             "--persistent-keepalive" => {
                 let v = need("--persistent-keepalive")?;
@@ -157,7 +160,9 @@ fn build_config(role: Role, o: CliOptions) -> Result<(RuntimeConfig, Option<Stri
             cfg.private_key = parse_key_base64(&pk)?;
         }
         if let Some(l) = o.listen {
-            cfg.listen = l.parse().map_err(|e| format!("invalid --listen address: {e}"))?;
+            cfg.listen = l
+                .parse()
+                .map_err(|e| format!("invalid --listen address: {e}"))?;
         }
         if let Some(t) = o.tun {
             cfg.tun_name = t;
@@ -330,7 +335,10 @@ fn request_authorized(request: &str, token: Option<&str>) -> bool {
             }
         }
     }
-    auth_bearer || api_key.map(|k| constant_time_eq(k.as_bytes(), expected)).unwrap_or(false)
+    auth_bearer
+        || api_key
+            .map(|k| constant_time_eq(k.as_bytes(), expected))
+            .unwrap_or(false)
 }
 
 fn http_response_for(request: &str, analytics: &AnalyticsHandle, token: Option<&str>) -> String {
@@ -408,7 +416,11 @@ fn http_response_for(request: &str, analytics: &AnalyticsHandle, token: Option<&
     )
 }
 
-fn handle_rest_stream(mut stream: std::net::TcpStream, analytics: &AnalyticsHandle, token: Option<&str>) {
+fn handle_rest_stream(
+    mut stream: std::net::TcpStream,
+    analytics: &AnalyticsHandle,
+    token: Option<&str>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut buf = [0u8; 4096];
@@ -457,10 +469,11 @@ pub fn run(role: Role, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let print_stats = opts.print_stats;
-    let rest_token = opts
-        .rest_token
-        .clone()
-        .or_else(|| std::env::var("WG_REST_TOKEN").ok().filter(|s| !s.is_empty()));
+    let rest_token = opts.rest_token.clone().or_else(|| {
+        std::env::var("WG_REST_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
     let (config, rest) = build_config(role, opts)?;
 
     STOP.store(false, Ordering::SeqCst);
@@ -511,7 +524,6 @@ pub fn core_engine_type_available() -> bool {
     std::any::type_name::<Engine>().contains("Engine")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,7 +536,11 @@ mod tests {
     #[test]
     fn rest_response_builder_handles_routes_and_methods() {
         let analytics = sample_analytics();
-        let body = http_response_for("GET /analytics HTTP/1.1\r\nHost: x\r\n\r\n", &analytics, None);
+        let body = http_response_for(
+            "GET /analytics HTTP/1.1\r\nHost: x\r\n\r\n",
+            &analytics,
+            None,
+        );
         assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(body.contains("\"tcp\":{\"opened\":0,\"closed\":0,\"active\":0,\"failed\":0}"));
         assert!(body.contains("\"public_key\":\"KEY0\""));
@@ -532,19 +548,28 @@ mod tests {
         assert!(body.contains("\"total_peers\":2"));
 
         // Pagination and peer filtering.
-        let page = http_response_for("GET /analytics?offset=1&limit=1 HTTP/1.1\r\n\r\n", &analytics, None);
+        let page = http_response_for(
+            "GET /analytics?offset=1&limit=1 HTTP/1.1\r\n\r\n",
+            &analytics,
+            None,
+        );
         assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(page.contains("\"total_peers\":2"));
         assert!(page.contains("\"offset\":1,\"limit\":1"));
         assert!(page.contains("\"public_key\":\"KEY1\""));
         assert!(!page.contains("\"public_key\":\"KEY0\""));
 
-        let filtered = http_response_for("GET /analytics?peer=1 HTTP/1.1\r\n\r\n", &analytics, None);
+        let filtered =
+            http_response_for("GET /analytics?peer=1 HTTP/1.1\r\n\r\n", &analytics, None);
         assert!(filtered.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(filtered.contains("\"peer\":1"));
         assert!(!filtered.contains("\"peer\":0"));
 
-        let bad = http_response_for("GET /analytics?limit=abc HTTP/1.1\r\n\r\n", &analytics, None);
+        let bad = http_response_for(
+            "GET /analytics?limit=abc HTTP/1.1\r\n\r\n",
+            &analytics,
+            None,
+        );
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
         let metrics = http_response_for("GET /metrics?x=1 HTTP/1.1\r\n\r\n", &analytics, None);
@@ -569,7 +594,11 @@ mod tests {
         assert!(post.contains("method not allowed"));
 
         // Token authentication.
-        let unauth = http_response_for("GET /analytics HTTP/1.1\r\n\r\n", &analytics, Some("secret"));
+        let unauth = http_response_for(
+            "GET /analytics HTTP/1.1\r\n\r\n",
+            &analytics,
+            Some("secret"),
+        );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         let bearer = http_response_for(
             "GET /analytics HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n",
@@ -605,7 +634,13 @@ mod tests {
             "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
         );
         std::fs::write(path, text).unwrap();
-        let opts = parse_args(&["--config".into(), path.into(), "--workers".into(), "3".into()]).unwrap();
+        let opts = parse_args(&[
+            "--config".into(),
+            path.into(),
+            "--workers".into(),
+            "3".into(),
+        ])
+        .unwrap();
         let (cfg, rest) = build_config(Role::Server, opts).unwrap();
         assert_eq!(cfg.peers.len(), 2);
         assert_eq!(cfg.workers, 3);

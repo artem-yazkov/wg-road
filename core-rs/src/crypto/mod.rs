@@ -120,39 +120,85 @@ fn nonce12(counter: u64) -> [u8; 12] {
     n
 }
 
-pub fn aead_encrypt(key: &Key32, counter: u64, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub fn aead_encrypt(
+    key: &Key32,
+    counter: u64,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = nonce12(counter);
     cipher
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::Aead)
 }
 
-pub fn aead_decrypt(key: &Key32, counter: u64, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub fn aead_decrypt(
+    key: &Key32,
+    counter: u64,
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = nonce12(counter);
     cipher
-        .decrypt(Nonce::from_slice(&nonce), Payload { msg: ciphertext, aad })
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::Aead)
 }
 
-pub fn xaead_encrypt(key: &Key32, nonce: &[u8; 24], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub fn xaead_encrypt(
+    key: &Key32,
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
     cipher
-        .encrypt(XNonce::from_slice(nonce), Payload { msg: plaintext, aad })
+        .encrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::Aead)
 }
 
-pub fn xaead_decrypt(key: &Key32, nonce: &[u8; 24], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+pub fn xaead_decrypt(
+    key: &Key32,
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
     let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
     cipher
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ciphertext, aad })
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::Aead)
 }
 
 /// TAI64N as used by WireGuard (same encoding as wireguard-go).
 pub fn tai64n_now() -> [u8; 12] {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let d = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
     let secs = 0x4000_0000_0000_000a_u64.wrapping_add(d.as_secs());
     let nanos = d.subsec_nanos();
     let mut out = [0u8; 12];
@@ -203,7 +249,10 @@ mod tests {
 
         let nonce = [9u8; 24];
         let xct = xaead_encrypt(&key, &nonce, b"cookie", b"mac1").unwrap();
-        assert_eq!(xaead_decrypt(&key, &nonce, &xct, b"mac1").unwrap(), b"cookie");
+        assert_eq!(
+            xaead_decrypt(&key, &nonce, &xct, b"mac1").unwrap(),
+            b"cookie"
+        );
         assert!(xaead_decrypt(&key, &nonce, &xct, b"other").is_err());
     }
 
@@ -212,7 +261,10 @@ mod tests {
         let t = tai64n_now();
         let secs = u64::from_be_bytes(t[0..8].try_into().unwrap());
         assert!(secs >= 0x4000_0000_0000_000a);
-        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         assert_eq!(secs, 0x4000_0000_0000_000a + now_secs);
     }
 }

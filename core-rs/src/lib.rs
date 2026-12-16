@@ -21,8 +21,10 @@ pub mod tcp;
 
 pub use engine::{Action, Engine, EngineError, PeerConfig, Stats};
 pub use ipnet::{AllowedIp, RouteTable};
+pub use messages::{
+    MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESPONSE, MSG_TRANSPORT_DATA,
+};
 pub use tcp::{analytics_json, Analytics, AnalyticsSnapshot, PeerTcpStats, TcpStats, TrafficStats};
-pub use messages::{MSG_COOKIE_REPLY, MSG_HANDSHAKE_INIT, MSG_HANDSHAKE_RESPONSE, MSG_TRANSPORT_DATA};
 
 pub fn generate_private_key() -> [u8; 32] {
     crypto::random_key()

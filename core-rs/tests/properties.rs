@@ -1,17 +1,15 @@
 //! Deterministic randomized property tests for parser, handshake, transport,
 //! cookie and AllowedIPs invariants.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core_rs::crypto::{public_key, random_key};
 use core_rs::handshake::{
-    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply, process_initiation,
-    process_response,
+    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply,
+    process_initiation, process_response,
 };
 use core_rs::ipnet::AllowedIp;
-use core_rs::messages::{
-    CookieReply, HandshakeInit, HandshakeResponse, TransportData,
-};
+use core_rs::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
 use core_rs::session::{Session, TransportError};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 struct Rng(u64);
 impl Rng {
@@ -102,8 +100,14 @@ fn property_message_parsers_and_roundtrip() {
         let ct = rng.bytes(ct_len);
         let raw = TransportData::encode_header(rng.next() as u32, rng.next(), &ct);
         let parsed = TransportData::parse(&raw).unwrap();
-        assert_eq!(parsed.receiver_index, u32::from_le_bytes(raw[4..8].try_into().unwrap()));
-        assert_eq!(parsed.counter, u64::from_le_bytes(raw[8..16].try_into().unwrap()));
+        assert_eq!(
+            parsed.receiver_index,
+            u32::from_le_bytes(raw[4..8].try_into().unwrap())
+        );
+        assert_eq!(
+            parsed.counter,
+            u64::from_le_bytes(raw[8..16].try_into().unwrap())
+        );
         assert_eq!(parsed.encrypted_packet, &ct[..]);
     }
     // Arbitrary random buffers of any length must never panic in any parser.
@@ -128,7 +132,11 @@ fn property_session_encrypt_decrypt_tamper_replay() {
         let kb = random_key();
         let mut a = Session::new(1, 2, ka, kb, 0, true);
         let mut b = Session::new(2, 1, kb, ka, 0, false);
-        let len = if rng.usize(10) == 0 { 0 } else { 1 + rng.usize(1500) };
+        let len = if rng.usize(10) == 0 {
+            0
+        } else {
+            1 + rng.usize(1500)
+        };
         let mut payload = rng.bytes(len);
         if let Some(last) = payload.last_mut() {
             *last |= 1;
@@ -151,7 +159,10 @@ fn property_session_encrypt_decrypt_tamper_replay() {
         let mut wrong = Session::new(99, 999, ka2, kb2, 0, true);
         let bad_idx = wrong.encrypt(b"x", 0).unwrap();
         let mut c = Session::new(1, 2, ka2, kb2, 0, false);
-        assert_eq!(c.decrypt(&bad_idx, 0).err(), Some(TransportError::InvalidPacket));
+        assert_eq!(
+            c.decrypt(&bad_idx, 0).err(),
+            Some(TransportError::InvalidPacket)
+        );
     }
 }
 
@@ -166,7 +177,11 @@ fn property_handshake_tamper_and_psk_cookie() {
         let psk = if i % 4 == 0 { [0u8; 32] } else { random_key() };
         let mut ts = [0u8; 12];
         ts[4..].copy_from_slice(&(i as u64 + 1).to_be_bytes());
-        let cookie = if i % 3 == 0 { Some(rng.bytes(16).try_into().unwrap()) } else { None };
+        let cookie = if i % 3 == 0 {
+            Some(rng.bytes(16).try_into().unwrap())
+        } else {
+            None
+        };
         let (init_state, init_msg) =
             create_initiation(&i_priv, &i_pub, &r_pub, 10 + i as u32, ts, cookie.as_ref()).unwrap();
 
@@ -174,7 +189,10 @@ fn property_handshake_tamper_and_psk_cookie() {
         let mut bad = init_msg.clone();
         let pos = rng.usize(132);
         bad[pos] ^= 1 << rng.usize(8);
-        assert!(process_initiation(&r_priv, &r_pub, &bad).is_err(), "pos={pos}");
+        assert!(
+            process_initiation(&r_priv, &r_pub, &bad).is_err(),
+            "pos={pos}"
+        );
 
         // Flipping mac2 only is tolerated for a non-load responder.
         let mut bad_mac2 = init_msg.clone();
@@ -193,13 +211,19 @@ fn property_handshake_tamper_and_psk_cookie() {
         let pos = 12 + rng.usize(64);
         bad_resp[pos] ^= 1 << rng.usize(8);
         // Re-create initiator state since process_response consumes only by reference (can reuse).
-        assert!(process_response(&init_state, &i_priv, &i_pub, &psk, &bad_resp).is_err(), "pos={pos}");
+        assert!(
+            process_response(&init_state, &i_priv, &i_pub, &psk, &bad_resp).is_err(),
+            "pos={pos}"
+        );
 
         // Cookie reply roundtrip and tamper property.
         let mac1: [u8; 16] = init_msg[116..132].try_into().unwrap();
         let cookie_val: [u8; 16] = rng.bytes(16).try_into().unwrap();
         let reply = create_cookie_reply(&r_pub, init_state.sender_index, &mac1, &cookie_val);
-        assert_eq!(decrypt_cookie_reply(&r_pub, &mac1, &reply).unwrap(), cookie_val);
+        assert_eq!(
+            decrypt_cookie_reply(&r_pub, &mac1, &reply).unwrap(),
+            cookie_val
+        );
         let mut bad_reply = reply;
         bad_reply.encrypted_cookie[rng.usize(32)] ^= 1;
         assert!(decrypt_cookie_reply(&r_pub, &mac1, &bad_reply).is_err());
@@ -218,7 +242,11 @@ fn property_allowed_ips_parse_display_and_match() {
         assert_eq!(parsed, net);
         assert!(parsed.contains(IpAddr::V4(v4)));
         let other: Ipv4Addr = Ipv4Addr::from(rng.next() as u32);
-        let mask: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask: u32 = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         assert_eq!(
             parsed.contains(IpAddr::V4(other)),
             (u32::from(v4) & mask) == (u32::from(other) & mask)

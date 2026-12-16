@@ -1,12 +1,10 @@
 //! Protocol engine: peers, handshakes, sessions, queues and timers without any OS I/O.
 
 use crate::constants::*;
-use crate::crypto::{
-    mac, random_bytes, random_key, tai64n_now, Key32,
-};
+use crate::crypto::{mac, random_bytes, random_key, tai64n_now, Key32};
 use crate::handshake::{
-    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply, process_initiation,
-    process_response, verify_mac1, verify_mac2, InitiatorState,
+    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply,
+    process_initiation, process_response, verify_mac1, verify_mac2, InitiatorState,
 };
 use crate::ipnet::{AllowedIp, RouteTable};
 use crate::messages::{
@@ -177,7 +175,6 @@ fn random_u32() -> u32 {
     u32::from_le_bytes(b)
 }
 
-
 fn cookie_for_secret(secret: &Key32, ip: IpAddr) -> [u8; 16] {
     match ip {
         IpAddr::V4(v4) => mac(secret, &v4.octets()),
@@ -219,7 +216,6 @@ pub fn ip_destination(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
-
 fn send_transport_packet(
     peer: &mut Peer,
     peer_idx: usize,
@@ -242,7 +238,11 @@ fn send_transport_packet(
         stats.tx_bytes += plaintext.len() as u64;
         peer.tx_bytes += plaintext.len() as u64;
     }
-    out.push(Action::SendDatagram { peer: Some(peer_idx), dest, data });
+    out.push(Action::SendDatagram {
+        peer: Some(peer_idx),
+        dest,
+        data,
+    });
     Ok(())
 }
 
@@ -290,7 +290,11 @@ impl Engine {
             under_load,
             auto_under_load: false,
             handshake_rates: HashMap::new(),
-            cookie: CookieSecrets { secret, prev_secret, rotated_ms: 0 },
+            cookie: CookieSecrets {
+                secret,
+                prev_secret,
+                rotated_ms: 0,
+            },
             last_ts: [0u8; 12],
             stats: Stats::default(),
         }
@@ -326,10 +330,7 @@ impl Engine {
             self.handshake_rates
                 .retain(|_, (window, _)| now_ms.saturating_sub(*window) < 1000);
         }
-        let entry = self
-            .handshake_rates
-            .entry(src.ip())
-            .or_insert((now_ms, 0));
+        let entry = self.handshake_rates.entry(src.ip()).or_insert((now_ms, 0));
         if now_ms.saturating_sub(entry.0) >= 1000 {
             *entry = (now_ms, 0);
         }
@@ -410,7 +411,10 @@ impl Engine {
     }
 
     pub fn remove_peer_by_pub(&mut self, public_key: &Key32) -> Result<usize, EngineError> {
-        let idx = *self.peer_by_pub.get(public_key).ok_or(EngineError::UnknownPeer)?;
+        let idx = *self
+            .peer_by_pub
+            .get(public_key)
+            .ok_or(EngineError::UnknownPeer)?;
         self.remove_peer(idx)?;
         Ok(idx)
     }
@@ -521,9 +525,13 @@ impl Engine {
                 }
             }
         }
-        for sess in [peer.current.as_ref(), peer.previous.as_ref(), peer.next.as_ref()]
-            .into_iter()
-            .flatten()
+        for sess in [
+            peer.current.as_ref(),
+            peer.previous.as_ref(),
+            peer.next.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if sess.is_expired(now_ms) {
                 add(now_ms);
@@ -763,15 +771,12 @@ impl Engine {
                 Err(e) => Err(EngineError::Transport(e)),
             }
         } else {
-            if self.total_queued >= MAX_TOTAL_QUEUED_PACKETS
-                && self.peers[idx].queue.is_empty()
-            {
+            if self.total_queued >= MAX_TOTAL_QUEUED_PACKETS && self.peers[idx].queue.is_empty() {
                 self.stats.dropped += 1;
                 return Ok(idx);
             }
             let peer = &mut self.peers[idx];
-            if peer.queue.len() >= MAX_QUEUE_DEPTH
-                || self.total_queued >= MAX_TOTAL_QUEUED_PACKETS
+            if peer.queue.len() >= MAX_QUEUE_DEPTH || self.total_queued >= MAX_TOTAL_QUEUED_PACKETS
             {
                 if peer.queue.pop_front().is_some() {
                     self.total_queued = self.total_queued.saturating_sub(1);
@@ -903,9 +908,15 @@ impl Engine {
             (peer.public_key, peer.psk)
         };
         let _ = peer_public;
-        let (keys, resp) =
-            create_response(&rstate, &local_private, &local_public, &psk, sender_index, None)
-                .map_err(|_| EngineError::Handshake)?;
+        let (keys, resp) = create_response(
+            &rstate,
+            &local_private,
+            &local_public,
+            &psk,
+            sender_index,
+            None,
+        )
+        .map_err(|_| EngineError::Handshake)?;
         let session = Session::new(
             keys.local_index,
             keys.remote_index,
@@ -927,7 +938,10 @@ impl Engine {
         }
         self.session_map.insert(
             new_next_idx,
-            SessionRef { peer: peer_idx, slot: SessionSlot::Next },
+            SessionRef {
+                peer: peer_idx,
+                slot: SessionSlot::Next,
+            },
         );
         self.schedule_peer(peer_idx, now_ms);
         out.push(Action::SendDatagram {
@@ -987,7 +1001,10 @@ impl Engine {
             if let Some(old_cur) = peer.current.take() {
                 self.session_map.insert(
                     old_cur.local_index,
-                    SessionRef { peer: peer_idx, slot: SessionSlot::Previous },
+                    SessionRef {
+                        peer: peer_idx,
+                        slot: SessionSlot::Previous,
+                    },
                 );
                 peer.previous = Some(old_cur);
             }
@@ -1001,11 +1018,21 @@ impl Engine {
         }
         self.session_map.insert(
             new_idx,
-            SessionRef { peer: peer_idx, slot: SessionSlot::Current },
+            SessionRef {
+                peer: peer_idx,
+                slot: SessionSlot::Current,
+            },
         );
         {
             let peer = &mut self.peers[peer_idx];
-            flush_peer_queue(peer, peer_idx, now_ms, out, &mut self.stats, &mut self.total_queued);
+            flush_peer_queue(
+                peer,
+                peer_idx,
+                now_ms,
+                out,
+                &mut self.stats,
+                &mut self.total_queued,
+            );
         }
         self.schedule_peer(peer_idx, now_ms);
         Ok(())
@@ -1045,7 +1072,10 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let msg = TransportData::parse(data).ok_or(EngineError::InvalidMessage)?;
         let ridx = msg.receiver_index;
-        let sref = *self.session_map.get(&ridx).ok_or(EngineError::UnknownPeer)?;
+        let sref = *self
+            .session_map
+            .get(&ridx)
+            .ok_or(EngineError::UnknownPeer)?;
         let (peer_idx, slot) = (sref.peer, sref.slot);
         let (plain, is_initiator, age, promoted) = {
             let peer = &mut self.peers[peer_idx];
@@ -1060,7 +1090,12 @@ impl Engine {
                     if slot == SessionSlot::Next {
                         session.confirmed = true;
                     }
-                    (p, session.is_initiator, session.age_ms(now_ms), slot == SessionSlot::Next)
+                    (
+                        p,
+                        session.is_initiator,
+                        session.age_ms(now_ms),
+                        slot == SessionSlot::Next,
+                    )
                 }
                 Err(e) => {
                     self.stats.dropped += 1;
@@ -1077,14 +1112,20 @@ impl Engine {
             if let Some(old_cur) = peer.current.take() {
                 self.session_map.insert(
                     old_cur.local_index,
-                    SessionRef { peer: peer_idx, slot: SessionSlot::Previous },
+                    SessionRef {
+                        peer: peer_idx,
+                        slot: SessionSlot::Previous,
+                    },
                 );
                 peer.previous = Some(old_cur);
             }
             peer.current = Some(new_session);
             self.session_map.insert(
                 ridx,
-                SessionRef { peer: peer_idx, slot: SessionSlot::Current },
+                SessionRef {
+                    peer: peer_idx,
+                    slot: SessionSlot::Current,
+                },
             );
             peer.last_handshake_completed_ms = Some(now_ms);
             peer.handshakes += 1;
@@ -1098,7 +1139,9 @@ impl Engine {
                 None
             } else {
                 match ip_source(&plain) {
-                    Some(src_ip) if peer.allowed_ips.iter().any(|n| n.contains(src_ip)) => Some(plain),
+                    Some(src_ip) if peer.allowed_ips.iter().any(|n| n.contains(src_ip)) => {
+                        Some(plain)
+                    }
                     _ => {
                         self.stats.dropped += 1;
                         None
@@ -1110,11 +1153,21 @@ impl Engine {
             self.stats.rx_packets += 1;
             self.stats.rx_bytes += packet.len() as u64;
             self.peers[peer_idx].rx_bytes += packet.len() as u64;
-            out.push(Action::DeliverPacket { peer: peer_idx, packet });
+            out.push(Action::DeliverPacket {
+                peer: peer_idx,
+                packet,
+            });
         }
         if promoted {
             let peer = &mut self.peers[peer_idx];
-            flush_peer_queue(peer, peer_idx, now_ms, out, &mut self.stats, &mut self.total_queued);
+            flush_peer_queue(
+                peer,
+                peer_idx,
+                now_ms,
+                out,
+                &mut self.stats,
+                &mut self.total_queued,
+            );
         }
         if is_initiator
             && age >= REKEY_AFTER_TIME_MS.saturating_sub(KEEPALIVE_TIMEOUT_MS + REKEY_TIMEOUT_MS)
@@ -1131,7 +1184,11 @@ impl Engine {
         let mut do_norecv_handshake = false;
         {
             let peer = &mut self.peers[idx];
-            for slot in [SessionSlot::Current, SessionSlot::Previous, SessionSlot::Next] {
+            for slot in [
+                SessionSlot::Current,
+                SessionSlot::Previous,
+                SessionSlot::Next,
+            ] {
                 let expired = match slot {
                     SessionSlot::Current => peer
                         .current
@@ -1231,7 +1288,10 @@ impl Engine {
     }
 
     pub fn peer_handshake_counts(&self) -> Vec<u64> {
-        self.peers.iter().map(|p| if p.active { p.handshakes } else { 0 }).collect()
+        self.peers
+            .iter()
+            .map(|p| if p.active { p.handshakes } else { 0 })
+            .collect()
     }
 
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<Action>) {
@@ -1333,10 +1393,16 @@ mod internal_tests {
                 create_initiation(&c_priv, &c_pub, &s_pub, 100 + i as u32, ts, None).unwrap();
             out.clear();
             let _ = s.handle_datagram(0, src, &msg, &mut out);
-            if out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 2)) {
+            if out
+                .iter()
+                .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 2))
+            {
                 saw_type2 = true;
             }
-            if out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 3)) {
+            if out
+                .iter()
+                .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 3))
+            {
                 saw_cookie = true;
                 break;
             }
@@ -1367,7 +1433,10 @@ mod internal_tests {
         assert_eq!(e.routes.lookup(dst), None);
         let pkt = ipv4([10, 0, 0, 1], [10, 123, 0, 9], b"x");
         let mut out = Vec::new();
-        assert_eq!(e.send_ip_packet(0, &pkt, &mut out), Err(EngineError::NoRoute));
+        assert_eq!(
+            e.send_ip_packet(0, &pkt, &mut out),
+            Err(EngineError::NoRoute)
+        );
         assert_eq!(e.remove_peer_by_pub(&pubkey), Err(EngineError::UnknownPeer));
         // Same peer key can be added again after removal.
         let idx2 = e.add_peer(cfg()).unwrap();
@@ -1406,11 +1475,18 @@ mod internal_tests {
         sess.send_counter = REKEY_AFTER_MESSAGES;
         e.peers[0].current = Some(sess);
         let mut out = Vec::new();
-        e.send_ip_packet(1000, &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"trigger"), &mut out)
-            .unwrap();
-        assert!(out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 4)));
+        e.send_ip_packet(
+            1000,
+            &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"trigger"),
+            &mut out,
+        )
+        .unwrap();
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 4)));
         assert!(
-            out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
+            out.iter()
+                .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
             "REKEY_AFTER_MESSAGES must trigger a new handshake"
         );
     }
@@ -1436,8 +1512,13 @@ mod internal_tests {
         })
         .unwrap();
         c.peers[0].current = Some(Session::new(1, 2, ka, kb, 0, true));
-        c.session_map
-            .insert(1, SessionRef { peer: 0, slot: SessionSlot::Current });
+        c.session_map.insert(
+            1,
+            SessionRef {
+                peer: 0,
+                slot: SessionSlot::Current,
+            },
+        );
 
         let mut s = Engine::new(s_priv, false);
         s.add_peer(PeerConfig {
@@ -1462,9 +1543,12 @@ mod internal_tests {
         assert_eq!(TransportData::parse(&data).unwrap().receiver_index, 1);
         let mut out = Vec::new();
         c.handle_datagram(now, s_addr, &data, &mut out).unwrap();
-        assert!(out.iter().any(|a| matches!(a, Action::DeliverPacket { .. })));
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, Action::DeliverPacket { .. })));
         assert!(
-            out.iter().any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
+            out.iter()
+                .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
             "initiator must start rekey after receive-side threshold"
         );
     }
@@ -1486,9 +1570,27 @@ mod internal_tests {
         e.peers[0].current = Some(Session::new(1, 2, ka, kb, 100, true));
         e.peers[0].previous = Some(Session::new(3, 4, ka, kb, 100, true));
         e.peers[0].next = Some(Session::new(5, 6, ka, kb, 100, false));
-        e.session_map.insert(1, SessionRef { peer: 0, slot: SessionSlot::Current });
-        e.session_map.insert(3, SessionRef { peer: 0, slot: SessionSlot::Previous });
-        e.session_map.insert(5, SessionRef { peer: 0, slot: SessionSlot::Next });
+        e.session_map.insert(
+            1,
+            SessionRef {
+                peer: 0,
+                slot: SessionSlot::Current,
+            },
+        );
+        e.session_map.insert(
+            3,
+            SessionRef {
+                peer: 0,
+                slot: SessionSlot::Previous,
+            },
+        );
+        e.session_map.insert(
+            5,
+            SessionRef {
+                peer: 0,
+                slot: SessionSlot::Next,
+            },
+        );
         e.schedule_peer(0, 100);
         let mut out = Vec::new();
         e.tick(100 + REJECT_AFTER_TIME_MS - 1, &mut out);
@@ -1557,8 +1659,17 @@ mod internal_tests {
             let sess = e.peers[count - 1].next.as_ref().unwrap();
             (sess.recv_key, sess.send_key, sess.local_index)
         };
-        let mut client_sess = Session::new(424242, remote_index, client_send_key, client_recv_key, 1000, true);
-        let IpAddr::V4(target_v4) = target_ip else { panic!("ipv4") };
+        let mut client_sess = Session::new(
+            424242,
+            remote_index,
+            client_send_key,
+            client_recv_key,
+            1000,
+            true,
+        );
+        let IpAddr::V4(target_v4) = target_ip else {
+            panic!("ipv4")
+        };
         let data = client_sess
             .encrypt(&ipv4(target_v4.octets(), [1, 2, 3, 4], b"hello"), 1001)
             .unwrap();
@@ -1570,5 +1681,4 @@ mod internal_tests {
             .any(|a| matches!(a, Action::DeliverPacket { peer, .. } if *peer == count - 1)));
         assert!(data_start.elapsed().as_millis() < 5000);
     }
-
 }

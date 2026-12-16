@@ -94,7 +94,12 @@ struct Trie {
 
 impl Trie {
     fn new() -> Self {
-        Self { nodes: vec![TrieNode { child: [TRIE_NONE; 2], peer: TRIE_NONE }] }
+        Self {
+            nodes: vec![TrieNode {
+                child: [TRIE_NONE; 2],
+                peer: TRIE_NONE,
+            }],
+        }
     }
 
     fn insert(&mut self, octets: &[u8], prefix: u8, peer: usize) {
@@ -105,7 +110,10 @@ impl Trie {
             let next = self.nodes[cur].child[bit];
             if next == TRIE_NONE {
                 let new_idx = self.nodes.len() as u32;
-                self.nodes.push(TrieNode { child: [TRIE_NONE; 2], peer: TRIE_NONE });
+                self.nodes.push(TrieNode {
+                    child: [TRIE_NONE; 2],
+                    peer: TRIE_NONE,
+                });
                 self.nodes[cur].child[bit] = new_idx;
                 cur = new_idx as usize;
             } else {
@@ -169,7 +177,10 @@ impl Default for RouteTable {
 
 impl RouteTable {
     pub fn new() -> Self {
-        Self { v4: Trie::new(), v6: Trie::new() }
+        Self {
+            v4: Trie::new(),
+            v6: Trie::new(),
+        }
     }
 
     pub fn insert(&mut self, net: &AllowedIp, peer: usize) {
@@ -278,5 +289,4 @@ mod tests {
         }
         assert_eq!(rt.lookup("10.200.200.200".parse().unwrap()), None);
     }
-
 }

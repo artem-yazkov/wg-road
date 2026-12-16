@@ -143,9 +143,7 @@ pub struct CookieReply {
 
 impl CookieReply {
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() != COOKIE_REPLY_LEN
-            || data[0] != MSG_COOKIE_REPLY
-            || data[1..4] != [0, 0, 0]
+        if data.len() != COOKIE_REPLY_LEN || data[0] != MSG_COOKIE_REPLY || data[1..4] != [0, 0, 0]
         {
             return None;
         }
@@ -269,7 +267,11 @@ mod tests {
 
     #[test]
     fn cookie_roundtrip() {
-        let m = CookieReply { receiver_index: 123, nonce: [4u8; 24], encrypted_cookie: [5u8; 32] };
+        let m = CookieReply {
+            receiver_index: 123,
+            nonce: [4u8; 24],
+            encrypted_cookie: [5u8; 32],
+        };
         let raw = m.encode();
         assert_eq!(raw.len(), COOKIE_REPLY_LEN);
         assert_eq!(CookieReply::parse(&raw).unwrap(), m);

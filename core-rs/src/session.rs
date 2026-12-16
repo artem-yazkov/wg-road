@@ -1,8 +1,8 @@
 //! Transport data sessions, replay window and padding.
 
+use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::{aead_decrypt, aead_encrypt, Key32};
 use crate::messages::TransportData;
-use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use zeroize::Zeroize;
 
 pub const REPLAY_WINDOW_SIZE: u64 = 2048;
@@ -26,7 +26,10 @@ pub struct ReplayWindow {
 
 impl ReplayWindow {
     pub fn new() -> Self {
-        Self { max: None, bits: [0u64; REPLAY_WORDS] }
+        Self {
+            max: None,
+            bits: [0u64; REPLAY_WORDS],
+        }
     }
 
     pub fn max(&self) -> Option<u64> {
@@ -314,7 +317,9 @@ mod tests {
         let mut a = Session::new(1, 2, key_a, key_b, 1000, true);
         let mut b = Session::new(2, 1, key_b, key_a, 1000, false);
         for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 100, 1420] {
-            let mut payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7) | 1).collect();
+            let mut payload: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7) | 1)
+                .collect();
             if len == 0 {
                 payload.clear();
             }
@@ -359,7 +364,10 @@ mod tests {
         bad[idx] ^= 0x40;
         assert_eq!(b.decrypt(&bad, 0).unwrap_err(), TransportError::Decrypt);
         // expired session
-        assert_eq!(b.decrypt(&c2, REJECT_AFTER_TIME_MS).unwrap_err(), TransportError::TooOld);
+        assert_eq!(
+            b.decrypt(&c2, REJECT_AFTER_TIME_MS).unwrap_err(),
+            TransportError::TooOld
+        );
     }
 
     #[test]
