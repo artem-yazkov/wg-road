@@ -1,4 +1,5 @@
 //! Noise_IKpsk2 handshake for WireGuard.
+#![allow(clippy::explicit_auto_deref)]
 
 use crate::crypto::{
     aead_decrypt, aead_encrypt, constant_time_eq, dh, hash, hmac, kdf1, kdf2, kdf3, mac,
@@ -7,7 +8,7 @@ use crate::crypto::{
 use crate::messages::{
     CookieReply, HandshakeInit, HandshakeResponse, MAC1_OFFSET_INIT, MAC1_OFFSET_RESPONSE,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 pub const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
@@ -23,6 +24,7 @@ pub enum HandshakeError {
     Decrypt,
     Replay,
     InvalidState,
+    Random,
 }
 
 pub fn mac1_key(local_public: &Key32) -> Key32 {
@@ -119,9 +121,9 @@ pub fn create_initiation(
     timestamp: [u8; 12],
     cookie: Option<&[u8; 16]>,
 ) -> Result<(InitiatorState, Vec<u8>), HandshakeError> {
-    let chaining_key = hash(CONSTRUCTION);
+    let mut chaining_key = Zeroizing::new(hash(CONSTRUCTION));
     let mut hbuf = Vec::with_capacity(128);
-    hbuf.extend_from_slice(&chaining_key);
+    hbuf.extend_from_slice(&*chaining_key);
     hbuf.extend_from_slice(IDENTIFIER);
     let mut h = hash(&hbuf);
     hbuf.clear();
@@ -129,28 +131,36 @@ pub fn create_initiation(
     hbuf.extend_from_slice(remote_public);
     h = hash(&hbuf);
 
-    let ephemeral_private = crate::crypto::random_key();
-    let ephemeral_public = crate::crypto::public_key(&ephemeral_private);
+    let ephemeral_private =
+        Zeroizing::new(crate::crypto::random_key().map_err(|_| HandshakeError::Random)?);
+    let ephemeral_public = crate::crypto::public_key(&*ephemeral_private);
 
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&ephemeral_public);
     h = hash(&hbuf);
 
-    let chaining_key = kdf1(&chaining_key, &ephemeral_public);
-    let ss = dh(&ephemeral_private, remote_public).map_err(|_| HandshakeError::InvalidKey)?;
-    let (chaining_key, key) = kdf2(&chaining_key, &ss);
+    *chaining_key = kdf1(&*chaining_key, &ephemeral_public);
+    let ss = Zeroizing::new(
+        dh(&*ephemeral_private, remote_public).map_err(|_| HandshakeError::InvalidKey)?,
+    );
+    let (new_ck, key) = kdf2(&*chaining_key, &*ss);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
     let encrypted_static =
-        aead_encrypt(&key, 0, local_public, &h).map_err(|_| HandshakeError::Decrypt)?;
+        aead_encrypt(&*key, 0, local_public, &h).map_err(|_| HandshakeError::Decrypt)?;
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&encrypted_static);
     h = hash(&hbuf);
 
-    let ss = dh(local_private, remote_public).map_err(|_| HandshakeError::InvalidKey)?;
-    let (chaining_key, key) = kdf2(&chaining_key, &ss);
+    let ss =
+        Zeroizing::new(dh(local_private, remote_public).map_err(|_| HandshakeError::InvalidKey)?);
+    let (new_ck, key) = kdf2(&*chaining_key, &*ss);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
     let encrypted_timestamp =
-        aead_encrypt(&key, 0, &timestamp, &h).map_err(|_| HandshakeError::Decrypt)?;
+        aead_encrypt(&*key, 0, &timestamp, &h).map_err(|_| HandshakeError::Decrypt)?;
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&encrypted_timestamp);
@@ -175,9 +185,9 @@ pub fn create_initiation(
     full.extend_from_slice(&m2);
 
     let state = InitiatorState {
-        chaining_key,
+        chaining_key: *chaining_key,
         hash: h,
-        ephemeral_private,
+        ephemeral_private: *ephemeral_private,
         sender_index,
         message: full.clone(),
     };
@@ -195,9 +205,9 @@ pub fn process_initiation(
     if !verify_mac1(local_public, data, MAC1_OFFSET_INIT) {
         return Err(HandshakeError::InvalidMac1);
     }
-    let mut chaining_key = hash(CONSTRUCTION);
+    let mut chaining_key = Zeroizing::new(hash(CONSTRUCTION));
     let mut hbuf = Vec::with_capacity(128);
-    hbuf.extend_from_slice(&chaining_key);
+    hbuf.extend_from_slice(&*chaining_key);
     hbuf.extend_from_slice(IDENTIFIER);
     let mut h = hash(&hbuf);
     hbuf.clear();
@@ -210,12 +220,14 @@ pub fn process_initiation(
     hbuf.extend_from_slice(&msg.ephemeral);
     h = hash(&hbuf);
 
-    chaining_key = kdf1(&chaining_key, &msg.ephemeral);
-    let ss = dh(local_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
-    let (ck, key) = kdf2(&chaining_key, &ss);
-    chaining_key = ck;
+    *chaining_key = kdf1(&*chaining_key, &msg.ephemeral);
+    let ss =
+        Zeroizing::new(dh(local_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?);
+    let (new_ck, key) = kdf2(&*chaining_key, &*ss);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
     let static_plain =
-        aead_decrypt(&key, 0, &msg.encrypted_static, &h).map_err(|_| HandshakeError::Decrypt)?;
+        aead_decrypt(&*key, 0, &msg.encrypted_static, &h).map_err(|_| HandshakeError::Decrypt)?;
     if static_plain.len() != 32 {
         return Err(HandshakeError::InvalidMessage);
     }
@@ -226,11 +238,14 @@ pub fn process_initiation(
     hbuf.extend_from_slice(&msg.encrypted_static);
     h = hash(&hbuf);
 
-    let ss = dh(local_private, &initiator_static).map_err(|_| HandshakeError::InvalidKey)?;
-    let (ck, key) = kdf2(&chaining_key, &ss);
-    chaining_key = ck;
-    let ts_plain =
-        aead_decrypt(&key, 0, &msg.encrypted_timestamp, &h).map_err(|_| HandshakeError::Decrypt)?;
+    let ss = Zeroizing::new(
+        dh(local_private, &initiator_static).map_err(|_| HandshakeError::InvalidKey)?,
+    );
+    let (new_ck, key) = kdf2(&*chaining_key, &*ss);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
+    let ts_plain = aead_decrypt(&*key, 0, &msg.encrypted_timestamp, &h)
+        .map_err(|_| HandshakeError::Decrypt)?;
     if ts_plain.len() != 12 {
         return Err(HandshakeError::InvalidMessage);
     }
@@ -242,7 +257,7 @@ pub fn process_initiation(
     h = hash(&hbuf);
 
     Ok(ResponderState {
-        chaining_key,
+        chaining_key: *chaining_key,
         hash: h,
         initiator_ephemeral: msg.ephemeral,
         initiator_static,
@@ -260,46 +275,52 @@ pub fn create_response(
     sender_index: u32,
     cookie: Option<&[u8; 16]>,
 ) -> Result<(SessionKeys, Vec<u8>), HandshakeError> {
-    let mut chaining_key = state.chaining_key;
+    let mut chaining_key = Zeroizing::new(state.chaining_key);
     let mut h = state.hash;
 
-    let eph_private = crate::crypto::random_key();
-    let eph_public = crate::crypto::public_key(&eph_private);
+    let eph_private =
+        Zeroizing::new(crate::crypto::random_key().map_err(|_| HandshakeError::Random)?);
+    let eph_public = crate::crypto::public_key(&*eph_private);
 
     let mut hbuf = Vec::with_capacity(128);
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&eph_public);
     h = hash(&hbuf);
 
-    chaining_key = kdf1(&chaining_key, &eph_public);
-    let ss =
-        dh(&eph_private, &state.initiator_ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
-    chaining_key = kdf1(&chaining_key, &ss);
-    let ss = dh(&eph_private, &state.initiator_static).map_err(|_| HandshakeError::InvalidKey)?;
-    chaining_key = kdf1(&chaining_key, &ss);
+    *chaining_key = kdf1(&*chaining_key, &eph_public);
+    let ss = Zeroizing::new(
+        dh(&*eph_private, &state.initiator_ephemeral).map_err(|_| HandshakeError::InvalidKey)?,
+    );
+    *chaining_key = kdf1(&*chaining_key, &*ss);
+    let ss = Zeroizing::new(
+        dh(&*eph_private, &state.initiator_static).map_err(|_| HandshakeError::InvalidKey)?,
+    );
+    *chaining_key = kdf1(&*chaining_key, &*ss);
 
     // PSK mixing, identical to Noise psk2:
     // t0 = HMAC(ck, psk); t1 = HMAC(t0, 0x01); t2 = HMAC(t0, t1||0x02); t3 = HMAC(t0, t2||0x03)
-    let (new_ck, temp2, key) = kdf3(&chaining_key, psk);
-    chaining_key = new_ck;
+    let (new_ck, temp2, key) = kdf3(&*chaining_key, psk);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&temp2);
     h = hash(&hbuf);
 
-    let encrypted_nothing = aead_encrypt(&key, 0, &[], &h).map_err(|_| HandshakeError::Decrypt)?;
+    let encrypted_nothing = aead_encrypt(&*key, 0, &[], &h).map_err(|_| HandshakeError::Decrypt)?;
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&encrypted_nothing);
     let _h_after = hash(&hbuf);
 
     // Transport keys: responder receives t1, sends t2.
-    let temp1 = hmac(&chaining_key, &[]);
-    let recv_key = hmac(&temp1, &[0x01]);
+    let temp1 = Zeroizing::new(hmac(&*chaining_key, &[]));
+    let recv_key = Zeroizing::new(hmac(&*temp1, &[0x01]));
     let mut in2 = Vec::with_capacity(33);
-    in2.extend_from_slice(&recv_key);
+    in2.extend_from_slice(&*recv_key);
     in2.push(0x02);
-    let send_key = hmac(&temp1, &in2);
+    let send_key = Zeroizing::new(hmac(&*temp1, &in2));
+    in2.zeroize();
 
     let msg = HandshakeResponse {
         sender_index,
@@ -322,8 +343,8 @@ pub fn create_response(
     let keys = SessionKeys {
         local_index: sender_index,
         remote_index: state.sender_index,
-        send_key,
-        recv_key,
+        send_key: *send_key,
+        recv_key: *recv_key,
         is_initiator: false,
     };
     Ok((keys, full))
@@ -344,7 +365,7 @@ pub fn process_response(
     if msg.receiver_index != init.sender_index {
         return Err(HandshakeError::InvalidMessage);
     }
-    let mut chaining_key = init.chaining_key;
+    let mut chaining_key = Zeroizing::new(init.chaining_key);
     let mut h = init.hash;
 
     let mut hbuf = Vec::with_capacity(128);
@@ -352,38 +373,43 @@ pub fn process_response(
     hbuf.extend_from_slice(&msg.ephemeral);
     h = hash(&hbuf);
 
-    chaining_key = kdf1(&chaining_key, &msg.ephemeral);
-    let ss = dh(&init.ephemeral_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
-    chaining_key = kdf1(&chaining_key, &ss);
-    let ss = dh(local_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?;
-    chaining_key = kdf1(&chaining_key, &ss);
+    *chaining_key = kdf1(&*chaining_key, &msg.ephemeral);
+    let ss = Zeroizing::new(
+        dh(&init.ephemeral_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?,
+    );
+    *chaining_key = kdf1(&*chaining_key, &*ss);
+    let ss =
+        Zeroizing::new(dh(local_private, &msg.ephemeral).map_err(|_| HandshakeError::InvalidKey)?);
+    *chaining_key = kdf1(&*chaining_key, &*ss);
 
-    let (new_ck, temp2, key) = kdf3(&chaining_key, psk);
-    chaining_key = new_ck;
+    let (new_ck, temp2, key) = kdf3(&*chaining_key, psk);
+    *chaining_key = new_ck;
+    let key = Zeroizing::new(key);
     hbuf.clear();
     hbuf.extend_from_slice(&h);
     hbuf.extend_from_slice(&temp2);
     h = hash(&hbuf);
 
     let nothing =
-        aead_decrypt(&key, 0, &msg.encrypted_nothing, &h).map_err(|_| HandshakeError::Decrypt)?;
+        aead_decrypt(&*key, 0, &msg.encrypted_nothing, &h).map_err(|_| HandshakeError::Decrypt)?;
     if !nothing.is_empty() {
         return Err(HandshakeError::InvalidMessage);
     }
 
     // Transport keys: initiator sends t1, receives t2.
-    let temp1 = hmac(&chaining_key, &[]);
-    let send_key = hmac(&temp1, &[0x01]);
+    let temp1 = Zeroizing::new(hmac(&*chaining_key, &[]));
+    let send_key = Zeroizing::new(hmac(&*temp1, &[0x01]));
     let mut in2 = Vec::with_capacity(33);
-    in2.extend_from_slice(&send_key);
+    in2.extend_from_slice(&*send_key);
     in2.push(0x02);
-    let recv_key = hmac(&temp1, &in2);
+    let recv_key = Zeroizing::new(hmac(&*temp1, &in2));
+    in2.zeroize();
 
     Ok(SessionKeys {
         local_index: init.sender_index,
         remote_index: msg.sender_index,
-        send_key,
-        recv_key,
+        send_key: *send_key,
+        recv_key: *recv_key,
         is_initiator: true,
     })
 }
@@ -397,7 +423,7 @@ pub fn try_create_cookie_reply(
     cookie: &[u8; 16],
 ) -> Result<CookieReply, HandshakeError> {
     let mut nonce = [0u8; 24];
-    getrandom::getrandom(&mut nonce).map_err(|_| HandshakeError::InvalidKey)?;
+    crate::crypto::try_random_bytes(&mut nonce).map_err(|_| HandshakeError::Random)?;
     let key = cookie_key(local_public);
     let encrypted =
         xaead_encrypt(&key, &nonce, cookie, last_mac1).map_err(|_| HandshakeError::Decrypt)?;
@@ -408,17 +434,6 @@ pub fn try_create_cookie_reply(
         nonce,
         encrypted_cookie,
     })
-}
-
-/// Build a cookie reply for the received handshake message whose MAC1 is `last_mac1`.
-pub fn create_cookie_reply(
-    local_public: &Key32,
-    receiver_index: u32,
-    last_mac1: &[u8; 16],
-    cookie: &[u8; 16],
-) -> CookieReply {
-    try_create_cookie_reply(local_public, receiver_index, last_mac1, cookie)
-        .expect("cookie encryption")
 }
 
 /// Decrypt a cookie reply sent by a peer. `last_mac1` is MAC1 of the message we sent.
@@ -445,11 +460,11 @@ mod tests {
 
     #[test]
     fn full_handshake_symmetric_keys() {
-        let i_priv = random_key();
+        let i_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
-        let r_priv = random_key();
+        let r_priv = random_key().unwrap();
         let r_pub = public_key(&r_priv);
-        let psk = random_key();
+        let psk = random_key().unwrap();
 
         let (init_state, init_msg) =
             create_initiation(&i_priv, &i_pub, &r_pub, 1001, [7u8; 12], None).unwrap();
@@ -474,17 +489,24 @@ mod tests {
 
     #[test]
     fn wrong_psk_or_keys_fail() {
-        let i_priv = random_key();
+        let i_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
-        let r_priv = random_key();
+        let r_priv = random_key().unwrap();
         let r_pub = public_key(&r_priv);
-        let psk = random_key();
+        let psk = random_key().unwrap();
 
         let (init_state, init_msg) =
             create_initiation(&i_priv, &i_pub, &r_pub, 1, [1u8; 12], None).unwrap();
         let rstate = process_initiation(&r_priv, &r_pub, &init_msg).unwrap();
         let (_rkeys, resp_msg) = create_response(&rstate, &r_priv, &r_pub, &psk, 2, None).unwrap();
-        assert!(process_response(&init_state, &i_priv, &i_pub, &random_key(), &resp_msg).is_err());
+        assert!(process_response(
+            &init_state,
+            &i_priv,
+            &i_pub,
+            &random_key().unwrap(),
+            &resp_msg
+        )
+        .is_err());
 
         // tampered static ciphertext fails
         let mut bad = init_msg.clone();
@@ -500,16 +522,16 @@ mod tests {
         );
 
         // wrong responder key
-        let other_priv = random_key();
+        let other_priv = random_key().unwrap();
         let other_pub = public_key(&other_priv);
         assert!(process_initiation(&r_priv, &other_pub, &init_msg).is_err());
     }
 
     #[test]
     fn response_tampering_rejected() {
-        let i_priv = random_key();
+        let i_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
-        let r_priv = random_key();
+        let r_priv = random_key().unwrap();
         let r_pub = public_key(&r_priv);
         let psk = [0u8; 32];
         let (init_state, init_msg) =
@@ -532,9 +554,9 @@ mod tests {
 
     #[test]
     fn cookie_mac_and_reply_roundtrip() {
-        let i_priv = random_key();
+        let i_priv = random_key().unwrap();
         let i_pub = public_key(&i_priv);
-        let r_priv = random_key();
+        let r_priv = random_key().unwrap();
         let r_pub = public_key(&r_priv);
         let cookie = [0x5Au8; 16];
 
@@ -547,7 +569,7 @@ mod tests {
         // cookie reply encrypted to the peer and decrypted by initiator using last mac1
         let mut mac1 = [0u8; 16];
         mac1.copy_from_slice(&msg[116..132]);
-        let reply = create_cookie_reply(&r_pub, 1, &mac1, &cookie);
+        let reply = try_create_cookie_reply(&r_pub, 1, &mac1, &cookie).unwrap();
         let got = decrypt_cookie_reply(&r_pub, &mac1, &reply).unwrap();
         assert_eq!(got, cookie);
         let mut wrong_mac = mac1;

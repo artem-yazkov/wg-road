@@ -318,8 +318,8 @@ mod tests {
 
     #[test]
     fn session_roundtrip_and_padding() {
-        let key_a = random_key();
-        let key_b = random_key();
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
         let mut a = Session::new(1, 2, key_a, key_b, 1000, true);
         let mut b = Session::new(2, 1, key_b, key_a, 1000, false);
         for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 100, 1420] {
@@ -339,8 +339,8 @@ mod tests {
 
     #[test]
     fn session_ip_length_preserved_with_trailing_zero() {
-        let key_a = random_key();
-        let key_b = random_key();
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
         let mut a = Session::new(1, 2, key_a, key_b, 0, true);
         let mut b = Session::new(2, 1, key_b, key_a, 0, false);
         // IPv4 header with total length 24, payload ending in zero byte
@@ -356,8 +356,8 @@ mod tests {
 
     #[test]
     fn replay_and_tamper_rejected_at_session_level() {
-        let key_a = random_key();
-        let key_b = random_key();
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
         let mut a = Session::new(1, 2, key_a, key_b, 0, true);
         let mut b = Session::new(2, 1, key_b, key_a, 0, false);
         let c1 = a.encrypt(b"hello", 0).unwrap();
@@ -378,8 +378,8 @@ mod tests {
 
     #[test]
     fn zero_length_keepalive_roundtrip() {
-        let key_a = random_key();
-        let key_b = random_key();
+        let key_a = random_key().unwrap();
+        let key_b = random_key().unwrap();
         let mut a = Session::new(1, 2, key_a, key_b, 0, true);
         let mut b = Session::new(2, 1, key_b, key_a, 0, false);
         let c = a.encrypt(&[], 0).unwrap();

@@ -9,6 +9,7 @@ use crate::parse_key_base64;
 use crate::runtime::{default_workers, RuntimeConfig, RuntimePeer};
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedConfig {
@@ -233,14 +234,17 @@ pub fn parse_config_str(text: &str) -> Result<ParsedConfig, String> {
 }
 
 pub fn parse_config_file(path: &str) -> Result<ParsedConfig, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read config {path}: {e}"))?;
-    parse_config_str(&text)
+    let mut text = std::fs::read_to_string(path).map_err(|e| format!("read config {path}: {e}"))?;
+    let result = parse_config_str(&text);
+    text.zeroize();
+    result
 }
 
 impl ParsedConfig {
-    pub fn into_runtime_config(self) -> Result<(RuntimeConfig, Option<String>), String> {
+    pub fn into_runtime_config(mut self) -> Result<(RuntimeConfig, Option<String>), String> {
         let private_key = self
             .private_key
+            .take()
             .ok_or_else(|| "config is missing PrivateKey".to_string())?;
         let listen = self.listen.unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
         let tun_name = self.tun_name.unwrap_or_else(|| "wg0".to_string());
@@ -274,10 +278,10 @@ mod tests {
 
     #[test]
     fn parse_multi_peer_config_and_comments() {
-        let priv_key = generate_private_key();
+        let priv_key = generate_private_key().unwrap();
         let priv_b64 = encode_key_base64(&priv_key);
-        let p1 = encode_key_base64(&public_key(&generate_private_key()));
-        let p2_priv = generate_private_key();
+        let p1 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        let p2_priv = generate_private_key().unwrap();
         let p2 = encode_key_base64(&public_key(&p2_priv));
         let text = format!(
             r#"
@@ -338,8 +342,8 @@ mod tests {
             "[Peer]\nPublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
         )
         .is_err());
-        let priv_b64 = encode_key_base64(&generate_private_key());
-        let pub_b64 = encode_key_base64(&public_key(&generate_private_key()));
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
         let dup = format!(
             "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.1/32\n[Peer]\nPublicKey={pub_b64}\nAllowedIPs=10.0.0.2/32\n"
         );
@@ -354,7 +358,7 @@ mod tests {
 
     #[test]
     fn parse_100k_peers_config() {
-        let priv_b64 = encode_key_base64(&generate_private_key());
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
         let mut s = String::with_capacity(100_000 * 130);
         s.push_str("[Interface]\nPrivateKey=");
         s.push_str(&priv_b64);

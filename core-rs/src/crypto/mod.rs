@@ -1,3 +1,5 @@
+#![allow(clippy::explicit_auto_deref)]
+
 pub mod blake2s;
 
 use crate::crypto::blake2s::{blake2s, blake2s_keyed};
@@ -6,6 +8,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, XChaCha20Poly1305, XNonce};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 pub type Key32 = [u8; 32];
 
@@ -14,6 +17,7 @@ pub enum CryptoError {
     InvalidKey,
     Aead,
     LowOrderPoint,
+    Random,
 }
 
 pub fn hash(input: &[u8]) -> Key32 {
@@ -48,47 +52,51 @@ pub fn hmac(key: &[u8], input: &[u8]) -> Key32 {
     let mut outer = blake2s::Blake2s::new(32);
     outer.update(&opad);
     outer.update(&ih);
-    outer.finalize()
+    let out = outer.finalize();
+    k.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    out
 }
 
 /// HKDF-like helpers exactly as used by WireGuard.
 pub fn kdf1(key: &[u8; 32], input: &[u8]) -> Key32 {
-    let t = hmac(key, input);
-    hmac(&t, &[0x01])
+    let t = Zeroizing::new(hmac(key, input));
+    hmac(&*t, &[0x01])
 }
 
 pub fn kdf2(key: &[u8; 32], input: &[u8]) -> (Key32, Key32) {
-    let t = hmac(key, input);
-    let t1 = hmac(&t, &[0x01]);
-    let mut in2 = Vec::with_capacity(33);
-    in2.extend_from_slice(&t1);
+    let t = Zeroizing::new(hmac(key, input));
+    let t1 = Zeroizing::new(hmac(&*t, &[0x01]));
+    let mut in2 = Zeroizing::new(Vec::with_capacity(33));
+    in2.extend_from_slice(&t1[..]);
     in2.push(0x02);
-    let t2 = hmac(&t, &in2);
-    (t1, t2)
+    let t2 = hmac(&*t, &in2[..]);
+    (*t1, t2)
 }
 
 pub fn kdf3(key: &[u8; 32], input: &[u8]) -> (Key32, Key32, Key32) {
-    let t = hmac(key, input);
-    let t1 = hmac(&t, &[0x01]);
-    let mut in2 = Vec::with_capacity(33);
-    in2.extend_from_slice(&t1);
+    let t = Zeroizing::new(hmac(key, input));
+    let t1 = Zeroizing::new(hmac(&*t, &[0x01]));
+    let mut in2 = Zeroizing::new(Vec::with_capacity(33));
+    in2.extend_from_slice(&t1[..]);
     in2.push(0x02);
-    let t2 = hmac(&t, &in2);
-    let mut in3 = Vec::with_capacity(33);
-    in3.extend_from_slice(&t2);
+    let t2 = Zeroizing::new(hmac(&*t, &in2[..]));
+    let mut in3 = Zeroizing::new(Vec::with_capacity(33));
+    in3.extend_from_slice(&t2[..]);
     in3.push(0x03);
-    let t3 = hmac(&t, &in3);
-    (t1, t2, t3)
+    let t3 = hmac(&*t, &in3[..]);
+    (*t1, *t2, t3)
 }
 
-pub fn random_bytes(out: &mut [u8]) {
-    getrandom::getrandom(out).expect("OS randomness unavailable");
+pub fn try_random_bytes(out: &mut [u8]) -> Result<(), CryptoError> {
+    getrandom::getrandom(out).map_err(|_| CryptoError::Random)
 }
 
-pub fn random_key() -> Key32 {
+pub fn random_key() -> Result<Key32, CryptoError> {
     let mut k = [0u8; 32];
-    random_bytes(&mut k);
-    k
+    try_random_bytes(&mut k)?;
+    Ok(k)
 }
 
 pub fn public_key(private: &Key32) -> Key32 {
@@ -235,13 +243,13 @@ mod tests {
 
     #[test]
     fn dh_agreement_and_aead_roundtrip() {
-        let a = random_key();
-        let b = random_key();
+        let a = random_key().unwrap();
+        let b = random_key().unwrap();
         let ap = public_key(&a);
         let bp = public_key(&b);
         assert_eq!(dh(&a, &bp).unwrap(), dh(&b, &ap).unwrap());
 
-        let key = random_key();
+        let key = random_key().unwrap();
         let ct = aead_encrypt(&key, 42, b"hello", b"aad").unwrap();
         assert_eq!(aead_decrypt(&key, 42, &ct, b"aad").unwrap(), b"hello");
         assert!(aead_decrypt(&key, 43, &ct, b"aad").is_err());
@@ -266,5 +274,19 @@ mod tests {
             .unwrap()
             .as_secs();
         assert_eq!(secs, 0x4000_0000_0000_000a + now_secs);
+    }
+    #[test]
+    fn hmac_blake2s_kat() {
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{:02x}", x)).collect()
+        }
+        assert_eq!(
+            hex(&hmac(b"key", b"message")),
+            "bba8fa28708ae80d249e317318c95c859f3f77512be23910d5094d9110454d6f"
+        );
+        assert_eq!(
+            hex(&hmac(&[b'k'; 100], b"message")),
+            "a13ba17e4e17ff37d880c23fa2b68ceedd52ae33eeab90f65020ba2911b2be93"
+        );
     }
 }

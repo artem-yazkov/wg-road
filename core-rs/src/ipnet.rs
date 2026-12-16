@@ -88,8 +88,10 @@ struct TrieNode {
     peer: u32,
 }
 
+#[derive(Clone)]
 struct Trie {
     nodes: Vec<TrieNode>,
+    free: Vec<u32>,
 }
 
 impl Trie {
@@ -99,6 +101,22 @@ impl Trie {
                 child: [TRIE_NONE; 2],
                 peer: TRIE_NONE,
             }],
+            free: Vec::new(),
+        }
+    }
+
+    fn alloc_node(&mut self) -> u32 {
+        let node = TrieNode {
+            child: [TRIE_NONE; 2],
+            peer: TRIE_NONE,
+        };
+        if let Some(idx) = self.free.pop() {
+            self.nodes[idx as usize] = node;
+            idx
+        } else {
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(node);
+            idx
         }
     }
 
@@ -109,11 +127,7 @@ impl Trie {
             let bit = ((byte >> (7 - (bit_idx % 8))) & 1) as usize;
             let next = self.nodes[cur].child[bit];
             if next == TRIE_NONE {
-                let new_idx = self.nodes.len() as u32;
-                self.nodes.push(TrieNode {
-                    child: [TRIE_NONE; 2],
-                    peer: TRIE_NONE,
-                });
+                let new_idx = self.alloc_node();
                 self.nodes[cur].child[bit] = new_idx;
                 cur = new_idx as usize;
             } else {
@@ -125,6 +139,7 @@ impl Trie {
 
     fn remove(&mut self, octets: &[u8], prefix: u8, peer: usize) {
         let mut cur = 0usize;
+        let mut path: Vec<(usize, usize, u32)> = Vec::with_capacity(prefix as usize);
         for bit_idx in 0..prefix as usize {
             let byte = octets[bit_idx / 8];
             let bit = ((byte >> (7 - (bit_idx % 8))) & 1) as usize;
@@ -132,10 +147,45 @@ impl Trie {
             if next == TRIE_NONE {
                 return;
             }
+            path.push((cur, bit, next));
             cur = next as usize;
         }
-        if self.nodes[cur].peer == peer as u32 {
-            self.nodes[cur].peer = TRIE_NONE;
+        if self.nodes[cur].peer != peer as u32 {
+            return;
+        }
+        self.nodes[cur].peer = TRIE_NONE;
+        // Detach and recycle branches that no longer serve any prefix/peer so
+        // dynamic UAPI route churn cannot grow memory without bound.
+        while let Some((parent, bit, child)) = path.pop() {
+            let node = &self.nodes[child as usize];
+            if node.peer != TRIE_NONE || node.child[0] != TRIE_NONE || node.child[1] != TRIE_NONE {
+                break;
+            }
+            self.nodes[parent].child[bit] = TRIE_NONE;
+            self.nodes[child as usize] = TrieNode {
+                child: [TRIE_NONE; 2],
+                peer: TRIE_NONE,
+            };
+            self.free.push(child);
+        }
+    }
+
+    fn get(&self, octets: &[u8], prefix: u8) -> Option<usize> {
+        let mut cur = 0usize;
+        for bit_idx in 0..prefix as usize {
+            let byte = octets[bit_idx / 8];
+            let bit = ((byte >> (7 - (bit_idx % 8))) & 1) as usize;
+            let next = self.nodes[cur].child[bit];
+            if next == TRIE_NONE {
+                return None;
+            }
+            cur = next as usize;
+        }
+        let p = self.nodes[cur].peer;
+        if p == TRIE_NONE {
+            None
+        } else {
+            Some(p as usize)
         }
     }
 
@@ -164,6 +214,7 @@ impl Trie {
 }
 
 /// Longest-prefix routing table for AllowedIPs (IPv4 and IPv6).
+#[derive(Clone)]
 pub struct RouteTable {
     v4: Trie,
     v6: Trie,
@@ -201,6 +252,14 @@ impl RouteTable {
         let net = AllowedIp::parse(cidr)?;
         self.insert(&net, peer);
         Ok(())
+    }
+
+    /// Return the peer currently owning exactly this prefix (not LPM).
+    pub fn prefix_owner(&self, net: &AllowedIp) -> Option<usize> {
+        match net.addr {
+            IpAddr::V4(a) => self.v4.get(&a.octets(), net.prefix),
+            IpAddr::V6(a) => self.v6.get(&a.octets(), net.prefix),
+        }
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<usize> {
@@ -272,6 +331,37 @@ mod tests {
         let net = AllowedIp::parse("10.1.2.3/32").unwrap();
         rt.remove(&net, 2);
         assert_eq!(rt.lookup("10.1.2.3".parse().unwrap()), Some(1));
+    }
+
+    #[test]
+    fn route_table_recycles_nodes_on_prefix_churn() {
+        let mut rt = RouteTable::new();
+        let insert_set = |rt: &mut RouteTable, base: u32| {
+            for i in 0..2000u32 {
+                let ip = Ipv4Addr::from(base + i);
+                let net = AllowedIp::new(IpAddr::V4(ip), 32).unwrap();
+                rt.insert(&net, (base + i) as usize);
+            }
+        };
+        insert_set(&mut rt, 0x0a00_0000);
+        let high_water = rt.v4.nodes.len();
+        for i in 0..2000u32 {
+            let ip = Ipv4Addr::from(0x0a00_0000 + i);
+            let net = AllowedIp::new(IpAddr::V4(ip), 32).unwrap();
+            rt.remove(&net, (0x0a00_0000 + i) as usize);
+        }
+        assert_eq!(rt.v4.free.len(), high_water - 1);
+        insert_set(&mut rt, 0x0b00_0000);
+        assert_eq!(rt.v4.nodes.len(), high_water);
+        assert_eq!(
+            rt.lookup("10.0.0.1".parse().unwrap()),
+            None,
+            "removed routes must not resolve"
+        );
+        assert_eq!(
+            rt.lookup(IpAddr::V4(Ipv4Addr::from(0x0b00_0000 + 17))),
+            Some((0x0b00_0000 + 17) as usize)
+        );
     }
 
     #[test]

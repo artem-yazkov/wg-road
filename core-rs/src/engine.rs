@@ -1,10 +1,10 @@
 //! Protocol engine: peers, handshakes, sessions, queues and timers without any OS I/O.
 
 use crate::constants::*;
-use crate::crypto::{mac, random_bytes, random_key, tai64n_now, Key32};
+use crate::crypto::{mac, random_key, tai64n_now, try_random_bytes, CryptoError, Key32};
 use crate::handshake::{
-    create_cookie_reply, create_initiation, create_response, decrypt_cookie_reply,
-    process_initiation, process_response, verify_mac1, verify_mac2, InitiatorState,
+    create_initiation, create_response, decrypt_cookie_reply, process_initiation, process_response,
+    try_create_cookie_reply, verify_mac1, verify_mac2, InitiatorState,
 };
 use crate::ipnet::{AllowedIp, RouteTable};
 use crate::messages::{
@@ -29,6 +29,7 @@ pub enum EngineError {
     InvalidPacket,
     NoEndpoint,
     DuplicatePeer,
+    Random,
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +38,9 @@ pub enum Action {
         peer: Option<usize>,
         dest: SocketAddr,
         data: Vec<u8>,
+        /// Plaintext inner packet when this datagram carries transport data
+        /// (used by the runtime for TCP analytics on actual sends).
+        plaintext: Option<Vec<u8>>,
     },
     DeliverPacket {
         peer: usize,
@@ -57,7 +61,9 @@ pub struct PeerConfig {
 pub struct PeerRuntimeStats {
     pub handshakes: u64,
     pub last_handshake_ms: Option<u64>,
+    pub tx_packets: u64,
     pub tx_bytes: u64,
+    pub rx_packets: u64,
     pub rx_bytes: u64,
 }
 
@@ -79,11 +85,19 @@ struct PeerCookie {
     expires_ms: u64,
 }
 
+impl Drop for PeerCookie {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
+}
+
 struct Peer {
     active: bool,
     generation: u64,
     handshakes: u64,
+    tx_packets: u64,
     tx_bytes: u64,
+    rx_packets: u64,
     rx_bytes: u64,
     public_key: Key32,
     psk: Key32,
@@ -106,10 +120,145 @@ struct Peer {
     last_sent_ms: Option<u64>,
 }
 
-struct CookieSecrets {
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.psk.zeroize();
+        if let Some(mut cookie) = self.cookie.take() {
+            cookie.value.zeroize();
+        }
+        for mut packet in self.queue.drain(..) {
+            packet.fill(0);
+        }
+    }
+}
+
+/// Shared cookie/under-load state used by both the direct `Engine` API and
+/// the runtime's `HandshakeGate` so the logic cannot diverge.
+const HANDSHAKE_RATE_WINDOW_MS: u64 = 1000;
+const HANDSHAKE_RATE_LIMIT: u32 = 100;
+const MAX_HANDSHAKE_RATE_IPS: usize = 4096;
+const COOKIE_REPLY_RATE_WINDOW_MS: u64 = 1000;
+const COOKIE_REPLY_LIMIT_PER_IP: u32 = 10;
+const COOKIE_REPLY_LIMIT_GLOBAL: u32 = 500;
+
+pub(crate) struct CookieState {
     secret: Key32,
     prev_secret: Key32,
     rotated_ms: u64,
+    handshake_rates: HashMap<IpAddr, (u64, u32)>,
+    handshake_total: (u64, u32),
+    cookie_reply_rates: HashMap<IpAddr, (u64, u32)>,
+    cookie_reply_total: (u64, u32),
+}
+
+impl Drop for CookieState {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.prev_secret.zeroize();
+    }
+}
+
+impl CookieState {
+    pub(crate) fn new(now_ms: u64) -> Result<Self, CryptoError> {
+        Ok(Self {
+            secret: random_key()?,
+            prev_secret: random_key()?,
+            rotated_ms: now_ms,
+            handshake_rates: HashMap::new(),
+            handshake_total: (now_ms, 0),
+            cookie_reply_rates: HashMap::new(),
+            cookie_reply_total: (now_ms, 0),
+        })
+    }
+
+    pub(crate) fn allow_cookie_reply(&mut self, src: SocketAddr, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.cookie_reply_total.0) >= COOKIE_REPLY_RATE_WINDOW_MS {
+            self.cookie_reply_total = (now_ms, 0);
+        }
+        if self.cookie_reply_total.1 >= COOKIE_REPLY_LIMIT_GLOBAL {
+            return false;
+        }
+        let ip = src.ip();
+        if !self.cookie_reply_rates.contains_key(&ip)
+            && self.cookie_reply_rates.len() >= MAX_HANDSHAKE_RATE_IPS
+        {
+            self.cookie_reply_rates.retain(|_, (window, _)| {
+                now_ms.saturating_sub(*window) < COOKIE_REPLY_RATE_WINDOW_MS
+            });
+        }
+        if !self.cookie_reply_rates.contains_key(&ip)
+            && self.cookie_reply_rates.len() >= MAX_HANDSHAKE_RATE_IPS
+        {
+            return false;
+        }
+        let entry = self.cookie_reply_rates.entry(ip).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(entry.0) >= COOKIE_REPLY_RATE_WINDOW_MS {
+            *entry = (now_ms, 0);
+        }
+        if entry.1 >= COOKIE_REPLY_LIMIT_PER_IP {
+            return false;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        self.cookie_reply_total.1 = self.cookie_reply_total.1.saturating_add(1);
+        true
+    }
+
+    pub(crate) fn rotate(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.rotated_ms) >= COOKIE_EXPIRATION_MS {
+            if let Ok(new_secret) = random_key() {
+                self.prev_secret = self.secret;
+                self.secret = new_secret;
+                self.rotated_ms = now_ms;
+            }
+        }
+    }
+
+    pub(crate) fn under_load(
+        &mut self,
+        configured: bool,
+        auto: bool,
+        src: SocketAddr,
+        now_ms: u64,
+    ) -> bool {
+        if !auto {
+            return configured;
+        }
+        if now_ms.saturating_sub(self.handshake_total.0) >= HANDSHAKE_RATE_WINDOW_MS {
+            self.handshake_total = (now_ms, 0);
+        }
+        self.handshake_total.1 = self.handshake_total.1.saturating_add(1);
+        // A global window detects distributed source-IP floods, not just a
+        // single noisy IP, regardless of whether the per-IP map is full.
+        let global_under_load = self.handshake_total.1 > HANDSHAKE_RATE_LIMIT;
+
+        let ip = src.ip();
+        if !self.handshake_rates.contains_key(&ip)
+            && self.handshake_rates.len() >= MAX_HANDSHAKE_RATE_IPS
+        {
+            self.handshake_rates
+                .retain(|_, (window, _)| now_ms.saturating_sub(*window) < HANDSHAKE_RATE_WINDOW_MS);
+        }
+        let ip_under_load = if self.handshake_rates.len() < MAX_HANDSHAKE_RATE_IPS
+            || self.handshake_rates.contains_key(&ip)
+        {
+            let entry = self.handshake_rates.entry(ip).or_insert((now_ms, 0));
+            if now_ms.saturating_sub(entry.0) >= HANDSHAKE_RATE_WINDOW_MS {
+                *entry = (now_ms, 0);
+            }
+            entry.1 = entry.1.saturating_add(1);
+            entry.1 > HANDSHAKE_RATE_LIMIT
+        } else {
+            false
+        };
+        configured || global_under_load || ip_under_load
+    }
+
+    pub(crate) fn values(&self, src: SocketAddr) -> ([u8; 16], [u8; 16]) {
+        (
+            cookie_for_secret(&self.secret, src.ip()),
+            cookie_for_secret(&self.prev_secret, src.ip()),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,8 +291,7 @@ pub struct Engine {
     index_mask: u32,
     under_load: bool,
     auto_under_load: bool,
-    handshake_rates: HashMap<IpAddr, (u64, u32)>,
-    cookie: CookieSecrets,
+    cookie: CookieState,
     last_ts: [u8; 12],
     stats: Stats,
 }
@@ -166,16 +314,16 @@ fn next_timestamp(last: &mut [u8; 12]) -> [u8; 12] {
     ts
 }
 
-fn random_jitter_ms() -> u64 {
+fn random_jitter_ms() -> Option<u64> {
     let mut b = [0u8; 4];
-    random_bytes(&mut b);
-    (u32::from_le_bytes(b) as u64) % (REKEY_TIMEOUT_JITTER_MAX_MS + 1)
+    try_random_bytes(&mut b).ok()?;
+    Some((u32::from_le_bytes(b) as u64) % (REKEY_TIMEOUT_JITTER_MAX_MS + 1))
 }
 
-fn random_u32() -> u32 {
+fn random_u32() -> Option<u32> {
     let mut b = [0u8; 4];
-    random_bytes(&mut b);
-    u32::from_le_bytes(b)
+    try_random_bytes(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
 }
 
 pub(crate) fn cookie_for_secret(secret: &Key32, ip: IpAddr) -> [u8; 16] {
@@ -239,12 +387,18 @@ fn send_transport_packet(
     if !plaintext.is_empty() {
         stats.tx_packets += 1;
         stats.tx_bytes += plaintext.len() as u64;
+        peer.tx_packets += 1;
         peer.tx_bytes += plaintext.len() as u64;
     }
     out.push(Action::SendDatagram {
         peer: Some(peer_idx),
         dest,
         data,
+        plaintext: if plaintext.is_empty() {
+            None
+        } else {
+            Some(plaintext.to_vec())
+        },
     });
     Ok(())
 }
@@ -258,11 +412,12 @@ fn flush_peer_queue(
     total_queued: &mut usize,
 ) {
     let mut sent_any = false;
-    while let Some(pkt) = peer.queue.pop_front() {
+    while let Some(mut pkt) = peer.queue.pop_front() {
         *total_queued = total_queued.saturating_sub(1);
         if send_transport_packet(peer, peer_idx, now_ms, &pkt, out, stats).is_ok() {
             sent_any = true;
         } else {
+            pkt.fill(0);
             stats.dropped += 1;
             break;
         }
@@ -274,11 +429,10 @@ fn flush_peer_queue(
 }
 
 impl Engine {
-    pub fn new(private_key: Key32, under_load: bool) -> Self {
+    pub fn new(private_key: Key32, under_load: bool) -> Result<Self, EngineError> {
         let local_public = crate::crypto::public_key(&private_key);
-        let secret = random_key();
-        let prev_secret = random_key();
-        Self {
+        let cookie = CookieState::new(0).map_err(|_| EngineError::Random)?;
+        Ok(Self {
             local_private: private_key,
             local_public,
             peers: Vec::new(),
@@ -295,25 +449,24 @@ impl Engine {
             index_mask: u32::MAX,
             under_load,
             auto_under_load: false,
-            handshake_rates: HashMap::new(),
-            cookie: CookieSecrets {
-                secret,
-                prev_secret,
-                rotated_ms: 0,
-            },
+            cookie,
             last_ts: [0u8; 12],
             stats: Stats::default(),
-        }
+        })
     }
 
     /// Create an engine whose local session indices embed `shard_id` in the
     /// high 8 bits, allowing a multi-threaded runtime to route datagrams to the
     /// owning shard in O(1) without a shared lock.
-    pub fn new_sharded(private_key: Key32, under_load: bool, shard_id: u8) -> Self {
-        let mut e = Self::new(private_key, under_load);
+    pub fn new_sharded(
+        private_key: Key32,
+        under_load: bool,
+        shard_id: u8,
+    ) -> Result<Self, EngineError> {
+        let mut e = Self::new(private_key, under_load)?;
         e.index_prefix = (shard_id as u32) << 24;
         e.index_mask = 0x00ff_ffff;
-        e
+        Ok(e)
     }
 
     pub fn local_public_key(&self) -> Key32 {
@@ -329,19 +482,8 @@ impl Engine {
     }
 
     fn effective_under_load(&mut self, src: SocketAddr, now_ms: u64) -> bool {
-        if !self.auto_under_load {
-            return self.under_load;
-        }
-        if self.handshake_rates.len() > 4096 {
-            self.handshake_rates
-                .retain(|_, (window, _)| now_ms.saturating_sub(*window) < 1000);
-        }
-        let entry = self.handshake_rates.entry(src.ip()).or_insert((now_ms, 0));
-        if now_ms.saturating_sub(entry.0) >= 1000 {
-            *entry = (now_ms, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        self.under_load || entry.1 > 100
+        self.cookie
+            .under_load(self.under_load, self.auto_under_load, src, now_ms)
     }
 
     pub fn add_peer(&mut self, cfg: PeerConfig) -> Result<usize, EngineError> {
@@ -363,6 +505,13 @@ impl Engine {
             idx
         };
         for net in &cfg.allowed_ips {
+            if let Some(owner) = self.routes.prefix_owner(net) {
+                if owner != idx {
+                    if let Some(old) = self.peers.get_mut(owner) {
+                        old.allowed_ips.retain(|n| n != net);
+                    }
+                }
+            }
             self.routes.insert(net, idx);
         }
         self.peer_by_pub.insert(cfg.public_key, idx);
@@ -370,7 +519,9 @@ impl Engine {
             active: true,
             generation,
             handshakes: 0,
+            tx_packets: 0,
             tx_bytes: 0,
+            rx_packets: 0,
             rx_bytes: 0,
             public_key: cfg.public_key,
             psk: cfg.preshared_key.unwrap_or([0u8; 32]),
@@ -410,6 +561,7 @@ impl Engine {
         peer.active = false;
         peer.psk.zeroize();
         peer.cookie = None;
+        peer.endpoint = None;
         let public_key = peer.public_key;
         if let Some(init) = peer.initiator.take() {
             self.initiator_map.remove(&init.sender_index);
@@ -420,7 +572,9 @@ impl Engine {
             }
         }
         self.total_queued = self.total_queued.saturating_sub(peer.queue.len());
-        peer.queue.clear();
+        for mut packet in peer.queue.drain(..) {
+            packet.fill(0);
+        }
         let allowed = std::mem::take(&mut peer.allowed_ips);
         for net in &allowed {
             self.routes.remove(net, peer_idx);
@@ -450,6 +604,7 @@ impl Engine {
         now_ms: u64,
         peer_idx: usize,
         cfg: PeerConfig,
+        out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
         let Some(peer) = self.peers.get(peer_idx) else {
             return Err(EngineError::UnknownPeer);
@@ -459,40 +614,65 @@ impl Engine {
         }
         let new_psk = cfg.preshared_key.unwrap_or([0u8; 32]);
         let psk_changed = peer.psk != new_psk;
+        let endpoint_changed = peer.endpoint != cfg.endpoint;
+        let had_session = peer.current.is_some();
+        let queue_pending = !peer.queue.is_empty();
         let old_allowed = peer.allowed_ips.clone();
         for net in &old_allowed {
             self.routes.remove(net, peer_idx);
         }
         for net in &cfg.allowed_ips {
+            if let Some(owner) = self.routes.prefix_owner(net) {
+                if owner != peer_idx {
+                    if let Some(old) = self.peers.get_mut(owner) {
+                        old.allowed_ips.retain(|n| n != net);
+                    }
+                }
+            }
             self.routes.insert(net, peer_idx);
         }
         let keepalive = cfg
             .persistent_keepalive_secs
             .filter(|s| *s > 0)
             .map(|s| s as u64 * 1000);
-        let peer = &mut self.peers[peer_idx];
-        if psk_changed {
-            peer.psk.zeroize();
-        }
-        peer.psk = new_psk;
-        peer.endpoint = cfg.endpoint;
-        peer.allowed_ips = cfg.allowed_ips;
-        peer.persistent_keepalive_ms = keepalive;
-        if psk_changed {
-            if let Some(init) = peer.initiator.take() {
-                self.initiator_map.remove(&init.sender_index);
+        let should_initiate = {
+            let peer = &mut self.peers[peer_idx];
+            if psk_changed {
+                peer.psk.zeroize();
             }
-            for slot in [&mut peer.current, &mut peer.previous, &mut peer.next] {
-                if let Some(sess) = slot.take() {
-                    self.session_map.remove(&sess.local_index);
+            peer.psk = new_psk;
+            peer.endpoint = cfg.endpoint;
+            peer.allowed_ips = cfg.allowed_ips;
+            peer.persistent_keepalive_ms = keepalive;
+            if psk_changed {
+                if let Some(init) = peer.initiator.take() {
+                    self.initiator_map.remove(&init.sender_index);
                 }
+                for slot in [&mut peer.current, &mut peer.previous, &mut peer.next] {
+                    if let Some(sess) = slot.take() {
+                        self.session_map.remove(&sess.local_index);
+                    }
+                }
+                peer.cookie = None;
+                peer.retry_at_ms = None;
+                peer.attempt_started_ms = None;
+                peer.give_up = false;
+                peer.last_init_sent_ms = None;
             }
-            peer.cookie = None;
-            peer.retry_at_ms = None;
-            peer.attempt_started_ms = None;
-            peer.give_up = false;
-        }
+            let endpoint_resume = endpoint_changed && queue_pending;
+            if endpoint_resume && !psk_changed {
+                peer.retry_at_ms = None;
+                peer.last_init_sent_ms = None;
+            }
+            let persistent_keepalive_set = peer.persistent_keepalive_ms.is_some();
+            (psk_changed && (had_session || queue_pending || persistent_keepalive_set))
+                || endpoint_resume
+        };
         self.schedule_peer(peer_idx, now_ms);
+        if should_initiate {
+            self.trigger_handshake(peer_idx, now_ms, out, true);
+            self.schedule_peer(peer_idx, now_ms);
+        }
         Ok(())
     }
 
@@ -504,7 +684,9 @@ impl Engine {
                     PeerRuntimeStats {
                         handshakes: p.handshakes,
                         last_handshake_ms: p.last_handshake_completed_ms,
+                        tx_packets: p.tx_packets,
                         tx_bytes: p.tx_bytes,
+                        rx_packets: p.rx_packets,
                         rx_bytes: p.rx_bytes,
                     }
                 } else {
@@ -514,14 +696,14 @@ impl Engine {
             .collect()
     }
 
-    fn allocate_index(&self) -> u32 {
+    fn allocate_index(&self) -> Option<u32> {
         loop {
-            let idx = (random_u32() & self.index_mask) | self.index_prefix;
+            let idx = (random_u32()? & self.index_mask) | self.index_prefix;
             if idx != 0
                 && !self.session_map.contains_key(&idx)
                 && !self.initiator_map.contains_key(&idx)
             {
-                return idx;
+                return Some(idx);
             }
         }
     }
@@ -630,18 +812,11 @@ impl Engine {
     }
 
     fn rotate_cookie_secret(&mut self, now_ms: u64) {
-        if now_ms.saturating_sub(self.cookie.rotated_ms) >= COOKIE_EXPIRATION_MS {
-            self.cookie.prev_secret = self.cookie.secret;
-            self.cookie.secret = random_key();
-            self.cookie.rotated_ms = now_ms;
-        }
+        self.cookie.rotate(now_ms);
     }
 
     fn cookie_values(&self, src: SocketAddr) -> ([u8; 16], [u8; 16]) {
-        (
-            cookie_for_secret(&self.cookie.secret, src.ip()),
-            cookie_for_secret(&self.cookie.prev_secret, src.ip()),
-        )
+        self.cookie.values(src)
     }
 
     fn trigger_handshake(
@@ -683,7 +858,9 @@ impl Engine {
                     peer.attempt_started_ms = None;
                     peer.give_up = true;
                     self.total_queued = self.total_queued.saturating_sub(peer.queue.len());
-                    peer.queue.clear();
+                    for mut packet in peer.queue.drain(..) {
+                        packet.fill(0);
+                    }
                     gave_up = true;
                 }
             }
@@ -710,7 +887,10 @@ impl Engine {
             .as_ref()
             .filter(|c| c.expires_ms > now_ms)
             .map(|c| c.value);
-        let sender_index = self.allocate_index();
+        let Some(sender_index) = self.allocate_index() else {
+            self.stats.dropped += 1;
+            return;
+        };
         let local_private = self.local_private;
         let local_public = self.local_public;
         let peer_public = self.peers[peer_idx].public_key;
@@ -723,7 +903,7 @@ impl Engine {
             cookie.as_ref(),
         ) {
             Ok((state, msg)) => {
-                let jitter = random_jitter_ms();
+                let jitter = random_jitter_ms().unwrap_or(0);
                 if let Some(old) = self.peers[peer_idx].initiator.take() {
                     self.initiator_map.remove(&old.sender_index);
                 }
@@ -738,6 +918,7 @@ impl Engine {
                     peer: Some(peer_idx),
                     dest: endpoint,
                     data: msg,
+                    plaintext: None,
                 });
             }
             Err(_) => {
@@ -813,7 +994,8 @@ impl Engine {
             peer.queue.push_back(packet.to_vec());
             self.total_queued += 1;
             self.stats.queued += 1;
-            self.trigger_handshake(idx, now_ms, out, true);
+            let restart_attempt = self.peers[idx].give_up;
+            self.trigger_handshake(idx, now_ms, out, restart_attempt);
             self.schedule_peer(idx, now_ms);
             Ok(idx)
         }
@@ -852,15 +1034,21 @@ impl Engine {
             let valid = verify_mac2(&cur, data, MAC2_OFFSET_INIT)
                 || verify_mac2(&prev, data, MAC2_OFFSET_INIT);
             if !valid {
+                if !self.cookie.allow_cookie_reply(src, now_ms) {
+                    self.stats.dropped += 1;
+                    return Ok(());
+                }
                 let mut last_mac1 = [0u8; 16];
                 last_mac1.copy_from_slice(&data[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16]);
                 let reply =
-                    create_cookie_reply(&self.local_public, msg.sender_index, &last_mac1, &cur);
+                    try_create_cookie_reply(&self.local_public, msg.sender_index, &last_mac1, &cur)
+                        .map_err(|_| EngineError::Handshake)?;
                 self.stats.cookies_sent += 1;
                 out.push(Action::SendDatagram {
                     peer: None,
                     dest: src,
                     data: reply.encode(),
+                    plaintext: None,
                 });
                 return Ok(());
             }
@@ -876,7 +1064,7 @@ impl Engine {
     /// Noise preprocessing (`process_initiation`) were already performed by the
     /// caller (see the runtime's `HandshakeGate`). Only per-peer replay state
     /// and session creation remain here.
-    pub fn handle_prepared_initiation(
+    pub(crate) fn handle_prepared_initiation(
         &mut self,
         now_ms: u64,
         src: SocketAddr,
@@ -884,7 +1072,10 @@ impl Engine {
         rstate: crate::handshake::ResponderState,
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
-        HandshakeInit::parse(data).ok_or(EngineError::InvalidMessage)?;
+        let msg = HandshakeInit::parse(data).ok_or(EngineError::InvalidMessage)?;
+        if msg.sender_index != rstate.sender_index {
+            return Err(EngineError::InvalidMessage);
+        }
         self.complete_initiation(now_ms, src, rstate, out)
     }
 
@@ -902,15 +1093,14 @@ impl Engine {
         let local_private = self.local_private;
         let local_public = self.local_public;
         let ts = rstate.timestamp;
-        let sender_index = self.allocate_index();
-        let (peer_public, psk) = {
+        let sender_index = self.allocate_index().ok_or(EngineError::Random)?;
+        let psk = {
             let peer = &self.peers[peer_idx];
             if ts <= peer.last_timestamp_received {
                 return Err(EngineError::Replay);
             }
-            (peer.public_key, peer.psk)
+            peer.psk
         };
-        let _ = peer_public;
         let (keys, resp) = create_response(
             &rstate,
             &local_private,
@@ -951,6 +1141,7 @@ impl Engine {
             peer: Some(peer_idx),
             dest: src,
             data: resp,
+            plaintext: None,
         });
         Ok(())
     }
@@ -1134,27 +1325,30 @@ impl Engine {
             peer.handshakes += 1;
             self.stats.handshakes += 1;
         }
+        let source_allowed = if plain.is_empty() {
+            true
+        } else {
+            ip_source(&plain)
+                .map(|src_ip| self.routes.lookup(src_ip) == Some(peer_idx))
+                .unwrap_or(false)
+        };
         let deliver = {
             let peer = &mut self.peers[peer_idx];
             peer.endpoint = Some(src);
             peer.last_recv_ms = Some(now_ms);
             if plain.is_empty() {
                 None
+            } else if source_allowed {
+                Some(plain)
             } else {
-                match ip_source(&plain) {
-                    Some(src_ip) if peer.allowed_ips.iter().any(|n| n.contains(src_ip)) => {
-                        Some(plain)
-                    }
-                    _ => {
-                        self.stats.dropped += 1;
-                        None
-                    }
-                }
+                self.stats.dropped += 1;
+                None
             }
         };
         if let Some(packet) = deliver {
             self.stats.rx_packets += 1;
             self.stats.rx_bytes += packet.len() as u64;
+            self.peers[peer_idx].rx_packets += 1;
             self.peers[peer_idx].rx_bytes += packet.len() as u64;
             out.push(Action::DeliverPacket {
                 peer: peer_idx,
@@ -1231,7 +1425,9 @@ impl Engine {
                     peer.attempt_started_ms = None;
                     peer.give_up = true;
                     self.total_queued = self.total_queued.saturating_sub(peer.queue.len());
-                    peer.queue.clear();
+                    for mut packet in peer.queue.drain(..) {
+                        packet.fill(0);
+                    }
                     if let Some(init) = peer.initiator.take() {
                         self.initiator_map.remove(&init.sender_index);
                     }
@@ -1351,9 +1547,9 @@ mod internal_tests {
     #[test]
     fn jitter_is_bounded_and_zero_key_dh_rejected() {
         for _ in 0..200 {
-            assert!(random_jitter_ms() <= REKEY_TIMEOUT_JITTER_MAX_MS);
+            assert!(random_jitter_ms().unwrap() <= REKEY_TIMEOUT_JITTER_MAX_MS);
         }
-        let priv_key = random_key();
+        let priv_key = random_key().unwrap();
         assert!(crate::crypto::dh(&priv_key, &[0u8; 32]).is_err());
         // Low-order point u=1 also yields the all-zero shared secret for X25519.
         let mut one = [0u8; 32];
@@ -1364,9 +1560,9 @@ mod internal_tests {
     #[test]
     fn sharded_indices_carry_shard_id_in_high_byte() {
         for shard in [0u8, 1, 42, 255] {
-            let e = Engine::new_sharded(random_key(), false, shard);
+            let e = Engine::new_sharded(random_key().unwrap(), false, shard).unwrap();
             for _ in 0..100 {
-                let idx = e.allocate_index();
+                let idx = e.allocate_index().unwrap();
                 assert_ne!(idx, 0);
                 assert_eq!((idx >> 24) as u8, shard);
             }
@@ -1375,11 +1571,11 @@ mod internal_tests {
 
     #[test]
     fn auto_under_load_switches_to_cookies_under_flood() {
-        let c_priv = random_key();
+        let c_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
-        let s_priv = random_key();
+        let s_priv = random_key().unwrap();
         let s_pub = public_key(&s_priv);
-        let mut s = Engine::new(s_priv, false);
+        let mut s = Engine::new(s_priv, false).unwrap();
         s.set_auto_under_load(true);
         s.add_peer(PeerConfig {
             public_key: c_pub,
@@ -1422,8 +1618,8 @@ mod internal_tests {
     #[test]
     fn remove_peer_removes_routes_and_allows_readd() {
         use std::net::{IpAddr, Ipv4Addr};
-        let pubkey = public_key(&random_key());
-        let mut e = Engine::new(random_key(), false);
+        let pubkey = public_key(&random_key().unwrap());
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
         let cfg = || PeerConfig {
             public_key: pubkey,
             preshared_key: None,
@@ -1457,7 +1653,7 @@ mod internal_tests {
 
         // Repeated add/remove must not grow the peer slot vector.
         for i in 0..100u8 {
-            let key = public_key(&random_key());
+            let key = public_key(&random_key().unwrap());
             let idx = e
                 .add_peer(PeerConfig {
                     public_key: key,
@@ -1491,9 +1687,9 @@ mod internal_tests {
 
     #[test]
     fn rekey_after_messages_triggers_handshake() {
-        let peer_pub = public_key(&random_key());
+        let peer_pub = public_key(&random_key().unwrap());
         let ep: SocketAddr = "127.0.0.1:62001".parse().unwrap();
-        let mut e = Engine::new(random_key(), false);
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
         e.add_peer(PeerConfig {
             public_key: peer_pub,
             preshared_key: None,
@@ -1502,8 +1698,8 @@ mod internal_tests {
             persistent_keepalive_secs: None,
         })
         .unwrap();
-        let ka = random_key();
-        let kb = random_key();
+        let ka = random_key().unwrap();
+        let kb = random_key().unwrap();
         let mut sess = Session::new(123, 456, ka, kb, 0, true);
         sess.send_counter = REKEY_AFTER_MESSAGES;
         e.peers[0].current = Some(sess);
@@ -1526,16 +1722,16 @@ mod internal_tests {
 
     #[test]
     fn receive_side_rekey_threshold_triggers_handshake() {
-        let c_priv = random_key();
+        let c_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
-        let s_priv = random_key();
+        let s_priv = random_key().unwrap();
         let s_pub = public_key(&s_priv);
         let c_addr: SocketAddr = "127.0.0.1:62010".parse().unwrap();
         let s_addr: SocketAddr = "127.0.0.1:62011".parse().unwrap();
-        let ka = random_key();
-        let kb = random_key();
+        let ka = random_key().unwrap();
+        let kb = random_key().unwrap();
 
-        let mut c = Engine::new(c_priv, false);
+        let mut c = Engine::new(c_priv, false).unwrap();
         c.add_peer(PeerConfig {
             public_key: s_pub,
             preshared_key: None,
@@ -1553,7 +1749,7 @@ mod internal_tests {
             },
         );
 
-        let mut s = Engine::new(s_priv, false);
+        let mut s = Engine::new(s_priv, false).unwrap();
         s.add_peer(PeerConfig {
             public_key: c_pub,
             preshared_key: None,
@@ -1588,8 +1784,8 @@ mod internal_tests {
 
     #[test]
     fn tick_drops_expired_previous_and_next_sessions() {
-        let mut e = Engine::new(random_key(), false);
-        let peer_pub = public_key(&random_key());
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
+        let peer_pub = public_key(&random_key().unwrap());
         e.add_peer(PeerConfig {
             public_key: peer_pub,
             preshared_key: None,
@@ -1598,8 +1794,8 @@ mod internal_tests {
             persistent_keepalive_secs: None,
         })
         .unwrap();
-        let ka = random_key();
-        let kb = random_key();
+        let ka = random_key().unwrap();
+        let kb = random_key().unwrap();
         e.peers[0].current = Some(Session::new(1, 2, ka, kb, 100, true));
         e.peers[0].previous = Some(Session::new(3, 4, ka, kb, 100, true));
         e.peers[0].next = Some(Session::new(5, 6, ka, kb, 100, false));
@@ -1637,12 +1833,88 @@ mod internal_tests {
     }
 
     #[test]
+    fn auto_under_load_handles_distributed_ips_and_bounds_rate_map() {
+        let mut c = CookieState::new(0).unwrap();
+        // 100 unique source IPs within one window must trip the global limit
+        // on the 101st handshake (previously only per-IP counters existed).
+        for i in 0..100u16 {
+            let ip = Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8);
+            let src = SocketAddr::new(IpAddr::V4(ip), 40000);
+            assert!(!c.under_load(false, true, src, 10));
+        }
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)), 40000);
+        assert!(c.under_load(false, true, src, 10));
+
+        // A spoofed-IP flood must not grow the per-IP table without bound.
+        for i in 0..20_000u32 {
+            let ip = Ipv4Addr::from(0x0b00_0000u32 + i);
+            let src = SocketAddr::new(IpAddr::V4(ip), 40000);
+            let _ = c.under_load(false, true, src, 20);
+        }
+        assert!(c.handshake_rates.len() <= MAX_HANDSHAKE_RATE_IPS);
+        // After the window expires the counters reset.
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)), 40000);
+        assert!(!c.under_load(false, true, src, 1021));
+    }
+
+    #[test]
+    fn update_peer_resumes_queued_packets_and_psk_rehandshake() {
+        let local_priv = random_key().unwrap();
+        let peer_priv = random_key().unwrap();
+        let peer_pub = public_key(&peer_priv);
+        let mut e = Engine::new(local_priv, false).unwrap();
+        let cfg = |endpoint: Option<&str>, psk: Option<[u8; 32]>| PeerConfig {
+            public_key: peer_pub,
+            preshared_key: psk,
+            endpoint: endpoint.map(|s| s.parse().unwrap()),
+            allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+            persistent_keepalive_secs: None,
+        };
+        let idx = e.add_peer(cfg(None, None)).unwrap();
+        let mut out = Vec::new();
+        let pkt = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"queued");
+        e.send_ip_packet(1000, &pkt, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(e.queued_packets(idx), 1);
+
+        // Adding an endpoint via UAPI must immediately start a handshake for
+        // the already queued packet instead of waiting for new traffic.
+        e.update_peer(1001, idx, cfg(Some("127.0.0.1:51820"), None), &mut out)
+            .unwrap();
+        assert!(matches!(
+            out.first(),
+            Some(Action::SendDatagram { peer: Some(p), data, .. }) if *p == idx && data[0] == 1
+        ));
+
+        // Changing the PSK invalidates the keyed state and must initiate a
+        // fresh handshake immediately, even within the normal retry interval.
+        out.clear();
+        e.update_peer(
+            1002,
+            idx,
+            PeerConfig {
+                public_key: peer_pub,
+                preshared_key: Some([9u8; 32]),
+                endpoint: Some("127.0.0.1:51820".parse().unwrap()),
+                allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+                persistent_keepalive_secs: None,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert!(matches!(
+            out.first(),
+            Some(Action::SendDatagram { peer: Some(p), data, .. }) if *p == idx && data[0] == 1
+        ));
+    }
+
+    #[test]
     fn scales_to_100k_peers_with_o1_routing_and_session_lookup() {
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Instant;
-        let mut e = Engine::new(random_key(), false);
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
         let count = 100_000usize;
-        let c_priv = random_key();
+        let c_priv = random_key().unwrap();
         let c_pub = public_key(&c_priv);
         let start = Instant::now();
         for i in 0..count {
@@ -1713,5 +1985,108 @@ mod internal_tests {
             .iter()
             .any(|a| matches!(a, Action::DeliverPacket { peer, .. } if *peer == count - 1)));
         assert!(data_start.elapsed().as_millis() < 5000);
+    }
+    #[test]
+    fn overlapping_allowed_ips_steal_prefix_and_enforce_lpm_on_receive() {
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
+        let pk_a = public_key(&random_key().unwrap());
+        let pk_b = public_key(&random_key().unwrap());
+        let pk_c = public_key(&random_key().unwrap());
+        let add = |e: &mut Engine, pk: Key32, cidr: &str| {
+            e.add_peer(PeerConfig {
+                public_key: pk,
+                preshared_key: None,
+                endpoint: Some("127.0.0.1:63000".parse().unwrap()),
+                allowed_ips: vec![AllowedIp::parse(cidr).unwrap()],
+                persistent_keepalive_secs: None,
+            })
+            .unwrap()
+        };
+        let a = add(&mut e, pk_a, "10.0.0.0/8");
+        let b = add(&mut e, pk_b, "10.1.0.0/16");
+        assert_eq!(
+            e.routes.lookup("10.1.2.3".parse().unwrap()),
+            Some(b),
+            "more specific prefix wins"
+        );
+        assert_eq!(e.routes.lookup("10.2.3.4".parse().unwrap()), Some(a));
+
+        // Transport from peer A with source 10.1.2.3 is dropped because the
+        // longest-prefix owner is peer B, even though A's /8 covers the address.
+        let key_a = random_key().unwrap();
+        let sess = Session::new(1, 1, key_a, key_a, 0, true);
+        e.peers[a].current = Some(sess);
+        e.session_map.insert(
+            1,
+            SessionRef {
+                peer: a,
+                slot: SessionSlot::Current,
+            },
+        );
+        let src: SocketAddr = "127.0.0.1:63001".parse().unwrap();
+        let rejected = {
+            let sess = e.peers[a].current.as_mut().unwrap();
+            sess.encrypt(&ipv4([10, 1, 2, 3], [10, 1, 2, 4], b"x"), 1000)
+                .unwrap()
+        };
+        let mut out = Vec::new();
+        e.handle_datagram(1000, src, &rejected, &mut out).unwrap();
+        assert!(
+            !out.iter()
+                .any(|act| matches!(act, Action::DeliverPacket { .. })),
+            "spoofed source via less-specific prefix must be rejected"
+        );
+        let accepted = {
+            let sess = e.peers[a].current.as_mut().unwrap();
+            sess.encrypt(&ipv4([10, 2, 3, 4], [10, 1, 2, 4], b"y"), 1001)
+                .unwrap()
+        };
+        out.clear();
+        e.handle_datagram(1001, src, &accepted, &mut out).unwrap();
+        assert!(out
+            .iter()
+            .any(|act| matches!(act, Action::DeliverPacket { peer, .. } if *peer == a)));
+
+        // Exact duplicate prefix transfers ownership and removes it from the old peer.
+        let c = add(&mut e, pk_c, "10.0.0.0/8");
+        assert_eq!(e.routes.lookup("10.2.3.4".parse().unwrap()), Some(c));
+        assert!(e.peers[a]
+            .allowed_ips
+            .iter()
+            .all(|n| n.to_string() != "10.0.0.0/8"));
+    }
+
+    #[test]
+    fn handshake_attempt_timer_is_not_reset_by_outbound_traffic() {
+        let peer_pub = public_key(&random_key().unwrap());
+        let ep: SocketAddr = "127.0.0.1:63010".parse().unwrap();
+        let mut e = Engine::new(random_key().unwrap(), false).unwrap();
+        e.add_peer(PeerConfig {
+            public_key: peer_pub,
+            preshared_key: None,
+            endpoint: Some(ep),
+            allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+            persistent_keepalive_secs: None,
+        })
+        .unwrap();
+        let pkt = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"queued");
+        let mut out = Vec::new();
+        e.send_ip_packet(0, &pkt, &mut out).unwrap();
+        for now in [1_000u64, 5_000, 10_000, 40_000, 80_000] {
+            e.send_ip_packet(now, &pkt, &mut out).unwrap();
+        }
+        assert!(e.peers[0].attempt_started_ms.is_some());
+        e.tick(REKEY_ATTEMPT_TIME_MS, &mut out);
+        assert!(e.peers[0].give_up);
+        assert_eq!(e.queued_packets(0), 0);
+        assert!(e.peers[0].attempt_started_ms.is_none());
+        out.clear();
+        e.send_ip_packet(REKEY_ATTEMPT_TIME_MS + 1, &pkt, &mut out)
+            .unwrap();
+        assert!(!e.peers[0].give_up);
+        assert!(e.peers[0].attempt_started_ms.is_some());
+        assert!(out
+            .iter()
+            .any(|act| matches!(act, Action::SendDatagram { data, .. } if data[0] == 1)));
     }
 }

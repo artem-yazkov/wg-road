@@ -26,8 +26,8 @@ pub use messages::{
 };
 pub use tcp::{analytics_json, Analytics, AnalyticsSnapshot, PeerTcpStats, TcpStats, TrafficStats};
 
-pub fn generate_private_key() -> [u8; 32] {
-    crypto::random_key()
+pub fn generate_private_key() -> Result<[u8; 32], String> {
+    crypto::random_key().map_err(|_| "OS randomness unavailable".to_string())
 }
 
 pub fn public_key(private: &[u8; 32]) -> [u8; 32] {

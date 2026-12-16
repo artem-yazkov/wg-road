@@ -32,9 +32,9 @@ fn bench_route_lookup_100k(c: &mut Criterion) {
 }
 
 fn bench_handshake(c: &mut Criterion) {
-    let i_priv = random_key();
+    let i_priv = random_key().unwrap();
     let i_pub = public_key(&i_priv);
-    let r_priv = random_key();
+    let r_priv = random_key().unwrap();
     let r_pub = public_key(&r_priv);
     let psk = [0u8; 32];
     c.bench_function("handshake_initiation", |b| {
@@ -57,8 +57,8 @@ fn bench_handshake(c: &mut Criterion) {
 }
 
 fn bench_transport(c: &mut Criterion) {
-    let ka = random_key();
-    let kb = random_key();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
     let mut enc = Session::new(1, 2, ka, kb, 0, true);
     let payload = vec![0x5au8; 1420];
     c.bench_function("transport_encrypt_1420", |b| {

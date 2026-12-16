@@ -192,4 +192,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn keyed_rfc7693_kat() {
+        let k = [0x42u8; 32];
+        assert_eq!(
+            hex(&blake2s_keyed(&k, b"message", 16)),
+            "272fa94a55fad0938993c258c2bb226d"
+        );
+        assert_eq!(
+            hex(&blake2s_keyed(&k, b"message", 32)),
+            "9bd06b29031f7c37bb894c54350cc772afa90057cb067abeb350cb90d6607ebc"
+        );
+    }
 }
