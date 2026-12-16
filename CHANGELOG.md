@@ -1,5 +1,42 @@
 # Changelog
 
+## [Unreleased] - rtnetlink network backend
+
+### Added
+
+- Synchronous `NetlinkBackend` (`core-rs/src/runtime/network/netlink.rs`) using
+  `netlink-packet-route`/`netlink-packet-core`/`netlink-sys` for link up/MTU,
+  IPv4/IPv6 address add and route defaults/add/replace/delete/existence;
+  `nft`, `resolvectl` and filesystem operations remain delegated to the CLI
+  system backend. Added `--network-backend auto|netlink|cli` (Rust and C CLIs),
+  config `NetworkBackend`, and `WG_NETWORK_BACKEND`; `auto` prefers netlink and
+  falls back to CLI with a structured warning if netlink is unavailable.
+- Structured `RouteSpec` model (`route.rs`) for route destination and
+  attributes (gateway, dev, table, metric, pref-src, proto, scope) shared by
+  backends and `NetworkState`; state files now include structured `*_attrs`
+  fields while retaining legacy `orig4`/`fallback4`/`route4` fields and legacy
+  parsing for backward compatibility.
+- `harness/scripts/test-netlink.sh` + Docker Compose `netlink` service/CI step:
+  compares CLI vs netlink backends in isolated netns/veth (IPv4+IPv6, state
+  diff, link/address/routes, cleanup), hides all `ip` binaries for the netlink
+  run to prove no `ip` dependency for link/address/route, and covers `SIGKILL`
+  crash reconciliation, reconcile fault injection/retry and no-original-default
+  cleanup.
+- Unit tests for route parsing/serialization, netlink message decoding, state
+  legacy/structured compatibility, network backend config/CLI parsing; existing
+  transactional fault-injection tests now exercise the structured backend API.
+
+### Changed / hardened
+
+- `NetworkGuard` no longer parses `ip` output for default routes/endpoint
+  routes; route state and rollback operate on structured `RouteSpec` values.
+- Route/netlink operations use a 10-second poll deadline and fail closed on
+  malformed responses; netlink backend probes before selection and logs the
+  selected backend.
+- Documentation/security/audit inventories updated for the rtnetlink backend,
+  structured state and new `unsafe` poll block; dependencies/SBOM updated.
+
+
 ## [Unreleased] - wg-quick userspace mode and full UAPI lifecycle
 
 ### Added

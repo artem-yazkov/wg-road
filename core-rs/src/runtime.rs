@@ -51,12 +51,64 @@ impl Drop for RuntimePeer {
     }
 }
 
+/// Selection for the link/address/route network backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetworkBackendKind {
+    /// Prefer rtnetlink, falling back to the CLI backend if netlink is unavailable.
+    #[default]
+    Auto,
+    /// Explicit rtnetlink backend for link/address/route (nft/resolvectl still CLI).
+    Netlink,
+    /// Explicit `ip` CLI fallback for link/address/route.
+    Cli,
+}
+
+impl NetworkBackendKind {
+    /// Parse a backend name (`auto`, `netlink` or `cli`).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "netlink" => Ok(Self::Netlink),
+            "cli" | "ip" => Ok(Self::Cli),
+            other => Err(format!(
+                "invalid network backend {other:?} (expected auto, netlink or cli)"
+            )),
+        }
+    }
+
+    /// Return the canonical backend name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Netlink => "netlink",
+            Self::Cli => "cli",
+        }
+    }
+
+    /// Resolve `Auto` from `WG_NETWORK_BACKEND` when set; explicit choices win.
+    pub fn resolve(self) -> Result<Self, String> {
+        if self != Self::Auto {
+            return Ok(self);
+        }
+        match std::env::var("WG_NETWORK_BACKEND") {
+            Ok(value) if !value.trim().is_empty() => Self::parse(&value),
+            _ => Ok(Self::Auto),
+        }
+    }
+}
+
 #[derive(Clone)]
+/// Configuration for starting the Linux userspace runtime.
 pub struct RuntimeConfig {
+    /// Local Curve25519 private key (zeroized on drop).
     pub private_key: Key32,
+    /// UDP listen address.
     pub listen: SocketAddr,
+    /// TUN interface name.
     pub tun_name: String,
+    /// Configured peers.
     pub peers: Vec<RuntimePeer>,
+    /// Always require valid MAC2 cookie replies.
     pub under_load: bool,
     /// Optional CIDR address assigned to the TUN interface (e.g. "10.99.0.1/24").
     pub address: Option<String>,

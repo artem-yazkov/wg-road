@@ -1,18 +1,32 @@
 //! Network operation backend abstraction.
 //!
 //! `NetworkGuard` performs all host network/filesystem mutations through this
-//! trait. Production uses `SystemBackend`, while tests can inject a fake
-//! backend that records commands and fails at specific steps to verify
-//! transactional rollback.
+//! trait. Production has two link/address/route backends:
+//!
+//! - `NetlinkBackend` (`netlink.rs`) uses rtnetlink for link, address and route
+//!   operations and delegates nft/resolvectl/file operations to `SystemBackend`;
+//! - `SystemBackend` is the CLI fallback using the `ip` command for
+//!   link/address/route operations.
+//!
+//! Tests inject `FakeBackend`, which records equivalent CLI commands and can
+//! fail specific operations to verify transactional rollback and reconcile.
 
 use super::commands::{ip, run_cmd, run_nft_stdin};
+use super::route::RouteSpec;
+use crate::ipnet::AllowedIp;
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Mutex;
 
 pub(super) trait NetworkBackend: Send + Sync {
-    fn ip(&self, args: &[&str]) -> Result<String, String>;
+    fn link_set_up(&self, dev: &str) -> Result<(), String>;
+    fn link_set_mtu(&self, dev: &str, mtu: u32) -> Result<(), String>;
+    fn addr_add(&self, dev: &str, addr: AllowedIp) -> Result<(), String>;
+    fn route_defaults(&self, v6: bool) -> Result<Vec<RouteSpec>, String>;
+    fn route_add(&self, route: &RouteSpec, replace: bool) -> Result<(), String>;
+    fn route_del(&self, route: &RouteSpec) -> Result<(), String>;
+    fn route_exists(&self, route: &RouteSpec) -> Result<bool, String>;
     fn run_cmd(&self, program: &str, args: &[&str]) -> Result<String, String>;
     fn nft_stdin(&self, script: &str) -> Result<String, String>;
     fn read_file(&self, path: &str) -> Result<String, String>;
@@ -23,11 +37,104 @@ pub(super) trait NetworkBackend: Send + Sync {
     fn is_dir(&self, path: &str) -> bool;
 }
 
+pub(super) fn cli_route_exists_args(route: &RouteSpec) -> Vec<String> {
+    let mut args = Vec::new();
+    if route.v6 {
+        args.push("-6".to_string());
+    }
+    args.push("route".to_string());
+    args.push("list".to_string());
+    args.push("exact".to_string());
+    args.push(route.destination_cidr());
+    args
+}
+
+fn cli_route_defaults_args(v6: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if v6 {
+        args.push("-6".to_string());
+    }
+    args.push("route".to_string());
+    args.push("show".to_string());
+    args.push("default".to_string());
+    args
+}
+
+fn parse_route_defaults(v6: bool, out: &str) -> Result<Vec<RouteSpec>, String> {
+    let mut routes = Vec::new();
+    for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        routes.push(RouteSpec::parse_ip_route_line(v6, line)?);
+    }
+    Ok(routes)
+}
+
 pub(super) struct SystemBackend;
 
+impl SystemBackend {
+    fn ip_strings(&self, args: &[String]) -> Result<String, String> {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        ip(&refs)
+    }
+}
+
 impl NetworkBackend for SystemBackend {
-    fn ip(&self, args: &[&str]) -> Result<String, String> {
-        ip(args)
+    fn link_set_up(&self, dev: &str) -> Result<(), String> {
+        self.ip_strings(&[
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            dev.to_string(),
+            "up".to_string(),
+        ])
+        .map(|_| ())
+    }
+
+    fn link_set_mtu(&self, dev: &str, mtu: u32) -> Result<(), String> {
+        self.ip_strings(&[
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            dev.to_string(),
+            "mtu".to_string(),
+            mtu.to_string(),
+        ])
+        .map(|_| ())
+    }
+
+    fn addr_add(&self, dev: &str, addr: AllowedIp) -> Result<(), String> {
+        let cidr = addr.to_string();
+        let mut args = Vec::new();
+        if addr.addr.is_ipv6() {
+            args.push("-6".to_string());
+        }
+        args.extend([
+            "addr".to_string(),
+            "add".to_string(),
+            cidr,
+            "dev".to_string(),
+            dev.to_string(),
+        ]);
+        self.ip_strings(&args).map(|_| ())
+    }
+
+    fn route_defaults(&self, v6: bool) -> Result<Vec<RouteSpec>, String> {
+        let out = self.ip_strings(&cli_route_defaults_args(v6))?;
+        parse_route_defaults(v6, &out)
+    }
+
+    fn route_add(&self, route: &RouteSpec, replace: bool) -> Result<(), String> {
+        let args = route.cli_route_args(if replace { "replace" } else { "add" });
+        self.ip_strings(&args).map(|_| ())
+    }
+
+    fn route_del(&self, route: &RouteSpec) -> Result<(), String> {
+        let args = route.cli_route_args("del");
+        self.ip_strings(&args).map(|_| ())
+    }
+
+    fn route_exists(&self, route: &RouteSpec) -> Result<bool, String> {
+        let out = self.ip_strings(&cli_route_exists_args(route))?;
+        Ok(!out.trim().is_empty())
     }
 
     fn run_cmd(&self, program: &str, args: &[&str]) -> Result<String, String> {
@@ -157,17 +264,15 @@ impl FakeBackend {
     pub(super) fn commands(&self) -> Vec<String> {
         self.commands.lock().unwrap().clone()
     }
-}
 
-#[cfg(test)]
-impl NetworkBackend for FakeBackend {
-    fn ip(&self, args: &[&str]) -> Result<String, String> {
+    fn fake_ip(&self, args: &[String]) -> Result<String, String> {
         let cmd = format!("ip {}", args.join(" "));
         self.record_and_maybe_fail(&cmd)?;
-        let family = args.first().copied();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let family = refs.first().copied();
         let base: &[&str] = match family {
-            Some("-4") | Some("-6") => &args[1..],
-            _ => args,
+            Some("-4") | Some("-6") => &refs[1..],
+            _ => &refs,
         };
         if base.len() >= 3 && base[0] == "route" && base[1] == "show" && base[2] == "default" {
             return Ok(if family == Some("-6") {
@@ -187,6 +292,66 @@ impl NetworkBackend for FakeBackend {
                 .unwrap_or_default());
         }
         Ok(String::new())
+    }
+}
+
+#[cfg(test)]
+impl NetworkBackend for FakeBackend {
+    fn link_set_up(&self, dev: &str) -> Result<(), String> {
+        self.fake_ip(&[
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            dev.to_string(),
+            "up".to_string(),
+        ])
+        .map(|_| ())
+    }
+
+    fn link_set_mtu(&self, dev: &str, mtu: u32) -> Result<(), String> {
+        self.fake_ip(&[
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            dev.to_string(),
+            "mtu".to_string(),
+            mtu.to_string(),
+        ])
+        .map(|_| ())
+    }
+
+    fn addr_add(&self, dev: &str, addr: AllowedIp) -> Result<(), String> {
+        let mut args = Vec::new();
+        if addr.addr.is_ipv6() {
+            args.push("-6".to_string());
+        }
+        args.extend([
+            "addr".to_string(),
+            "add".to_string(),
+            addr.to_string(),
+            "dev".to_string(),
+            dev.to_string(),
+        ]);
+        self.fake_ip(&args).map(|_| ())
+    }
+
+    fn route_defaults(&self, v6: bool) -> Result<Vec<RouteSpec>, String> {
+        let out = self.fake_ip(&cli_route_defaults_args(v6))?;
+        parse_route_defaults(v6, &out)
+    }
+
+    fn route_add(&self, route: &RouteSpec, replace: bool) -> Result<(), String> {
+        self.fake_ip(&route.cli_route_args(if replace { "replace" } else { "add" }))
+            .map(|_| ())
+    }
+
+    fn route_del(&self, route: &RouteSpec) -> Result<(), String> {
+        self.fake_ip(&route.cli_route_args("del")).map(|_| ())
+    }
+
+    fn route_exists(&self, route: &RouteSpec) -> Result<bool, String> {
+        let out = self.fake_ip(&cli_route_exists_args(route))?;
+        Ok(!out.trim().is_empty())
     }
 
     fn run_cmd(&self, program: &str, args: &[&str]) -> Result<String, String> {

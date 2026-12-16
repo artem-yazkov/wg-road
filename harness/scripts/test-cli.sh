@@ -22,6 +22,7 @@ value_flags=(
     --private-key --peer-public-key --preshared-key --endpoint --listen --tun
     --allowed-ips --persistent-keepalive --address --address6 --mtu --dns
     --rest --rest-token --rest-token-file --uapi --config --workers
+    --network-backend
 )
 bool_flags=(
     --under-load --auto-under-load --no-auto-under-load --redirect-gateway --gateway
@@ -59,6 +60,7 @@ for bin in "${bins[@]}"; do
             --uapi) value="/tmp/wg-road-cli-test.sock" ;;
             --config) value="/tmp/wg-road-cli-test.conf" ;;
             --workers) value="2" ;;
+            --network-backend) value="netlink" ;;
             --tun) value="wg-test" ;;
             --allowed-ips) value="0.0.0.0/0" ;;
         esac
@@ -139,6 +141,14 @@ for bin in "${bins[@]}"; do
     fi
     if ! grep -qi 'config-file' <<<"$out"; then
         echo "[FAIL] $bin: unexpected --config conflict error: $out" >&2
+        exit 1
+    fi
+done
+
+# --network-backend is an operational option and may accompany --config.
+for bin in build/wg-client-rust build/wg-server-rust build/wg-client-c build/wg-server-c; do
+    if "$bin" --config "$conf" --network-backend invalid >/dev/null 2>&1; then
+        echo "[FAIL] $bin accepted invalid --network-backend" >&2
         exit 1
     fi
 done

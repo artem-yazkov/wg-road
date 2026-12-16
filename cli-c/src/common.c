@@ -91,6 +91,7 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --dns IP                override /etc/resolv.conf while running\n"
             "  --auto-under-load       enable cookies automatically under handshake flood\n"
             "  --uapi PATH             UAPI Unix socket path (wg showconf/setconf)\n"
+            "  --network-backend NAME  link/address/route backend: auto|netlink|cli\n"
             "  --persistent-keepalive SECONDS\n"
             "  --under-load            enable cookie replies\n"
             "  --genkey                generate and print a keypair\n"
@@ -108,7 +109,7 @@ static int cli_option_takes_value(const char *a) {
         "--private-key", "--peer-public-key", "--preshared-key", "--endpoint",
         "--listen", "--tun", "--allowed-ips", "--persistent-keepalive",
         "--address", "--mtu", "--rest", "--rest-token", "--rest-token-file", "--config",
-        "--workers", "--address6", "--dns", "--uapi", NULL,
+        "--workers", "--address6", "--dns", "--uapi", "--network-backend", NULL,
     };
     for (size_t i = 0; options[i]; i++) {
         if (strcmp(a, options[i]) == 0) return 1;
@@ -177,6 +178,16 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
                 set_opt(&o->dns, v);
             } else if (strcmp(a, "--uapi") == 0) {
                 set_opt(&o->uapi, v);
+            } else if (strcmp(a, "--network-backend") == 0) {
+                if (strcmp(v, "auto") != 0 && strcmp(v, "netlink") != 0 &&
+                    strcmp(v, "cli") != 0 && strcmp(v, "ip") != 0) {
+                    fprintf(stderr, "invalid network backend: %s (expected auto, netlink or cli)\n", v);
+                    return -1;
+                }
+                if (setenv("WG_NETWORK_BACKEND", v, 1) != 0) {
+                    fprintf(stderr, "failed to set WG_NETWORK_BACKEND\n");
+                    return -1;
+                }
             } else if (strcmp(a, "--rest") == 0) {
                 set_opt(&o->rest, v);
             } else if (strcmp(a, "--rest-token") == 0) {

@@ -1355,6 +1355,52 @@ Verification results:
   benchmarks and independent audit (unchanged protocol/data path; existing
   results above remain reference).
 
+### Netlink network backend verification 2026-12-17
+
+Environment: Linux x86_64, Rust 1.86, Docker 29.10.1, `/dev/net/tun`, host
+kernel WireGuard module; privileged container with `iproute2`, `nftables`,
+`iputils-ping` and `wireguard-tools`.
+
+Implemented and verified:
+
+- Synchronous `NetlinkBackend` for link up/MTU, address add and route
+  defaults/add/replace/delete/existence using `netlink-packet-route`/
+  `netlink-packet-core`/`netlink-sys`; `nft`/`resolvectl`/file operations stay
+  on the CLI/system backend. `SystemBackend` remains the `ip` CLI fallback,
+  selectable with `--network-backend cli|netlink|auto`, config
+  `NetworkBackend`, or `WG_NETWORK_BACKEND`; `auto` prefers netlink and logs a
+  fallback warning if netlink is unavailable.
+- Structured `RouteSpec` model and `NetworkState` `*_attrs` serialization while
+  retaining legacy state fields and legacy parsing (old state files parse;
+  new files still include old fields; malformed structured fields fall back to
+  legacy).
+- `harness/scripts/test-netlink.sh` runs CLI and netlink backends in isolated
+  netns/veth with IPv4/IPv6 defaults and compares normalized state, address/link
+  and route output; the netlink runtime runs with all `ip` binaries hidden via
+  mount namespace. Includes SIGKILL crash reconciliation, reconcile fault
+  injection (state preserved, startup fails, retry succeeds), no-original-default
+  cleanup and state equality between backends.
+- Unit coverage extended for `RouteSpec` parsing/serialization, netlink route
+  attribute decoding, state legacy/structured compatibility and `NetworkBackend`
+  config/CLI parsing; existing `FakeBackend` fault-injection rollback/reconcile
+  tests continue to pass through the structured backend API.
+
+Verification results:
+
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --
+  -D warnings` — clean.
+- `cargo test --release --workspace` — all tests passed (including new route/
+  netlink/state/config unit tests; workspace 190 tests).
+- `test-unit.sh` in Docker — passed (including C/Rust sanitizers, CLI parity
+  for Rust/C including `--network-backend`, C API smoke test).
+- `docker compose -f harness/docker-compose.yml run --rm netlink` — **passed**
+  (CLI vs netlink apply/state/cleanup, IPv6, crash reconciliation, reconcile
+  fault injection, no-default cleanup).
+- `conformance` — **32/32**, `gateway` — **4/4**, kernel interop — **10/10**,
+  `wg-quick` — passed, `test-nonroot.sh` — passed.
+- Packaging/build-release/clean Debian+Fedora install — passed with new
+  crates included in the SBOM/checksums.
+
 ### What to record for future runs
 
 For each release include:

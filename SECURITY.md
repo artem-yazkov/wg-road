@@ -98,11 +98,15 @@ boundaries, protected assets, security invariants and out-of-scope items, and
   safely and rolls back. The package installs a `sysusers.d` entry for
   `wg-road`. If running manually, ensure `/dev/net/tun` access and capabilities
   are granted deliberately.
-- Network configuration uses `ip`, `nft` and `resolvectl` resolved only from
-  `/usr/sbin`, `/sbin`, `/usr/bin` or `/bin` (fails closed if absent; no PATH
-  fallback); commands have a 10 second timeout and egress interface names are
-  validated before nft script use. Network state write failures abort setup
-  instead of silently skipping crash-reconciliation state.
+- Link/address/route configuration uses the synchronous rtnetlink backend by
+  default (`netlink-packet-route`/`netlink-sys`), with a `cli` fallback
+  (`--network-backend cli`, config `NetworkBackend`, or `WG_NETWORK_BACKEND`)
+  that invokes `ip`; `nft` and `resolvectl` remain CLI helpers resolved only
+  from `/usr/sbin`, `/sbin`, `/usr/bin` or `/bin` (fails closed if absent; no
+  PATH fallback). All commands/requests have a 10 second deadline and egress
+  interface names are validated before nft script use. Netlink messages are
+  bounds-checked and malformed responses fail closed; network state write
+  failures abort setup instead of silently skipping crash-reconciliation state.
 - The Rust REST server reads pending requests non-blocking in the accept thread
   (up to 1024 slow/pending connections) and keeps the 8 response workers free
   for complete requests; the C server relies on libmicrohttpd connection,

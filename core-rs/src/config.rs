@@ -6,7 +6,7 @@
 use crate::crypto::Key32;
 use crate::ipnet::AllowedIp;
 use crate::parse_key_base64;
-use crate::runtime::{default_workers, RuntimeConfig, RuntimePeer};
+use crate::runtime::{default_workers, NetworkBackendKind, RuntimeConfig, RuntimePeer};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 #[cfg(unix)]
@@ -51,6 +51,7 @@ impl Default for ParsedConfig {
             gateway: false,
             rest: None,
             workers: None,
+            network_backend: NetworkBackendKind::Auto,
             peers: Vec::new(),
         }
     }
@@ -224,6 +225,10 @@ fn parse_config_str_inner(text: &str, resolve_endpoints: bool) -> Result<ParsedC
                     }
                     cfg.workers = Some(w);
                 }
+                "networkbackend" => {
+                    cfg.network_backend = NetworkBackendKind::parse(val)
+                        .map_err(|e| format!("invalid NetworkBackend at line {line_no}: {e}"))?;
+                }
                 other => return Err(format!("unknown Interface key {other:?} at line {line_no}")),
             },
             Section::Peer => {
@@ -305,6 +310,7 @@ impl std::fmt::Debug for ParsedConfig {
             .field("gateway", &self.gateway)
             .field("rest", &self.rest)
             .field("workers", &self.workers)
+            .field("network_backend", &self.network_backend)
             .field("peers", &self.peers.len())
             .finish()
     }
@@ -456,6 +462,24 @@ mod tests {
         let cfg = parse_config_str(&ok).unwrap();
         assert_eq!(cfg.listen.unwrap().port(), 51820);
         assert_eq!(cfg.peers.len(), 1);
+    }
+
+    #[test]
+    fn network_backend_config_key_is_parsed_and_validated() {
+        let priv_b64 = encode_key_base64(&generate_private_key().unwrap());
+        let pub_b64 = encode_key_base64(&public_key(&generate_private_key().unwrap()));
+        let text = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nNetworkBackend = netlink\n[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = 10.0.0.2/32\n"
+        );
+        let cfg = parse_config_str_no_dns(&text).unwrap();
+        assert_eq!(
+            cfg.network_backend,
+            crate::runtime::NetworkBackendKind::Netlink
+        );
+        let bad = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nNetworkBackend = bogus\n[Peer]\nPublicKey = {pub_b64}\nAllowedIPs = 10.0.0.2/32\n"
+        );
+        assert!(parse_config_str_no_dns(&bad).is_err());
     }
 
     #[test]

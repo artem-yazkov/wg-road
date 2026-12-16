@@ -61,6 +61,7 @@ struct CliOptions {
     gateway: bool,
     auto_under_load: bool,
     auto_under_load_set: bool,
+    network_backend: Option<NetworkBackendKind>,
     uapi: Option<String>,
     print_stats: bool,
     genkey: bool,
@@ -92,6 +93,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         gateway: false,
         auto_under_load: true,
         auto_under_load_set: false,
+        network_backend: None,
         uapi: None,
         print_stats: false,
         genkey: false,
@@ -119,6 +121,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--no-auto-under-load" => {
                 o.auto_under_load = false;
                 o.auto_under_load_set = true;
+            }
+            "--network-backend" => {
+                let v = need("--network-backend")?;
+                o.network_backend = Some(NetworkBackendKind::parse(&v)?);
             }
             "--uapi" => o.uapi = Some(need("--uapi")?),
             "--genkey" => o.genkey = true,

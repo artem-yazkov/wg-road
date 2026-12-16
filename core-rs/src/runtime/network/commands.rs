@@ -187,13 +187,6 @@ pub(super) fn network_cidr(net: &AllowedIp) -> Result<String, String> {
     }
 }
 
-pub(super) fn route_dev(line: &str) -> Option<&str> {
-    let toks: Vec<&str> = line.split_whitespace().collect();
-    toks.iter()
-        .position(|t| *t == "dev")
-        .and_then(|i| toks.get(i + 1).copied())
-}
-
 /// Validate an interface name before it is embedded into an nftables script.
 /// Linux allows quotes and semicolons in interface names, so trusting route
 /// output verbatim would allow nft syntax injection. Dots/dashes/underscores

@@ -32,3 +32,13 @@ services:
     devices:
       - "/dev/net/tun:/dev/net/tun"
     entrypoint: ["bash", "harness/scripts/test-wg-quick.sh"]
+
+  netlink:
+    build:
+      context: ..
+      dockerfile: harness/Dockerfile
+    image: wg-road-local
+    privileged: true
+    devices:
+      - "/dev/net/tun:/dev/net/tun"
+    entrypoint: ["bash", "harness/scripts/test-netlink.sh"]
