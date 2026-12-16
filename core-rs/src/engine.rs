@@ -81,6 +81,7 @@ struct PeerCookie {
 
 struct Peer {
     active: bool,
+    generation: u64,
     handshakes: u64,
     tx_bytes: u64,
     rx_bytes: u64,
@@ -128,11 +129,13 @@ pub struct Engine {
     local_private: Key32,
     local_public: Key32,
     peers: Vec<Peer>,
+    free_peers: Vec<usize>,
+    next_generation: u64,
     peer_by_pub: HashMap<Key32, usize>,
     session_map: HashMap<u32, SessionRef>,
     initiator_map: HashMap<u32, usize>,
     routes: RouteTable,
-    timer_heap: BinaryHeap<Reverse<(u64, usize)>>,
+    timer_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
     peer_deadlines: Vec<Option<u64>>,
     total_queued: usize,
     index_prefix: u32,
@@ -260,6 +263,7 @@ fn flush_peer_queue(
         if send_transport_packet(peer, peer_idx, now_ms, &pkt, out, stats).is_ok() {
             sent_any = true;
         } else {
+            stats.dropped += 1;
             break;
         }
     }
@@ -278,6 +282,8 @@ impl Engine {
             local_private: private_key,
             local_public,
             peers: Vec::new(),
+            free_peers: Vec::new(),
+            next_generation: 0,
             peer_by_pub: HashMap::new(),
             session_map: HashMap::new(),
             initiator_map: HashMap::new(),
@@ -346,13 +352,23 @@ impl Engine {
             .persistent_keepalive_secs
             .filter(|s| *s > 0)
             .map(|s| s as u64 * 1000);
-        let idx = self.peers.len();
+        let generation = self.next_generation.wrapping_add(1);
+        self.next_generation = generation;
+        let idx = if let Some(idx) = self.free_peers.pop() {
+            self.peer_deadlines[idx] = None;
+            idx
+        } else {
+            let idx = self.peers.len();
+            self.peer_deadlines.push(None);
+            idx
+        };
         for net in &cfg.allowed_ips {
             self.routes.insert(net, idx);
         }
         self.peer_by_pub.insert(cfg.public_key, idx);
-        self.peers.push(Peer {
+        let peer = Peer {
             active: true,
+            generation,
             handshakes: 0,
             tx_bytes: 0,
             rx_bytes: 0,
@@ -375,8 +391,12 @@ impl Engine {
             queue: VecDeque::new(),
             last_recv_ms: None,
             last_sent_ms: None,
-        });
-        self.peer_deadlines.push(None);
+        };
+        if idx == self.peers.len() {
+            self.peers.push(peer);
+        } else {
+            self.peers[idx] = peer;
+        }
         Ok(idx)
     }
 
@@ -388,6 +408,8 @@ impl Engine {
             return Err(EngineError::UnknownPeer);
         }
         peer.active = false;
+        peer.psk.zeroize();
+        peer.cookie = None;
         let public_key = peer.public_key;
         if let Some(init) = peer.initiator.take() {
             self.initiator_map.remove(&init.sender_index);
@@ -399,7 +421,7 @@ impl Engine {
         }
         self.total_queued = self.total_queued.saturating_sub(peer.queue.len());
         peer.queue.clear();
-        let allowed = peer.allowed_ips.clone();
+        let allowed = std::mem::take(&mut peer.allowed_ips);
         for net in &allowed {
             self.routes.remove(net, peer_idx);
         }
@@ -407,6 +429,7 @@ impl Engine {
         if peer_idx < self.peer_deadlines.len() {
             self.peer_deadlines[peer_idx] = None;
         }
+        self.free_peers.push(peer_idx);
         Ok(())
     }
 
@@ -448,6 +471,9 @@ impl Engine {
             .filter(|s| *s > 0)
             .map(|s| s as u64 * 1000);
         let peer = &mut self.peers[peer_idx];
+        if psk_changed {
+            peer.psk.zeroize();
+        }
         peer.psk = new_psk;
         peer.endpoint = cfg.endpoint;
         peer.allowed_ips = cfg.allowed_ips;
@@ -575,9 +601,10 @@ impl Engine {
         };
         if let Some(due) = next {
             let cur = self.peer_deadlines.get(peer_idx).copied().flatten();
-            if cur.map_or(true, |old| due < old) {
+            if cur.is_none_or(|old| due < old) {
+                let generation = self.peers[peer_idx].generation;
                 self.peer_deadlines[peer_idx] = Some(due);
-                self.timer_heap.push(Reverse((due, peer_idx)));
+                self.timer_heap.push(Reverse((due, peer_idx, generation)));
             }
         }
     }
@@ -643,7 +670,7 @@ impl Engine {
             if let Some(last) = peer.last_init_sent_ms {
                 if now_ms.saturating_sub(last) < REKEY_TIMEOUT_MS {
                     let target = last + REKEY_TIMEOUT_MS;
-                    if peer.retry_at_ms.map_or(true, |t| target < t) {
+                    if peer.retry_at_ms.is_none_or(|t| target < t) {
                         peer.retry_at_ms = Some(target);
                     }
                     rate_limited = true;
@@ -776,12 +803,12 @@ impl Engine {
                 return Ok(idx);
             }
             let peer = &mut self.peers[idx];
-            if peer.queue.len() >= MAX_QUEUE_DEPTH || self.total_queued >= MAX_TOTAL_QUEUED_PACKETS
+            if (peer.queue.len() >= MAX_QUEUE_DEPTH
+                || self.total_queued >= MAX_TOTAL_QUEUED_PACKETS)
+                && peer.queue.pop_front().is_some()
             {
-                if peer.queue.pop_front().is_some() {
-                    self.total_queued = self.total_queued.saturating_sub(1);
-                    self.stats.dropped += 1;
-                }
+                self.total_queued = self.total_queued.saturating_sub(1);
+                self.stats.dropped += 1;
             }
             peer.queue.push_back(packet.to_vec());
             self.total_queued += 1;
@@ -1280,7 +1307,7 @@ impl Engine {
     }
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
-        self.timer_heap.peek().map(|Reverse((due, _))| *due)
+        self.timer_heap.peek().map(|Reverse((due, _, _))| *due)
     }
 
     pub fn peer_count(&self) -> usize {
@@ -1297,14 +1324,18 @@ impl Engine {
     pub fn tick(&mut self, now_ms: u64, out: &mut Vec<Action>) {
         self.rotate_cookie_secret(now_ms);
         loop {
-            let Some(&Reverse((due, idx))) = self.timer_heap.peek() else {
+            let Some(&Reverse((due, idx, generation))) = self.timer_heap.peek() else {
                 break;
             };
             if due > now_ms {
                 break;
             }
             self.timer_heap.pop();
-            if self.peer_deadlines.get(idx).copied().flatten() != Some(due) {
+            let current = self
+                .peers
+                .get(idx)
+                .filter(|p| p.active && p.generation == generation);
+            if self.peer_deadlines.get(idx).copied().flatten() != Some(due) || current.is_none() {
                 continue;
             }
             self.peer_deadlines[idx] = None;
@@ -1438,10 +1469,36 @@ mod internal_tests {
             Err(EngineError::NoRoute)
         );
         assert_eq!(e.remove_peer_by_pub(&pubkey), Err(EngineError::UnknownPeer));
-        // Same peer key can be added again after removal.
+        // Same peer key can be added again after removal, reusing the freed slot.
+        let old_generation = e.peers[idx].generation;
         let idx2 = e.add_peer(cfg()).unwrap();
+        assert_eq!(idx2, idx);
         assert_eq!(e.peer_count(), 1);
+        assert_eq!(e.peers.len(), 1);
+        assert_eq!(e.peer_deadlines.len(), 1);
+        assert!(e.peers[idx2].generation > old_generation);
         assert_eq!(e.routes.lookup(dst), Some(idx2));
+
+        // Repeated add/remove must not grow the peer slot vector.
+        for i in 0..100u8 {
+            let key = public_key(&random_key());
+            let idx = e
+                .add_peer(PeerConfig {
+                    public_key: key,
+                    preshared_key: Some([i; 32]),
+                    endpoint: None,
+                    allowed_ips: vec![
+                        AllowedIp::new(IpAddr::V4(Ipv4Addr::new(10, 124, 0, i)), 32).unwrap()
+                    ],
+                    persistent_keepalive_secs: None,
+                })
+                .unwrap();
+            assert!(idx < 2);
+            e.remove_peer(idx).unwrap();
+            assert_eq!(e.peers[idx].psk, [0u8; 32]);
+        }
+        assert!(e.peers.len() <= 2);
+        assert_eq!(e.free_peers.len(), 1);
     }
 
     #[test]
