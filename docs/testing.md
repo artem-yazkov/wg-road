@@ -16,12 +16,17 @@ This runs, in order:
    numeric values, `--config` conflict handling);
 5. `harness/scripts/test-c-sanitizers.sh` — rebuilds the C CLI with
    ASan/UBSan and runs parser/keygen paths;
-6. `cargo test --release -p core-rs --lib` (protocol/crypto/config/tcp/runtime
-   unit tests including 100k-peer routing/config/analytics and TUN/UDP helpers);
-7. `core-rs` integration, edge-case and property tests;
-8. `clippy`/tests for `cli-rs` (CLI parsing, REST response builder, fixed REST
+6. `harness/scripts/test-rust-sanitizers.sh` — runs `core-rs` unit tests under
+   nightly AddressSanitizer and, when `rust-src` is installed, ThreadSanitizer
+   (`-Zbuild-std`); skipped with a message when the toolchain is unavailable;
+7. `cargo test --release -p core-rs --lib` (protocol/crypto/config/tcp/runtime
+   unit tests including 100k-peer routing/config/analytics, route-trie churn,
+   TCP flood-cleanup throttle, bounded auto-under-load state, UAPI size limits
+   and TUN/UDP helpers);
+8. `core-rs` integration, edge-case and property tests;
+9. `clippy`/tests for `cli-rs` (CLI parsing, REST response builder, fixed REST
    pool auth/concurrency/shutdown);
-9. `./build/test-c-api` (C ABI lifecycle/error/analytics smoke test).
+10. `./build/test-c-api` (C ABI lifecycle/error/analytics smoke test).
 
 ## Stress and protocol suites
 
@@ -67,8 +72,13 @@ Docker Compose scenario with 4 Rust/C client/server combinations:
 - stopping the client removes `wg0`, restores routes/rules/IPv6 routes to the
   pre-client baseline and makes the target unreachable again.
 
-REST token auth (401/200 for Bearer and X-API-Key) is checked separately for
-Rust and C servers by `bash harness/scripts/test-rest-auth.sh`.
+REST token auth (401/200 for Bearer and X-API-Key, POST-with-body 405, IPv4
+and IPv6 loopback bind) is checked separately for Rust and C servers by
+`bash harness/scripts/test-rest-auth.sh`.
+
+Crash reconciliation after `SIGKILL` (routes, DNS backup, gateway NAT and
+forwarding sysctls, plus multi-instance redirect cleanup and shared endpoint
+route ownership) is covered by `bash harness/scripts/test-crash-reconcile.sh`.
 
 ## Kernel WireGuard interoperability
 
@@ -105,6 +115,20 @@ connection tests (default target ports 18081..18088 to avoid 4-tuple
 exhaustion). Benchmarks use Criterion for core operations and iperf3 for
 end-to-end throughput.
 
+## Soak and profiling
+
+```sh
+SOAK_DURATION_SECS=3600 bash harness/scripts/test-soak.sh
+SOAK_DURATION_SECS=3600 SOAK_RESTART_SECS=120 bash harness/scripts/test-soak.sh
+```
+
+`test-soak.sh` runs the Rust client/server pair in the gateway compose stack,
+samples memory/traffic/REST health periodically, optionally restarts the
+client, and fails on any dead process, failed health/tunnel probe or
+unexpected container exit. Long runs (hours/full day) and the 100k-connection
+load (`test-load-100k.sh`) should be executed on the target environment; see
+`docs/verification.md` for dated results.
+
 ## Fuzzing
 
 ```sh
@@ -115,7 +139,8 @@ FUZZ_RUNS=10000 docker compose -f harness/docker-compose.fuzz.yml run --rm --bui
 Targets in `harness/fuzz/fuzz_targets/`: `parse_datagram` (all wire parsers),
 `session_decrypt`, `config_parse`, `handshake_fuzz` (mutated valid
 initiation/response/cookie paths), `engine_datagram` (engine datagram + tick
-path).
+path). Persistent seed files live in `harness/fuzz/seeds/` and are copied into
+each target corpus before a run.
 
 ## CI gating vs manual/nightly
 
@@ -123,7 +148,8 @@ Gating on push/PR (`.github/workflows/ci.yml`):
 
 - Docker image build + `unit` (includes fmt/clippy/CLI parity/C sanitizers),
   `stress`, `conformance`;
-- `gateway` matrix + REST auth checks;
+- `gateway` matrix + REST auth + crash reconcile checks;
+- `rust-sanitizers` nightly ASan job for `core-rs`;
 - `packaging` (static/RPM/deb checks);
 - `fuzz` (10,000 runs per target);
 - kernel interop probe — runs when available, otherwise explicitly skipped with

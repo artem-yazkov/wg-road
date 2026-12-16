@@ -24,7 +24,7 @@ Rust and C binaries: `wg-client-rust`, `wg-server-rust`, `wg-client-c`,
 --gateway                       server: forwarding + NAT to egress interface
 --dns IP                        configure DNS while running; restore on exit
 --rest IP:PORT                  analytics/REST HTTP server (IPv4 or [IPv6]:PORT)
---rest-token TOKEN              require Bearer/X-API-Key token (or WG_REST_TOKEN env)
+--rest-token TOKEN              required with --rest: Bearer/X-API-Key token (or WG_REST_TOKEN env)
 --uapi PATH                     WireGuard UAPI Unix socket path
 --config FILE                   multi-peer INI config
 --stats / --print-stats         print JSON stats to stderr on exit
@@ -65,6 +65,7 @@ Listen = 0.0.0.0:51820
 Address = 10.99.0.2/24
 Gateway = true
 Rest = 0.0.0.0:9090
+# --rest-token / WG_REST_TOKEN is still required at runtime
 
 [Peer]
 PublicKey = BASE64_CLIENT_PUBLIC_KEY
@@ -134,12 +135,11 @@ Removed peer IDs and engine slots are reused.
 }
 ```
 
-Authentication: `--rest-token TOKEN` or non-empty `WG_REST_TOKEN` requires
-`Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`; missing/wrong credentials
-get 401. Comparisons are constant-time.
+Authentication: when `--rest` is configured, a non-empty `--rest-token TOKEN` or `WG_REST_TOKEN` is mandatory; startup fails without it. Clients must send `Authorization: Bearer TOKEN` or `X-API-Key: TOKEN`; unauthenticated requests receive 401.
 
 Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,failed}_total`,
-`wg_peers_total` and per-peer `wg_peer_tx_packets_total`,
+`wg_peers_total`, `wg_handshakes_total`, `wg_packets_dropped_total`,
+`wg_cookies_sent_total` and per-peer `wg_peer_tx_packets_total`,
 `wg_peer_tx_bytes_total`, `wg_peer_rx_packets_total`,
 `wg_peer_rx_bytes_total`, `wg_peer_handshakes_total`,
 `wg_peer_tcp_opened_total`, `wg_peer_tcp_closed_total`, `wg_peer_tcp_active`
@@ -147,8 +147,17 @@ Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,fail
 
 ## Logging and telemetry
 
-- `WG_LOG_JSON=1` emits JSON lines on stderr for `runtime_start`,
-  `runtime_stop`, `handshake_completed` and `packets_dropped`; final drop
-  counts include bounded-queue and failed-send drops.
+- `WG_LOG_JSON=1` emits JSON lines on stderr; `WG_LOG_LEVEL=error|warn|info|debug`
+  filters events (default `info`). Events include `runtime_start`,
+  `runtime_stop`, `handshake_completed`, `packets_dropped`, and UAPI
+  `uapi_set_failed` / `uapi_get_failed` errors; final drop counts include
+  bounded-queue and failed-send drops.
+- `/health` is the liveness endpoint; Prometheus exposes handshake/drop/cookie
+  counters in addition to TCP/traffic metrics. Logs are written to stderr for
+  systemd/journald or host logrotate.
 - `--stats` prints aggregated JSON stats on exit to stderr.
 - `WG_REST_TOKEN` sets the REST token when `--rest-token` is omitted.
+- `WG_STATE_DIR` overrides the directory for persistent UAPI peer deltas
+  (default `/var/lib/wg-road`; file `<sanitized-tun>.peers`, mode 0600).
+- `WG_LOG_LEVEL` filters structured stderr events; `WG_LOG_JSON=1` selects
+  JSON output.

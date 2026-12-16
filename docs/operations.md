@@ -40,9 +40,16 @@ Behavior:
   the default route (excluding the TUN/`wg*` devices) and installs nftables
   masquerade rules in per-TUN tables `wg_rs_nat_<tun>` and
   `wg_rs_nat6_<tun>`.
-- Multiple gateway instances with different TUN names keep separate state and
-  NAT tables; old forwarding sysctls are restored only when no other
-  `wg_rs_nat_*` tables remain.
+- Multiple gateway/client instances with different TUN names keep separate
+  state and NAT tables; shared default routes, `/etc/resolv.conf`, forwarding
+  sysctls and shared endpoint host routes are restored/removed only when no
+  other active instance (live TUN state file or `wg_rs_nat_*` table) needs them.
+  Stacked redirect/DNS/gateway instances are ordered so either stop order
+  unwinds correctly: redirect cleanup restores the newest remaining active
+  tunnel route or host fallback, DNS backup chains preserve the original
+  resolv.conf, and gateways inherit/restore the original forwarding sysctl.
+  Legacy state files without fallback fields remain readable; redirect flags
+  are inferred from legacy route fields.
 - `--dns IP` uses `resolvectl dns <tun> <ip>` / `resolvectl domain` when
   `/run/systemd/resolve` exists and `resolvectl` succeeds; otherwise it backs
   up `/etc/resolv.conf` to `/run/wg-rs-resolv-backup-<tun>` and replaces it,
@@ -77,7 +84,7 @@ sudo systemctl enable --now wg-road-client@client
   `Restart=on-failure`, `TimeoutStopSec=10s`, `KillSignal=SIGTERM`.
 - Capabilities: `CAP_NET_ADMIN`, `CAP_NET_RAW`, `CAP_NET_BIND_SERVICE` (for
   configured ports below 1024).
-- `ProtectSystem=full` with `ReadWritePaths=/etc/resolv.conf` so the
+- `ProtectSystem=full` with `ReadWritePaths=-/etc/resolv.conf` so the
   `--dns` fallback can write the resolver file; `/run` remains writable for
   state/backup files.
 - `test-systemd-units.sh` validates unit structure and runs
@@ -118,3 +125,33 @@ are skipped and C targets can link a prebuilt `build/libcore_rs.so`.
   kernel WireGuard reference peers on underlay/egress networks;
   `test-gateway.sh`, `test-interop.sh`, `test-load-100k.sh` and
   `bench-interop.sh` drive them.
+
+## Observability and logging
+
+- Runtime events are written to stderr as structured JSON with `WG_LOG_JSON=1`
+  or as key=value text lines; `WG_LOG_LEVEL=error|warn|info|debug` filters them
+  (default `info`). Events include `runtime_start`, `runtime_stop`,
+  `handshake_completed`, `packets_dropped` and UAPI errors.
+- `/health` returns `{"status":"ok"}`; `/analytics`, `/metrics` and
+  `/prometheus` expose TCP connection state, per-peer traffic/handshakes,
+  `wg_handshakes_total`, `wg_packets_dropped_total` and
+  `wg_cookies_sent_total`. REST requires a non-empty token whenever `--rest`
+  is enabled.
+- Logs go to stderr so systemd/journald captures and rotates them
+  (`journalctl -u wg-road-client@...`); if redirected to a file, rotate it
+  with the host logrotate policy (e.g. daily, compress, keep 7). The daemon
+  itself does not reopen log files; prefer journald or supervise stderr with
+  a rotating logger.
+- Network state uses `/run/wg-rs-net-state-<tun>` (PID included), a global
+  `/run/wg-rs-net-state.lock` and per-TUN `/run/wg-rs-tun-<tun>.lock`; the
+  first live instance on a TUN becomes the primary, while additional processes
+  with the same TUN (and same listen/network args) automatically become
+  secondary TUN-queue helpers connected via `/run/wg-rs-tun-<tun>.sock`.
+  Helpers never touch routes/NAT/DNS/UAPI/REST and exit when the primary stops
+  (including after SIGKILL). Independent tunnels must use different TUN names.
+- Dynamic UAPI peer changes persist across restarts in
+  `/var/lib/wg-road/<tun>.peers` (set `WG_STATE_DIR` to override the
+  directory; files are mode 0600 in a 0700 directory). On startup persisted
+  overrides/additions/removals are merged over configured peers; untouched
+  config peers continue to follow the config file/CLI. Persistence errors are
+  logged as structured events and do not block the live UAPI update.

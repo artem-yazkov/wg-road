@@ -89,7 +89,7 @@ Server:
 ./build/wg-server-rust \
   --private-key SERVER_PRIVATE --peer-public-key CLIENT_PUBLIC \
   --listen 0.0.0.0:51820 --address 10.99.0.2/24 \
-  --allowed-ips 10.99.0.1/32 --gateway --rest 0.0.0.0:9090
+  --allowed-ips 10.99.0.1/32 --gateway --rest 0.0.0.0:9090 --rest-token CHANGE_ME
 ```
 
 Client:
