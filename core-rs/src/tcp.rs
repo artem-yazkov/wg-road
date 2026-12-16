@@ -85,17 +85,65 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
             (IpAddr::V4(src), IpAddr::V4(dst), ihl)
         }
         6 => {
-            if packet.len() < 40 + 20 || packet[6] != 6 {
+            if packet.len() < 40 + 20 {
                 return None;
             }
             let mut src_b = [0u8; 16];
             let mut dst_b = [0u8; 16];
             src_b.copy_from_slice(&packet[8..24]);
             dst_b.copy_from_slice(&packet[24..40]);
+            let mut next = packet[6];
+            let mut off = 40usize;
+            let mut hops = 0;
+            loop {
+                if next == 6 {
+                    break;
+                }
+                hops += 1;
+                if hops > 8 {
+                    return None;
+                }
+                match next {
+                    0 | 43 | 60 => {
+                        if packet.len() < off + 2 {
+                            return None;
+                        }
+                        let len = (packet[off + 1] as usize + 1) * 8;
+                        if len < 8 || packet.len() < off + len {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += len;
+                    }
+                    44 => {
+                        if packet.len() < off + 8 {
+                            return None;
+                        }
+                        let frag = u16::from_be_bytes([packet[off + 2], packet[off + 3]]);
+                        if frag & 0xfff9 != 0 {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += 8;
+                    }
+                    51 => {
+                        if packet.len() < off + 2 {
+                            return None;
+                        }
+                        let len = (packet[off + 1] as usize + 2) * 4;
+                        if len < 8 || packet.len() < off + len {
+                            return None;
+                        }
+                        next = packet[off];
+                        off += len;
+                    }
+                    _ => return None,
+                }
+            }
             (
                 IpAddr::V6(Ipv6Addr::from(src_b)),
                 IpAddr::V6(Ipv6Addr::from(dst_b)),
-                40,
+                off,
             )
         }
         _ => return None,
@@ -178,16 +226,13 @@ impl TcpTracker {
         };
         let key = FlowKey { a, b };
 
-        if !self.flows.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.flows.entry(key) {
             if pkt.syn && !pkt.ack {
-                self.flows.insert(
-                    key,
-                    Flow {
-                        initiator_is_a: src_is_a,
-                        state: FlowState::SynSent,
-                        last_ms: now_ms,
-                    },
-                );
+                e.insert(Flow {
+                    initiator_is_a: src_is_a,
+                    state: FlowState::SynSent,
+                    last_ms: now_ms,
+                });
             }
             return;
         }
@@ -881,6 +926,42 @@ mod tests {
                 failed: 0
             }
         );
+    }
+
+    #[test]
+    fn ipv6_extension_headers_are_traversed() {
+        let mut t = TcpTracker::new();
+        let src: Ipv6Addr = "fd00::1".parse().unwrap();
+        let dst: Ipv6Addr = "fd00::2".parse().unwrap();
+        let build = |sport: u16, dport: u16, flags: u8, reverse: bool, fragment: bool| -> Vec<u8> {
+            let (s, d) = if reverse { (dst, src) } else { (src, dst) };
+            let base = tcp_ipv6(s, d, sport, dport, flags);
+            let tcp = &base[40..];
+            let mut p = base[..40].to_vec();
+            p[6] = 0; // Hop-by-Hop Options
+            p.extend_from_slice(&[43, 0, 0, 0, 0, 0, 0, 0]);
+            if fragment {
+                // Routing header -> Fragment header (non-atomic: M flag set)
+                p.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+                p.extend_from_slice(&[6, 0, 0, 1, 0, 0, 0, 1]);
+            } else {
+                // Routing header -> TCP
+                p.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            p.extend_from_slice(tcp);
+            let plen = (p.len() - 40) as u16;
+            p[4..6].copy_from_slice(&plen.to_be_bytes());
+            p
+        };
+        t.observe(&build(41000, 443, SYN, false, false), 0);
+        t.observe(&build(443, 41000, SYN_ACK, true, false), 1);
+        t.observe(&build(41000, 443, ACK, false, false), 2);
+        assert_eq!(t.stats().opened, 1);
+        assert_eq!(t.stats().active, 1);
+        // A non-atomic fragment must be ignored.
+        t.observe(&build(41001, 443, SYN, false, true), 3);
+        assert_eq!(t.stats().opened, 1);
+        assert_eq!(t.stats().active, 1);
     }
 
     #[test]
