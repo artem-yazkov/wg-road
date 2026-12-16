@@ -4,6 +4,7 @@ int main(int argc, char **argv) {
     cli_opts o;
     if (cli_parse_args(argc, argv, 0, &o) != 0) {
         cli_print_usage(argv[0], 0);
+        cli_opts_free(&o);
         return 2;
     }
     if (o.help) {

@@ -124,10 +124,13 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--mtu" => {
                 let v = need("--mtu")?;
-                o.mtu = Some(
-                    v.parse::<u16>()
-                        .map_err(|_| format!("invalid mtu value: {v}"))?,
-                );
+                let mtu = v
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid mtu value: {v}"))?;
+                if mtu < 68 {
+                    return Err(format!("invalid mtu value: {v} (minimum 68)"));
+                }
+                o.mtu = Some(mtu);
             }
             "--persistent-keepalive" => {
                 let v = need("--persistent-keepalive")?;
@@ -146,63 +149,31 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
 fn build_config(role: Role, o: CliOptions) -> Result<(RuntimeConfig, Option<String>), String> {
     let cli_rest = o.rest.clone();
     if let Some(path) = &o.config {
-        let single_peer_flags = o.peer_public_key.is_some()
+        let conflicting = o.private_key.is_some()
+            || o.peer_public_key.is_some()
             || o.preshared_key.is_some()
             || o.endpoint.is_some()
+            || o.listen.is_some()
+            || o.tun.is_some()
             || o.allowed_ips.is_some()
-            || o.persistent_keepalive.is_some();
-        if single_peer_flags {
-            return Err("single-peer options cannot be combined with --config".to_string());
+            || o.address.is_some()
+            || o.address6.is_some()
+            || o.dns.is_some()
+            || o.mtu.is_some()
+            || o.persistent_keepalive.is_some()
+            || o.under_load
+            || o.auto_under_load
+            || o.uapi.is_some()
+            || o.redirect_gateway
+            || o.gateway
+            || o.workers.is_some();
+        if conflicting {
+            return Err(
+                "config-file mode cannot be combined with other tunnel options".to_string(),
+            );
         }
         let parsed = core_rs::config::parse_config_file(path)?;
-        let (mut cfg, file_rest) = parsed.into_runtime_config()?;
-        if let Some(pk) = o.private_key {
-            cfg.private_key = parse_key_base64(&pk)?;
-        }
-        if let Some(l) = o.listen {
-            cfg.listen = l
-                .parse()
-                .map_err(|e| format!("invalid --listen address: {e}"))?;
-        }
-        if let Some(t) = o.tun {
-            cfg.tun_name = t;
-        }
-        if let Some(a) = o.address {
-            cfg.address = Some(a);
-        }
-        if let Some(a6) = o.address6 {
-            cfg.address6 = Some(a6);
-        }
-        if let Some(d) = o.dns {
-            cfg.dns = Some(d.parse().map_err(|e| format!("invalid --dns: {e}"))?);
-        }
-        if o.auto_under_load {
-            cfg.auto_under_load = true;
-        }
-        if let Some(u) = o.uapi.clone() {
-            cfg.uapi_path = Some(u);
-        }
-        if let Some(m) = o.mtu {
-            cfg.mtu = Some(m);
-        }
-        if o.under_load {
-            cfg.under_load = true;
-        }
-        if o.auto_under_load {
-            cfg.auto_under_load = true;
-        }
-        if let Some(u) = o.uapi.clone() {
-            cfg.uapi_path = Some(u);
-        }
-        if o.redirect_gateway {
-            cfg.redirect_gateway = true;
-        }
-        if o.gateway {
-            cfg.gateway = true;
-        }
-        if let Some(w) = o.workers {
-            cfg.workers = w;
-        }
+        let (cfg, file_rest) = parsed.into_runtime_config()?;
         return Ok((cfg, cli_rest.or(file_rest)));
     }
 
@@ -329,7 +300,7 @@ fn request_authorized(request: &str, token: Option<&str>) -> bool {
         if let Some((name, value)) = line.split_once(':') {
             let v = value.trim();
             if name.eq_ignore_ascii_case("authorization") && v.starts_with("Bearer ") {
-                auth_bearer = constant_time_eq(v[7..].as_bytes(), expected);
+                auth_bearer = constant_time_eq(&v.as_bytes()[7..], expected);
             } else if name.eq_ignore_ascii_case("x-api-key") {
                 api_key = Some(v);
             }
@@ -631,31 +602,39 @@ mod tests {
         let p2 = keygen_b64().1;
         let path = "/tmp/cli-rs-test-multi-peer.conf";
         let text = format!(
-            "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
+            "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nWorkers=2\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
         );
         std::fs::write(path, text).unwrap();
-        let opts = parse_args(&[
-            "--config".into(),
-            path.into(),
-            "--workers".into(),
-            "3".into(),
-        ])
-        .unwrap();
+        let opts = parse_args(&["--config".into(), path.into()]).unwrap();
         let (cfg, rest) = build_config(Role::Server, opts).unwrap();
         assert_eq!(cfg.peers.len(), 2);
-        assert_eq!(cfg.workers, 3);
+        assert_eq!(cfg.workers, 2);
         assert!(cfg.gateway);
         assert_eq!(cfg.listen.port(), 51900);
         assert_eq!(rest.as_deref(), Some("0.0.0.0:9091"));
-        // Combining --config with single-peer flags is rejected.
-        let opts = parse_args(&[
-            "--config".into(),
-            path.into(),
-            "--peer-public-key".into(),
-            p1,
-        ])
-        .unwrap();
-        assert!(build_config(Role::Server, opts).is_err());
+        // Config-file mode cannot be combined with other tunnel options.
+        for extra in [
+            vec!["--workers".to_string(), "3".to_string()],
+            vec![
+                "--config".to_string(),
+                path.to_string(),
+                "--peer-public-key".to_string(),
+                p1.clone(),
+            ],
+        ] {
+            let args = if extra.len() == 2 && extra[0] == "--workers" {
+                vec![
+                    "--config".to_string(),
+                    path.to_string(),
+                    extra[0].clone(),
+                    extra[1].clone(),
+                ]
+            } else {
+                extra
+            };
+            let opts = parse_args(&args).unwrap();
+            assert!(build_config(Role::Server, opts).is_err());
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -708,6 +687,7 @@ mod tests {
         assert!(o.print_stats);
 
         assert!(parse_args(&["--mtu".into(), "nope".into()]).is_err());
+        assert!(parse_args(&["--mtu".into(), "10".into()]).is_err());
         assert!(parse_args(&["--rest".into()]).is_err());
         assert!(parse_args(&["--bogus".into()]).is_err());
         assert!(parse_args(&["--workers".into(), "0".into()]).is_err());

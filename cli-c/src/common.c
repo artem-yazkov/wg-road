@@ -66,7 +66,7 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --endpoint IP:PORT\n"
             "  --address CIDR          assign address/MTU to the TUN interface\n"
             "  --mtu N                 TUN MTU (default 1420 with --address)\n"
-            "  --redirect-gateway      redirect IPv4 default route through tunnel\n"
+            "  --redirect-gateway      redirect IPv4 (and IPv6 with --address6) default routes\n"
             "  --gateway               enable forwarding + NAT to egress interface\n"
             "  --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics)\n"
             "  --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key\n"
@@ -78,12 +78,26 @@ void cli_print_usage(const char *prog, int is_client) {
             "  --uapi PATH             UAPI Unix socket path (wg showconf/setconf)\n"
             "  --persistent-keepalive SECONDS\n"
             "  --under-load            enable cookie replies\n"
+            "  --genkey                generate and print a keypair\n"
             "  --stats                 print stats JSON to stderr on exit\n");
 }
 
 static int set_opt(char **dst, const char *val) {
     free(*dst);
     *dst = dup_str(val);
+    return 0;
+}
+
+static int cli_option_takes_value(const char *a) {
+    static const char *const options[] = {
+        "--private-key", "--peer-public-key", "--preshared-key", "--endpoint",
+        "--listen", "--tun", "--allowed-ips", "--persistent-keepalive",
+        "--address", "--mtu", "--rest", "--rest-token", "--config",
+        "--workers", "--address6", "--dns", "--uapi", NULL,
+    };
+    for (size_t i = 0; options[i]; i++) {
+        if (strcmp(a, options[i]) == 0) return 1;
+    }
     return 0;
 }
 
@@ -103,14 +117,9 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             o->gateway = 1;
         } else if (strcmp(a, "--auto-under-load") == 0) {
             o->auto_under_load = 1;
-        } else if (strcmp(a, "--private-key") == 0 || strcmp(a, "--peer-public-key") == 0 ||
-                   strcmp(a, "--preshared-key") == 0 || strcmp(a, "--endpoint") == 0 ||
-                   strcmp(a, "--listen") == 0 || strcmp(a, "--tun") == 0 ||
-                   strcmp(a, "--allowed-ips") == 0 || strcmp(a, "--persistent-keepalive") == 0 ||
-                   strcmp(a, "--address") == 0 || strcmp(a, "--mtu") == 0 ||
-                   strcmp(a, "--rest") == 0 || strcmp(a, "--config") == 0 ||
-                   strcmp(a, "--workers") == 0 || strcmp(a, "--address6") == 0 ||
-                   strcmp(a, "--dns") == 0 || strcmp(a, "--uapi") == 0) {
+        } else if (strcmp(a, "--genkey") == 0) {
+            o->genkey = 1;
+        } else if (cli_option_takes_value(a)) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "missing value for %s\n", a);
                 return -1;
@@ -174,7 +183,15 @@ int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o) {
             return -1;
         }
     }
-    if (o->help) return 0;
+    if (o->help || o->genkey) return 0;
+    if (o->config &&
+        (o->private_key || o->peer_public_key || o->preshared_key || o->endpoint ||
+         o->listen || o->tun || o->allowed_ips || o->address || o->address6 ||
+         o->dns || o->uapi || o->mtu || o->persistent_keepalive || o->under_load ||
+         o->auto_under_load || o->redirect_gateway || o->gateway || o->workers)) {
+        fprintf(stderr, "config-file mode cannot be combined with other tunnel options\n");
+        return -1;
+    }
     if (!o->config) {
         if (!o->private_key) {
             fprintf(stderr, "--private-key is required\n");
@@ -407,6 +424,13 @@ static struct MHD_Daemon *start_rest_api(const char *listen, struct rest_ctx *ct
 
 int cli_run_tunnel(int is_client, const cli_opts *o) {
     (void)is_client;
+    if (o->genkey) {
+        char priv_b64[45] = {0};
+        char pub_b64[45] = {0};
+        wg_generate_keypair(priv_b64, pub_b64);
+        printf("%s %s\n", priv_b64, pub_b64);
+        return 0;
+    }
     wg_config cfg = {
         .private_key = o->private_key,
         .listen_addr = o->listen,

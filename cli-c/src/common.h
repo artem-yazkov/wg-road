@@ -28,6 +28,7 @@ typedef struct cli_opts {
     int gateway;
     int print_stats;
     int help;
+    int genkey;
 } cli_opts;
 
 void cli_opts_free(cli_opts *o);
