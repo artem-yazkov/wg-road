@@ -9,6 +9,13 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const TCP_IDLE_TIMEOUT_MS: u64 = 120_000;
+/// Upper bound on tracked TCP flows per peer to keep SYN floods bounded.
+pub const MAX_TRACKED_FLOWS_PER_PEER: usize = 262_144;
+/// Upper bound on tracked TCP flows per analytics shard/worker.
+pub const MAX_TRACKED_FLOWS_PER_SHARD: usize = 524_288;
+/// Minimum interval between full-table idle sweeps triggered by new SYNs on a
+/// full tracker (periodic tick cleanup still runs every second).
+const MIN_FLOOD_CLEANUP_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrafficStats {
@@ -60,6 +67,11 @@ struct TcpPacket {
     ack: bool,
     fin: bool,
     rst: bool,
+}
+
+/// Cheap pre-check used by the runtime to avoid locking analytics for non-TCP traffic.
+pub fn is_tcp_packet(packet: &[u8]) -> bool {
+    parse_tcp(packet).is_some()
 }
 
 fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
@@ -174,15 +186,37 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpPacket> {
     })
 }
 
-#[derive(Default)]
 pub struct TcpTracker {
     flows: HashMap<FlowKey, Flow>,
     stats: TcpStats,
+    max_flows: usize,
+    last_cleanup_ms: Option<u64>,
+}
+
+impl Default for TcpTracker {
+    fn default() -> Self {
+        Self {
+            flows: HashMap::new(),
+            stats: TcpStats::default(),
+            max_flows: MAX_TRACKED_FLOWS_PER_PEER,
+            last_cleanup_ms: None,
+        }
+    }
 }
 
 impl TcpTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            flows: HashMap::new(),
+            stats: TcpStats::default(),
+            max_flows: limit,
+            last_cleanup_ms: None,
+        }
     }
 
     pub fn stats(&self) -> TcpStats {
@@ -194,6 +228,7 @@ impl TcpTracker {
     }
 
     pub fn cleanup(&mut self, now_ms: u64) {
+        self.last_cleanup_ms = Some(now_ms);
         let expired: Vec<FlowKey> = self
             .flows
             .iter()
@@ -216,6 +251,10 @@ impl TcpTracker {
     }
 
     pub fn observe(&mut self, packet: &[u8], now_ms: u64) {
+        self.observe_with_limit(packet, now_ms, usize::MAX);
+    }
+
+    fn observe_with_limit(&mut self, packet: &[u8], now_ms: u64, global_remaining: usize) {
         let Some(pkt) = parse_tcp(packet) else {
             return;
         };
@@ -226,6 +265,23 @@ impl TcpTracker {
         };
         let key = FlowKey { a, b };
 
+        if pkt.syn && !pkt.ack && !self.flows.contains_key(&key) {
+            let capacity = self
+                .max_flows
+                .min(self.flows.len().saturating_add(global_remaining));
+            if self.flows.len() >= capacity {
+                let cleanup_due = self.last_cleanup_ms.is_none_or(|last| {
+                    now_ms.saturating_sub(last) >= MIN_FLOOD_CLEANUP_INTERVAL_MS
+                });
+                if cleanup_due {
+                    self.cleanup(now_ms);
+                }
+                if self.flows.len() >= capacity {
+                    self.stats.failed += 1;
+                    return;
+                }
+            }
+        }
         if let std::collections::hash_map::Entry::Vacant(e) = self.flows.entry(key) {
             if pkt.syn && !pkt.ack {
                 e.insert(Flow {
@@ -388,7 +444,7 @@ impl Analytics {
     }
 
     pub fn observe(&mut self, peer: usize, packet: &[u8], now_ms: u64) {
-        if peer >= self.stats.len() {
+        if peer >= self.stats.len() || parse_tcp(packet).is_none() {
             return;
         }
         let (before, after, empty) = if let Some(tracker) = self.trackers.get_mut(&peer) {
@@ -495,12 +551,26 @@ impl Analytics {
 
 /// Sparse per-shard analytics state. Only peers with observations/traffic are
 /// stored in the maps, so a shard does not allocate O(total_peers) arrays.
-#[derive(Default)]
 pub struct AnalyticsShard {
     stats: HashMap<usize, TcpStats>,
     traffic: HashMap<usize, TrafficStats>,
     trackers: HashMap<usize, TcpTracker>,
     total: TcpStats,
+    total_flows: usize,
+    max_flows: usize,
+}
+
+impl Default for AnalyticsShard {
+    fn default() -> Self {
+        Self {
+            stats: HashMap::new(),
+            traffic: HashMap::new(),
+            trackers: HashMap::new(),
+            total: TcpStats::default(),
+            total_flows: 0,
+            max_flows: MAX_TRACKED_FLOWS_PER_SHARD,
+        }
+    }
 }
 
 impl AnalyticsShard {
@@ -508,27 +578,53 @@ impl AnalyticsShard {
         Self::default()
     }
 
+    #[cfg(test)]
+    fn with_flow_limit(max_flows: usize) -> Self {
+        Self {
+            max_flows,
+            ..Self::default()
+        }
+    }
+
     pub fn totals(&self) -> TcpStats {
         self.total
     }
 
     pub fn observe(&mut self, peer: usize, packet: &[u8], now_ms: u64) {
-        let (before, after, empty) = if let Some(tracker) = self.trackers.get_mut(&peer) {
+        if parse_tcp(packet).is_none() {
+            return;
+        }
+        let global_remaining = self.max_flows.saturating_sub(self.total_flows);
+        let (before, after, empty, flow_delta) = if let Some(tracker) = self.trackers.get_mut(&peer)
+        {
+            let before_flows = tracker.active_flows();
             let before = tracker.stats();
-            tracker.observe(packet, now_ms);
+            tracker.observe_with_limit(packet, now_ms, global_remaining);
             let after = tracker.stats();
-            (before, after, tracker.active_flows() == 0)
+            let after_flows = tracker.active_flows();
+            (
+                before,
+                after,
+                tracker.active_flows() == 0,
+                after_flows as isize - before_flows as isize,
+            )
         } else {
             let mut tracker = TcpTracker::new();
             let before = tracker.stats();
-            tracker.observe(packet, now_ms);
+            tracker.observe_with_limit(packet, now_ms, global_remaining);
             let after = tracker.stats();
             let empty = tracker.active_flows() == 0;
+            let flows = tracker.active_flows();
             if !empty {
                 self.trackers.insert(peer, tracker);
             }
-            (before, after, empty)
+            (before, after, empty, flows as isize)
         };
+        if flow_delta >= 0 {
+            self.total_flows = self.total_flows.saturating_add(flow_delta as usize);
+        } else {
+            self.total_flows = self.total_flows.saturating_sub((-flow_delta) as usize);
+        }
         merge_delta(self.stats.entry(peer).or_default(), &before, &after);
         merge_delta(&mut self.total, &before, &after);
         if empty {
@@ -542,15 +638,27 @@ impl AnalyticsShard {
         }
         let peers: Vec<usize> = self.trackers.keys().copied().collect();
         for peer in peers {
-            let (before, after, empty) = match self.trackers.get_mut(&peer) {
+            let (before, after, empty, flow_delta) = match self.trackers.get_mut(&peer) {
                 Some(tracker) => {
+                    let before_flows = tracker.active_flows();
                     let before = tracker.stats();
                     tracker.cleanup(now_ms);
                     let after = tracker.stats();
-                    (before, after, tracker.active_flows() == 0)
+                    let after_flows = tracker.active_flows();
+                    (
+                        before,
+                        after,
+                        tracker.active_flows() == 0,
+                        after_flows as isize - before_flows as isize,
+                    )
                 }
                 None => continue,
             };
+            if flow_delta >= 0 {
+                self.total_flows = self.total_flows.saturating_add(flow_delta as usize);
+            } else {
+                self.total_flows = self.total_flows.saturating_sub((-flow_delta) as usize);
+            }
             merge_delta(self.stats.entry(peer).or_default(), &before, &after);
             merge_delta(&mut self.total, &before, &after);
             if empty {
@@ -595,13 +703,22 @@ impl AnalyticsShard {
 
     pub fn remove_peer(&mut self, peer: usize) {
         if let Some(st) = self.stats.remove(&peer) {
-            self.total.opened = self.total.opened.wrapping_sub(st.opened);
-            self.total.closed = self.total.closed.wrapping_sub(st.closed);
-            self.total.failed = self.total.failed.wrapping_sub(st.failed);
+            // Keep opened/closed/failed cumulative for Prometheus counters;
+            // only the active gauge reflects removal of live flows.
             self.total.active = self.total.active.saturating_sub(st.active);
         }
         self.traffic.remove(&peer);
-        self.trackers.remove(&peer);
+        if let Some(tracker) = self.trackers.remove(&peer) {
+            self.total_flows = self.total_flows.saturating_sub(tracker.active_flows());
+        }
+    }
+
+    pub fn set_peer_traffic(&mut self, peer: usize, traffic: TrafficStats) {
+        if traffic == TrafficStats::default() {
+            self.traffic.remove(&peer);
+        } else {
+            self.traffic.insert(peer, traffic);
+        }
     }
 }
 
@@ -621,6 +738,7 @@ impl Analytics {
                 traffic.insert(i, t);
             }
         }
+        let total_flows = self.trackers.values().map(|t| t.active_flows()).sum();
         (
             self.peer_keys,
             AnalyticsShard {
@@ -628,6 +746,8 @@ impl Analytics {
                 traffic,
                 trackers: self.trackers,
                 total: self.total,
+                total_flows,
+                max_flows: MAX_TRACKED_FLOWS_PER_SHARD,
             },
         )
     }
@@ -690,9 +810,10 @@ pub fn analytics_json_page(
 }
 
 pub fn prometheus_metrics(totals: &TcpStats, total_peers: usize, peers: &[PeerTcpStats]) -> String {
+    let total_handshakes: u64 = peers.iter().map(|p| p.traffic.handshakes).sum();
     format!(
-        "# HELP wg_tcp_connections_opened_total Total successfully opened TCP connections\n# TYPE wg_tcp_connections_opened_total counter\nwg_tcp_connections_opened_total {}\n# HELP wg_tcp_connections_closed_total Total closed TCP connections\n# TYPE wg_tcp_connections_closed_total counter\nwg_tcp_connections_closed_total {}\n# HELP wg_tcp_connections_active Current active TCP connections\n# TYPE wg_tcp_connections_active gauge\nwg_tcp_connections_active {}\n# HELP wg_tcp_connections_failed_total Failed TCP connection attempts\n# TYPE wg_tcp_connections_failed_total counter\nwg_tcp_connections_failed_total {}\n# HELP wg_peers_total Configured WireGuard peers\n# TYPE wg_peers_total gauge\nwg_peers_total {}\n",
-        totals.opened, totals.closed, totals.active, totals.failed, total_peers
+        "# HELP wg_tcp_connections_opened_total Total successfully opened TCP connections\n# TYPE wg_tcp_connections_opened_total counter\nwg_tcp_connections_opened_total {}\n# HELP wg_tcp_connections_closed_total Total closed TCP connections\n# TYPE wg_tcp_connections_closed_total counter\nwg_tcp_connections_closed_total {}\n# HELP wg_tcp_connections_active Current active TCP connections\n# TYPE wg_tcp_connections_active gauge\nwg_tcp_connections_active {}\n# HELP wg_tcp_connections_failed_total Failed TCP connection attempts\n# TYPE wg_tcp_connections_failed_total counter\nwg_tcp_connections_failed_total {}\n# HELP wg_peers_total Configured WireGuard peers\n# TYPE wg_peers_total gauge\nwg_peers_total {}\n# HELP wg_handshakes_total Completed handshakes across peers\n# TYPE wg_handshakes_total counter\nwg_handshakes_total {}\n",
+        totals.opened, totals.closed, totals.active, totals.failed, total_peers, total_handshakes
     ) + &peers
         .iter()
         .map(|p| {
@@ -926,6 +1047,97 @@ mod tests {
                 failed: 0
             }
         );
+    }
+
+    #[test]
+    fn flow_tracking_is_capped() {
+        let mut t = TcpTracker::with_limit(2);
+        for port in 41000..41003u16 {
+            t.observe(
+                &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, SYN),
+                port as u64,
+            );
+        }
+        assert_eq!(t.active_flows(), 2);
+        assert_eq!(t.stats().failed, 1);
+    }
+
+    #[test]
+    fn full_tracker_throttles_flood_cleanup() {
+        let mut t = TcpTracker::with_limit(1);
+        t.observe(&tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 44000, 80, SYN), 0);
+        // At the idle boundary the sweep is allowed and replaces the expired flow.
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 44001, 80, SYN),
+            TCP_IDLE_TIMEOUT_MS,
+        );
+        assert_eq!(t.active_flows(), 1);
+        assert_eq!(t.stats().failed, 1);
+        // A flood of new SYNs within the throttle interval must not run full
+        // table sweeps each time; they are rejected immediately instead.
+        for port in 44002..44050u16 {
+            t.observe(
+                &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], port, 80, SYN),
+                TCP_IDLE_TIMEOUT_MS + 10,
+            );
+        }
+        assert_eq!(t.active_flows(), 1);
+        assert_eq!(t.stats().failed, 1 + 48);
+        // Once the throttle interval and idle timeout have elapsed, cleanup
+        // runs again and accepts a new flow.
+        let later = TCP_IDLE_TIMEOUT_MS + 10 + TCP_IDLE_TIMEOUT_MS;
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 44050, 80, SYN),
+            later,
+        );
+        assert_eq!(t.active_flows(), 1);
+        assert_eq!(t.stats().failed, 1 + 48 + 1);
+    }
+
+    #[test]
+    fn shard_flow_limit_caps_total_across_peers() {
+        let mut shard = AnalyticsShard::with_flow_limit(2);
+        shard.observe(
+            1,
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 42000, 80, SYN),
+            1,
+        );
+        shard.observe(
+            2,
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 42001, 80, SYN),
+            1,
+        );
+        shard.observe(
+            2,
+            &tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 42002, 80, SYN),
+            1,
+        );
+        assert_eq!(shard.total_flows, 2);
+        assert_eq!(
+            shard
+                .trackers
+                .values()
+                .map(|t| t.active_flows())
+                .sum::<usize>(),
+            2
+        );
+    }
+
+    #[test]
+    fn peer_removal_keeps_cumulative_counters() {
+        let mut shard = AnalyticsShard::new();
+        for p in [
+            tcp_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 40000, 80, SYN),
+            tcp_ipv4([1, 1, 1, 1], [10, 0, 0, 1], 80, 40000, SYN_ACK),
+            tcp_ipv4([10, 0, 0, 1], [1, 1, 1, 1], 40000, 80, ACK),
+        ] {
+            shard.observe(7, &p, 0);
+        }
+        assert_eq!(shard.totals().opened, 1);
+        assert_eq!(shard.totals().active, 1);
+        shard.remove_peer(7);
+        assert_eq!(shard.totals().opened, 1);
+        assert_eq!(shard.totals().active, 0);
     }
 
     #[test]
@@ -1214,5 +1426,15 @@ mod tests {
         assert!(json.contains("\"public_key\":\"clientA\""));
         assert!(json.contains("\"peer\":1"));
         assert!(json.contains("\"opened\":2,\"closed\":1,\"active\":1,\"failed\":0"));
+    }
+    #[test]
+    fn non_tcp_packets_do_not_allocate_sparse_stats_entries() {
+        let mut shard = AnalyticsShard::new();
+        let mut udp = tcp_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 1, 2, SYN);
+        udp[9] = 17;
+        shard.observe(7, &udp, 1);
+        assert!(shard.stats.is_empty());
+        assert!(shard.trackers.is_empty());
+        assert!(!is_tcp_packet(&udp));
     }
 }
