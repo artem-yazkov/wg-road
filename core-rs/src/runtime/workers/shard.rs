@@ -88,6 +88,7 @@ fn flush_udp_batch(
 }
 
 pub(super) struct WorkerShared {
+    pub(super) shard_count: usize,
     pub(super) udp: Arc<RwLock<Arc<UdpSocket>>>,
     pub(super) tun_writers: Arc<TunWriterPool>,
     pub(super) crypto: Arc<CryptoPool>,
@@ -317,7 +318,32 @@ fn flush_pending_batches(
     }
 }
 
+/// Merge this shard's sessions into a snapshot map while preserving entries
+/// owned by other shards (`owner_shard % shard_count != shard_id`). Stale
+/// entries previously published by this shard are removed by the retain pass.
+fn merge_shard_map<K, V>(
+    old: &HashMap<K, V>,
+    shard_id: usize,
+    shard_count: usize,
+    mut owner_shard: impl FnMut(&K, &V) -> usize,
+    new_entries: HashMap<K, V>,
+) -> HashMap<K, V>
+where
+    K: Eq + std::hash::Hash + Copy,
+    V: Clone,
+{
+    let count = shard_count.max(1);
+    let mut merged: HashMap<K, V> = old
+        .iter()
+        .filter(|(k, v)| owner_shard(k, v) % count != shard_id)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    merged.extend(new_entries);
+    merged
+}
+
 fn publish_tx_snapshot(
+    shard_id: usize,
     engine: &Engine,
     local_to_global: &[usize],
     shared: &WorkerShared,
@@ -338,7 +364,18 @@ fn publish_tx_snapshot(
             }
         }
     }
-    if let Ok(mut guard) = shared.tx_snapshot.write() {
+    {
+        let mut guard = match shared.tx_snapshot.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let sessions = merge_shard_map(
+            &guard.sessions,
+            shard_id,
+            shared.shard_count,
+            |peer, _| *peer,
+            sessions,
+        );
         *guard = Arc::new(TxSnapshot { sessions });
     }
     let mut rx_sessions = HashMap::new();
@@ -358,10 +395,19 @@ fn publish_tx_snapshot(
             }
         }
     }
-    if let Ok(mut guard) = shared.rx_snapshot.write() {
-        *guard = Arc::new(RxSnapshot {
-            sessions: rx_sessions,
-        });
+    {
+        let mut guard = match shared.rx_snapshot.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let sessions = merge_shard_map(
+            &guard.sessions,
+            shard_id,
+            shared.shard_count,
+            |_, session| session.peer_global,
+            rx_sessions,
+        );
+        *guard = Arc::new(RxSnapshot { sessions });
     }
     *last_tx_version = version;
 }
@@ -463,7 +509,13 @@ pub(super) fn shard_worker(
                     &mut tx_pool,
                     &mut deliveries,
                 );
-                publish_tx_snapshot(&engine, &local_to_global, &shared, &mut last_tx_version);
+                publish_tx_snapshot(
+                    shard_id,
+                    &engine,
+                    &local_to_global,
+                    &shared,
+                    &mut last_tx_version,
+                );
             }
             match task {
                 ShardTask::Shutdown => {
@@ -622,7 +674,13 @@ pub(super) fn shard_worker(
             );
             inflight = shared.crypto.submit(jobs);
         }
-        publish_tx_snapshot(&engine, &local_to_global, &shared, &mut last_tx_version);
+        publish_tx_snapshot(
+            shard_id,
+            &engine,
+            &local_to_global,
+            &shared,
+            &mut last_tx_version,
+        );
         udp_batch.clear();
         send_meta.clear();
         for action in actions.drain(..) {
@@ -836,4 +894,41 @@ pub(super) fn spawn_handshake_worker(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod snapshot_merge_tests {
+    use super::*;
+
+    #[test]
+    fn shard_snapshot_merge_preserves_other_shards_and_replaces_own() {
+        let mut old = HashMap::new();
+        old.insert(0usize, "shard0-old");
+        old.insert(1usize, "shard1-old");
+        old.insert(8usize, "shard0-stale");
+        old.insert(9usize, "shard1-keep");
+        let mut new = HashMap::new();
+        new.insert(0usize, "shard0-new");
+        let merged = merge_shard_map(&old, 0, 2, |peer, _| *peer, new);
+        assert_eq!(merged.get(&0), Some(&"shard0-new"));
+        assert_eq!(merged.get(&1), Some(&"shard1-old"));
+        assert_eq!(merged.get(&9), Some(&"shard1-keep"));
+        assert!(!merged.contains_key(&8));
+        assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn shard_snapshot_merge_uses_value_owner_for_rx_indexes() {
+        let mut old = HashMap::new();
+        old.insert(0x0000_0001u32, 0usize);
+        old.insert(0x0100_0002u32, 1usize);
+        old.insert(0x0000_0003u32, 0usize);
+        let mut new = HashMap::new();
+        new.insert(0x0000_0004u32, 0usize);
+        let merged = merge_shard_map(&old, 0, 2, |_, owner| *owner, new);
+        assert_eq!(merged.get(&0x0100_0002), Some(&1usize));
+        assert_eq!(merged.get(&0x0000_0004), Some(&0usize));
+        assert!(!merged.contains_key(&0x0000_0001));
+        assert_eq!(merged.len(), 2);
+    }
 }

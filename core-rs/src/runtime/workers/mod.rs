@@ -518,6 +518,7 @@ fn event_loop(
         let (tx, rx) = mpsc::sync_channel(SHARD_TASK_QUEUE_CAPACITY);
         let analytics_tx = analytics_txs[shard].clone();
         let shared = WorkerShared {
+            shard_count: workers,
             udp: send_udp_socket.clone(),
             tun_writers: writer_pool.clone(),
             crypto: crypto_pool.clone(),
