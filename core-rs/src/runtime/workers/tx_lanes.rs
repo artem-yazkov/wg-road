@@ -10,14 +10,14 @@ use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::aead_encrypt_in_place;
 use crate::engine::SessionEpoch;
 use crate::messages::MSG_TRANSPORT_DATA;
-use crate::tcp::TcpPacket;
+use crate::tcp::{AnalyticsShard, TcpPacket};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, RwLock};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -67,6 +67,7 @@ pub(super) struct TxContext {
     udp_socket: Arc<RwLock<Arc<UdpSocket>>>,
     shard_senders: Vec<SyncSender<ShardTask>>,
     analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+    analytics_sinks: Vec<Arc<Mutex<AnalyticsShard>>>,
     queue_drops: Arc<AtomicU64>,
     start: Instant,
     tcp_analytics: bool,
@@ -259,7 +260,22 @@ impl TxContext {
                     continue;
                 }
                 let batch = std::mem::take(bucket);
-                let _ = self.analytics_txs[shard].try_send((now_ms, AnalyticsInput::Parsed(batch)));
+                match self.analytics_txs[shard].try_send((now_ms, AnalyticsInput::Parsed(batch))) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full((_, AnalyticsInput::Parsed(batch))))
+                    | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Parsed(batch)))) => {
+                        if let Some(analytics) = self.analytics_sinks.get(shard) {
+                            let mut guard = match analytics.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            for (peer, tcp) in batch {
+                                guard.observe_parsed(peer, &tcp, now_ms);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
             }
         }
     }
@@ -273,6 +289,7 @@ pub(super) fn spawn(
     udp_socket: Arc<RwLock<Arc<UdpSocket>>>,
     shard_senders: Vec<SyncSender<ShardTask>>,
     analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+    analytics_sinks: Vec<Arc<Mutex<AnalyticsShard>>>,
     queue_drops: Arc<AtomicU64>,
     start: Instant,
 ) -> io::Result<(Arc<TxContext>, Vec<JoinHandle<()>>)> {
@@ -285,6 +302,7 @@ pub(super) fn spawn(
         udp_socket,
         shard_senders,
         analytics_txs,
+        analytics_sinks,
         queue_drops,
         start,
         tcp_analytics,
@@ -317,6 +335,7 @@ mod tests {
             udp_socket: Arc::new(RwLock::new(socket)),
             shard_senders: vec![shard_tx],
             analytics_txs: Vec::new(),
+            analytics_sinks: Vec::new(),
             queue_drops: Arc::new(AtomicU64::new(0)),
             start: Instant::now(),
             tcp_analytics: false,

@@ -135,6 +135,7 @@ enum FlowState {
 struct Flow {
     initiator_is_a: bool,
     state: FlowState,
+    ack_seen: bool,
     last_ms: u64,
 }
 
@@ -827,7 +828,7 @@ impl TcpTracker {
         };
         let key = FlowKey { a, b };
 
-        if pkt.syn && !pkt.ack && !self.flows.contains_key(&key) {
+        if pkt.syn && !self.flows.contains_key(&key) {
             let capacity = self
                 .max_flows
                 .min(self.flows.len().saturating_add(global_remaining));
@@ -849,6 +850,17 @@ impl TcpTracker {
                 e.insert(Flow {
                     initiator_is_a: src_is_a,
                     state: FlowState::SynSent,
+                    ack_seen: false,
+                    last_ms: now_ms,
+                });
+            } else if pkt.syn && pkt.ack {
+                // Analytics offload can deliver the SYN-ACK before the SYN
+                // (TX and RX are parsed on different threads). Remember the
+                // handshake and reconcile it when SYN/ACK arrives later.
+                e.insert(Flow {
+                    initiator_is_a: !src_is_a,
+                    state: FlowState::SynAck,
+                    ack_seen: false,
                     last_ms: now_ms,
                 });
             }
@@ -878,6 +890,14 @@ impl TcpTracker {
             } else if pkt.syn && pkt.ack {
                 if matches!(flow.state, FlowState::SynSent) && src_is_a != flow.initiator_is_a {
                     flow.state = FlowState::SynAck;
+                    if flow.ack_seen {
+                        flow.state = FlowState::Established {
+                            fin_a: false,
+                            fin_b: false,
+                        };
+                        self.stats.opened += 1;
+                        self.stats.active += 1;
+                    }
                 }
             } else if pkt.ack {
                 if matches!(flow.state, FlowState::SynAck) && src_is_a == flow.initiator_is_a {
@@ -887,6 +907,12 @@ impl TcpTracker {
                     };
                     self.stats.opened += 1;
                     self.stats.active += 1;
+                } else if matches!(flow.state, FlowState::SynSent)
+                    && src_is_a == flow.initiator_is_a
+                {
+                    // The final ACK overtook the SYN-ACK in the analytics
+                    // stream; remember it and complete once SYN-ACK lands.
+                    flow.ack_seen = true;
                 }
                 if pkt.fin {
                     if let FlowState::Established { fin_a, fin_b } = &mut flow.state {
@@ -2351,5 +2377,42 @@ mod tests {
         assert!(shard.stats.is_empty());
         assert!(shard.trackers.is_empty());
         assert!(!is_tcp_packet(&udp));
+    }
+    #[test]
+    fn reordered_handshake_packets_still_open_connection_once() {
+        let orders: &[(u8, u8, u8)] = &[(0x12, 0x02, 0x10), (0x02, 0x10, 0x12), (0x12, 0x10, 0x02)];
+        for &(f1, f2, f3) in orders {
+            let mut t = TcpTracker::new();
+            let pkts = [
+                (f1, [10, 0, 0, 1], [10, 0, 0, 2], 40000u16, 80u16),
+                (f2, [10, 0, 0, 1], [10, 0, 0, 2], 40000, 80),
+                (f3, [10, 0, 0, 1], [10, 0, 0, 2], 40000, 80),
+            ];
+            for (flags, src, dst, sport, dport) in pkts {
+                // SYN-ACK travels from server to client, so swap endpoints.
+                if flags == 0x12 {
+                    t.observe(&tcp_ipv4(dst, src, dport, sport, flags), 1);
+                } else {
+                    t.observe(&tcp_ipv4(src, dst, sport, dport, flags), 1);
+                }
+            }
+            assert_eq!(t.stats().opened, 1, "flags {f1:x},{f2:x},{f3:x}");
+            assert_eq!(t.stats().active, 1, "flags {f1:x},{f2:x},{f3:x}");
+            assert_eq!(t.stats().failed, 0, "flags {f1:x},{f2:x},{f3:x}");
+        }
+    }
+
+    #[test]
+    fn unsolicited_synack_is_bounded_and_times_out_as_failed() {
+        let mut t = TcpTracker::new();
+        t.observe(
+            &tcp_ipv4([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, SYN_ACK),
+            1,
+        );
+        assert_eq!(t.stats().active, 0);
+        assert_eq!(t.active_flows(), 1);
+        t.cleanup(TCP_IDLE_TIMEOUT_MS + 2);
+        assert_eq!(t.stats().failed, 1);
+        assert_eq!(t.active_flows(), 0);
     }
 }

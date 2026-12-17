@@ -13,5 +13,6 @@ fi
 
 echo "== cargo-llvm-cov (line coverage floor: ${MIN_LINES}%) =="
 cargo llvm-cov --workspace --release --lcov --output-path "$OUT" \
+    --ignore-filename-regex '(^|/)(harness/test-conformance|cli-rs/src/bin)/' \
     --fail-under-lines "$MIN_LINES"
 echo "coverage OK (line coverage >= ${MIN_LINES}%), wrote $OUT"

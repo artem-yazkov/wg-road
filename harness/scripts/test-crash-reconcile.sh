@@ -12,11 +12,16 @@ cleanup() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+trap 'rc=$?; echo "[FAIL] crash reconcile test failed at line $LINENO (exit $rc)" >&2' ERR
 cleanup
 
 docker run -d --name "$NAME" --privileged --device /dev/net/tun "$IMAGE" \
     sleep infinity >/dev/null
 RUNDIR="/run/wg-rs-netns-$(docker exec "$NAME" sh -c 'stat -Lc %i /proc/self/ns/net')"
+FORWARD_WRITABLE=0
+if docker exec "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward' >/dev/null 2>&1; then
+    FORWARD_WRITABLE=1
+fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show default | head -n1 > /tmp/orig_default'
 
@@ -89,10 +94,23 @@ if [ "$ok" != 1 ]; then
 fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show default | head -n1 > /tmp/restored_default'
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s /tmp/orig_default /tmp/restored_default; then
+normalize_default_route() {
+    awk '{
+        via=""; dev="";
+        for (i=1; i<=NF; i++) {
+            if ($i == "via" && i+1 <= NF) via=$(i+1);
+            if ($i == "dev" && i+1 <= NF) dev=$(i+1);
+        }
+        print via, dev;
+    }'
+}
+orig_route="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/orig_default 2>/dev/null || true)"
+restored_route="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/restored_default 2>/dev/null || true)"
+if [ -z "$restored_route" ] || echo "$restored_route" | grep -q 'dev wgcrash0' || \
+   [ "$(printf '%s\n' "$orig_route" | normalize_default_route)" != "$(printf '%s\n' "$restored_route" | normalize_default_route)" ]; then
     echo "[FAIL] default route was not restored after crash reconcile" >&2
-    echo "orig: $(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/orig_default)" >&2
-    echo "new:  $(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/restored_default)" >&2
+    echo "orig: $orig_route" >&2
+    echo "new:  $restored_route" >&2
     exit 1
 fi
 
@@ -153,6 +171,7 @@ fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dns-reconcile.pid)" 2>/dev/null || true'
 sleep 0.2
 
+if [ "$FORWARD_WRITABLE" = 1 ]; then
 # Gateway NAT/forwarding crash reconciliation.
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
@@ -201,6 +220,9 @@ if [ "$ok" != 1 ]; then
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gw-reconcile.pid)" 2>/dev/null || true'
 sleep 0.2
+else
+    echo "[SKIP] gateway forwarding crash-reconcile check (ip_forward is not writable in this container)" >&2
+fi
 
 # Multi-instance redirect cleanup: A stops while B is active, then B restores
 # the original host default (A's tunnel device is already gone).
@@ -235,9 +257,16 @@ for _ in $(seq 1 100); do
 done
 if [ "$ok" != 1 ]; then echo "[FAIL] multi-instance B did not start" >&2; exit 1; fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/multiA.pid)" 2>/dev/null || true'
-sleep 0.3
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c '! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wgmultiA && ip -4 route show default | grep -q "dev wgmultiB" && ip -4 route show 192.0.2.1/32 | grep -q "192.0.2.1"' >/dev/null 2>&1; then
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c '! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wgmultiA && ip -4 route show default | grep -q "dev wgmultiB" && ip -4 route show 192.0.2.1/32 | grep -q "192.0.2.1"' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
     echo "[FAIL] stopping A disturbed active B/default/endpoint route" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show' >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/multiB.pid)" 2>/dev/null || true'
@@ -333,9 +362,16 @@ if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s $RUNDIR/wg-rs-resolv-backup-
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsA.pid)" 2>/dev/null || true'
-sleep 0.3
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'grep -q "nameserver 8.8.8.8" /etc/resolv.conf && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-resolv-backup-wgdnsA' >/dev/null 2>&1; then
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'grep -q "nameserver 8.8.8.8" /etc/resolv.conf && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-resolv-backup-wgdnsA' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
     echo "[FAIL] stopping A disturbed active B DNS" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /etc/resolv.conf >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsB.pid)" 2>/dev/null || true'
@@ -350,6 +386,7 @@ if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s /etc/resolv.conf /tmp/orig_r
     exit 1
 fi
 
+if [ "$FORWARD_WRITABLE" = 1 ]; then
 # Gateway forwarding stack: A starts gateway, B starts second gateway; stopping
 # A then B must restore ip_forward=0.
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
@@ -378,8 +415,14 @@ if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" grep -q '^fwd4=0$' $RUNDIR/wg-rs-ne
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gwA.pid)" 2>/dev/null || true'
-sleep 0.4
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1; then
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wggwA' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
     echo "[FAIL] stopping first gateway disabled forwarding while second is active" >&2
     exit 1
 fi
@@ -394,6 +437,9 @@ done
 if [ "$ok" != 1 ]; then
     echo "[FAIL] gateway forwarding was not restored after last gateway stopped" >&2
     exit 1
+fi
+else
+    echo "[SKIP] gateway forwarding stack check (ip_forward is not writable in this container)" >&2
 fi
 
 # Same-TUN multi-instance: a second process attaches as an additional

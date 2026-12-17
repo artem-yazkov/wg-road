@@ -605,33 +605,53 @@ fn run_multi_client(
             .collect();
         parallel_pings(&from_server)?;
 
-        // Allow shard statistics to flush into the UAPI view before checking
-        // per-peer counters.
-        thread::sleep(Duration::from_millis(400));
-        let dump = ns_cmd(NS_SERVER, "wg", &["show", "wg0", "dump"])?;
-        let mut peers = BTreeMap::new();
-        for line in dump.lines() {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() >= 8 {
-                let hs = fields[4].parse::<u64>().unwrap_or(0);
-                let rx = fields[5].parse::<u64>().unwrap_or(0);
-                let tx = fields[6].parse::<u64>().unwrap_or(0);
-                peers.insert(fields[0].to_string(), (hs, rx, tx));
+        // Shard stats are published periodically; poll the UAPI dump until
+        // every client peer reports both directions before failing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_dump = String::new();
+        let mut last_problem = String::from("server UAPI dump was not yet available");
+        loop {
+            match ns_cmd(NS_SERVER, "wg", &["show", "wg0", "dump"]) {
+                Ok(dump) => {
+                    last_dump = dump.clone();
+                    let mut peers = BTreeMap::new();
+                    for line in dump.lines() {
+                        let fields: Vec<&str> = line.split('\t').collect();
+                        if fields.len() >= 8 {
+                            let hs = fields[4].parse::<u64>().unwrap_or(0);
+                            let rx = fields[5].parse::<u64>().unwrap_or(0);
+                            let tx = fields[6].parse::<u64>().unwrap_or(0);
+                            peers.insert(fields[0].to_string(), (hs, rx, tx));
+                        }
+                    }
+                    let mut complete = true;
+                    for (_, client_pub) in &clients {
+                        match peers.get(client_pub) {
+                            Some(&(hs, rx, tx)) if hs > 0 && rx > 0 && tx > 0 => {}
+                            Some(&(hs, rx, tx)) => {
+                                complete = false;
+                                last_problem = format!(
+                                    "client peer {client_pub} has missing per-peer stats: handshake={hs} rx={rx} tx={tx}"
+                                );
+                            }
+                            None => {
+                                complete = false;
+                                last_problem =
+                                    format!("server UAPI does not list client peer {client_pub}");
+                            }
+                        }
+                    }
+                    if complete {
+                        return Ok(());
+                    }
+                }
+                Err(e) => last_problem = format!("wg show dump failed: {e}"),
             }
-        }
-        for (_, client_pub) in &clients {
-            let Some(&(hs, rx, tx)) = peers.get(client_pub) else {
-                return Err(format!(
-                    "server UAPI does not list client peer {client_pub}\n--- wg dump ---\n{dump}"
-                ));
-            };
-            if hs == 0 || rx == 0 || tx == 0 {
-                return Err(format!(
-                    "client peer {client_pub} has missing per-peer stats: handshake={hs} rx={rx} tx={tx}\n--- wg dump ---\n{dump}"
-                ));
+            if Instant::now() >= deadline {
+                return Err(format!("{last_problem}\n--- wg dump ---\n{last_dump}"));
             }
+            thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
     })();
 
     let mut client_stats = Vec::new();

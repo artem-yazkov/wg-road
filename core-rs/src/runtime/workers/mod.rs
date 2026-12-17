@@ -397,7 +397,7 @@ fn event_loop(
     let packet_pool = Arc::new(PacketPool::new());
     let mut analytics_txs = Vec::with_capacity(workers);
     for (shard, analytics_shard) in analytics_shards.iter().take(workers).enumerate() {
-        let (analytics_tx, analytics_rx) = mpsc::sync_channel::<(u64, AnalyticsInput)>(64);
+        let (analytics_tx, analytics_rx) = mpsc::sync_channel::<(u64, AnalyticsInput)>(1024);
         let analytics_shard = analytics_shard.clone();
         let analytics_stop = stop.clone();
         let analytics_stop_loop = analytics_stop.clone();
@@ -479,6 +479,7 @@ fn event_loop(
         Some(ready_flag.clone()),
         queue_drops.clone(),
         analytics_txs.clone(),
+        analytics_shards.clone(),
         start,
     )
     .map_err(|e| format!("spawn TUN writer pool: {e}"))?;
@@ -557,6 +558,7 @@ fn event_loop(
         send_udp_socket.clone(),
         threads.shard_senders.clone(),
         analytics_txs.clone(),
+        analytics_shards.clone(),
         queue_drops.clone(),
         start,
     )

@@ -10,14 +10,14 @@ use super::pool::{PacketPool, SharedPacket};
 use super::shard::AnalyticsInput;
 use super::spawn_guarded;
 use super::tuning;
-use crate::tcp::TcpPacket;
+use crate::tcp::{AnalyticsShard, TcpPacket};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -154,6 +154,7 @@ impl TunWriterPool {
         ready: Option<Arc<AtomicBool>>,
         queue_drops: Arc<AtomicU64>,
         analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+        analytics_sinks: Vec<Arc<Mutex<AnalyticsShard>>>,
         start: Instant,
     ) -> io::Result<(Self, Vec<JoinHandle<()>>)> {
         let count = tuning::writer_threads(workers);
@@ -172,6 +173,7 @@ impl TunWriterPool {
             let drops_w = queue_drops.clone();
             let pool_w = packet_pool.clone();
             let analytics = analytics_txs.clone();
+            let analytics_shards = analytics_sinks.clone();
             let handle = spawn_guarded(
                 &format!("wg-tun-writer-{i}"),
                 stop.clone(),
@@ -179,7 +181,16 @@ impl TunWriterPool {
                 ready.clone(),
                 move || {
                     tun_writer_loop(
-                        fd, vnet_hdr, udp_gso, rx, stop_w, drops_w, pool_w, analytics, start,
+                        fd,
+                        vnet_hdr,
+                        udp_gso,
+                        rx,
+                        stop_w,
+                        drops_w,
+                        pool_w,
+                        analytics,
+                        analytics_shards,
+                        start,
                     )
                 },
             )?;
@@ -235,6 +246,7 @@ fn tun_writer_loop(
     queue_drops: Arc<AtomicU64>,
     packet_pool: Arc<PacketPool>,
     analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+    analytics_sinks: Vec<Arc<Mutex<AnalyticsShard>>>,
     start: Instant,
 ) {
     let tcp_analytics = tuning::tcp_analytics_enabled();
@@ -300,8 +312,19 @@ fn tun_writer_loop(
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Full((_, AnalyticsInput::Raw(batch))))
                     | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Raw(batch)))) => {
-                        for (_, packet) in batch {
-                            packet.recycle_into(&mut recycle);
+                        if let Some(analytics) = analytics_sinks.get(shard) {
+                            let mut guard = match analytics.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            for (peer, packet) in batch {
+                                guard.observe(peer, packet.as_slice(), now_ms);
+                                packet.recycle_into(&mut recycle);
+                            }
+                        } else {
+                            for (_, packet) in batch {
+                                packet.recycle_into(&mut recycle);
+                            }
                         }
                     }
                     Err(_) => {}
@@ -328,8 +351,19 @@ fn tun_writer_loop(
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Full((_, AnalyticsInput::Raw(batch))))
                     | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Raw(batch)))) => {
-                        for (_, packet) in batch {
-                            packet.recycle_into(&mut recycle);
+                        if let Some(analytics) = analytics_sinks.get(shard) {
+                            let mut guard = match analytics.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            for (peer, packet) in batch {
+                                guard.observe(peer, packet.as_slice(), now_ms);
+                                packet.recycle_into(&mut recycle);
+                            }
+                        } else {
+                            for (_, packet) in batch {
+                                packet.recycle_into(&mut recycle);
+                            }
                         }
                     }
                     Err(_) => {}
@@ -341,7 +375,22 @@ fn tun_writer_loop(
                 if batch.is_empty() {
                     continue;
                 }
-                let _ = analytics_txs[shard].try_send((now_ms, AnalyticsInput::Parsed(batch)));
+                match analytics_txs[shard].try_send((now_ms, AnalyticsInput::Parsed(batch))) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full((_, AnalyticsInput::Parsed(batch))))
+                    | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Parsed(batch)))) => {
+                        if let Some(analytics) = analytics_sinks.get(shard) {
+                            let mut guard = match analytics.lock() {
+                                Ok(g) => g,
+                                Err(p) => p.into_inner(),
+                            };
+                            for (peer, tcp) in batch {
+                                guard.observe_parsed(peer, &tcp, now_ms);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
             }
         }
         packet_pool.give_batch(recycle);
