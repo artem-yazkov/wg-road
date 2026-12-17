@@ -12,7 +12,7 @@ cleanup() {
     docker rm -f "$NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-trap 'rc=$?; echo "[FAIL] crash reconcile test failed at line $LINENO (exit $rc)" >&2' ERR
+trap 'rc=$?; echo "::error title=crash-reconcile::crash reconcile test failed at line $LINENO (exit $rc)" >&2' ERR
 cleanup
 
 docker run -d --name "$NAME" --privileged --device /dev/net/tun "$IMAGE" \
@@ -65,18 +65,18 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] redirect client did not create state/route" >&2
+    echo "::error title=crash-reconcile::redirect client did not create state/route" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" ip -4 route show >&2 || true
     exit 1
 fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/client.pid)"'
 if ! wait_proc_gone /tmp/client.pid; then
-    echo "[FAIL] redirect client did not exit after SIGKILL" >&2
+    echo "::error title=crash-reconcile::redirect client did not exit after SIGKILL" >&2
     exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test -e $RUNDIR/wg-rs-net-state-wgcrash0; then
-    echo "[FAIL] state file missing after SIGKILL" >&2
+    echo "::error title=crash-reconcile::state file missing after SIGKILL" >&2
     exit 1
 fi
 
@@ -101,7 +101,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stale state file was not reconciled/removed" >&2
+    echo "::error title=crash-reconcile::stale state file was not reconciled/removed" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat $RUNDIR/wg-rs-net-state-wgcrash0 >&2 || true
     exit 1
 fi
@@ -121,7 +121,7 @@ orig_route="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/orig_default 2>/d
 restored_route="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/restored_default 2>/dev/null || true)"
 if [ -z "$restored_route" ] || echo "$restored_route" | grep -q 'dev wgcrash0' || \
    [ "$(printf '%s\n' "$orig_route" | normalize_default_route)" != "$(printf '%s\n' "$restored_route" | normalize_default_route)" ]; then
-    echo "[FAIL] default route was not restored after crash reconcile" >&2
+    echo "::error title=crash-reconcile::default route was not restored after crash reconcile" >&2
     echo "orig: $orig_route" >&2
     echo "new:  $restored_route" >&2
     exit 1
@@ -129,7 +129,7 @@ fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/reconcile.pid)" 2>/dev/null || true'
 if ! wait_proc_gone /tmp/reconcile.pid; then
-    echo "[FAIL] reconcile server did not stop on SIGTERM" >&2
+    echo "::error title=crash-reconcile::reconcile server did not stop on SIGTERM" >&2
     exit 1
 fi
 
@@ -153,16 +153,16 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] DNS state/backup not created" >&2
+    echo "::error title=crash-reconcile::DNS state/backup not created" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/dns.pid)"'
 if ! wait_proc_gone /tmp/dns.pid; then
-    echo "[FAIL] DNS server did not exit after SIGKILL" >&2
+    echo "::error title=crash-reconcile::DNS server did not exit after SIGKILL" >&2
     exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test -e $RUNDIR/wg-rs-net-state-wgdns0; then
-    echo "[FAIL] DNS state file missing after SIGKILL" >&2
+    echo "::error title=crash-reconcile::DNS state file missing after SIGKILL" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
@@ -183,13 +183,13 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] DNS state was not reconciled after SIGKILL" >&2
+    echo "::error title=crash-reconcile::DNS state was not reconciled after SIGKILL" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /etc/resolv.conf >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dns-reconcile.pid)" 2>/dev/null || true'
 if ! wait_proc_gone /tmp/dns-reconcile.pid; then
-    echo "[FAIL] DNS reconcile server did not stop on SIGTERM" >&2
+    echo "::error title=crash-reconcile::DNS reconcile server did not stop on SIGTERM" >&2
     exit 1
 fi
 
@@ -214,12 +214,12 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] gateway state/NAT/forwarding not created" >&2
+    echo "::error title=crash-reconcile::gateway state/NAT/forwarding not created" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/gw.pid)"'
 if ! wait_proc_gone /tmp/gw.pid; then
-    echo "[FAIL] gateway server did not exit after SIGKILL" >&2
+    echo "::error title=crash-reconcile::gateway server did not exit after SIGKILL" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
@@ -240,12 +240,12 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] gateway NAT/forwarding state was not reconciled after SIGKILL" >&2
+    echo "::error title=crash-reconcile::gateway NAT/forwarding state was not reconciled after SIGKILL" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gw-reconcile.pid)" 2>/dev/null || true'
 if ! wait_proc_gone /tmp/gw-reconcile.pid; then
-    echo "[FAIL] gateway reconcile server did not stop on SIGTERM" >&2
+    echo "::error title=crash-reconcile::gateway reconcile server did not stop on SIGTERM" >&2
     exit 1
 fi
 else
@@ -268,7 +268,7 @@ for _ in $(seq 1 100); do
         >/dev/null 2>&1; then ok=1; break; fi
     sleep 0.1
 done
-if [ "$ok" != 1 ]; then echo "[FAIL] multi-instance A did not start" >&2; exit 1; fi
+if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::multi-instance A did not start" >&2; exit 1; fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/multiB.pid
     exec /app/wg-road/build/wg-client-rust \
@@ -283,7 +283,7 @@ for _ in $(seq 1 100); do
         >/dev/null 2>&1; then ok=1; break; fi
     sleep 0.1
 done
-if [ "$ok" != 1 ]; then echo "[FAIL] multi-instance B did not start" >&2; exit 1; fi
+if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::multi-instance B did not start" >&2; exit 1; fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/multiA.pid)" 2>/dev/null || true'
 ok=0
 for _ in $(seq 1 100); do
@@ -293,7 +293,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stopping A disturbed active B/default/endpoint route" >&2
+    echo "::error title=crash-reconcile::stopping A disturbed active B/default/endpoint route" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show' >&2 || true
     exit 1
 fi
@@ -306,7 +306,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] multi-instance cleanup did not restore original host default route" >&2
+    echo "::error title=crash-reconcile::multi-instance cleanup did not restore original host default route" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" ip -4 route show >&2 || true
     exit 1
 fi
@@ -338,9 +338,9 @@ wait_default_dev() {
 }
 
 start_redirect_client wgrevA /tmp/revA.pid 192.0.2.1:51820
-wait_default_dev wgrevA || { echo "[FAIL] reverse-order A did not start" >&2; exit 1; }
+wait_default_dev wgrevA || { echo "::error title=crash-reconcile::reverse-order A did not start" >&2; exit 1; }
 start_redirect_client wgrevB /tmp/revB.pid 192.0.2.1:51820
-wait_default_dev wgrevB || { echo "[FAIL] reverse-order B did not start" >&2; exit 1; }
+wait_default_dev wgrevB || { echo "::error title=crash-reconcile::reverse-order B did not start" >&2; exit 1; }
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/revB.pid)" 2>/dev/null || true'
 ok=0
 for _ in $(seq 1 100); do
@@ -350,7 +350,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stopping B did not restore active A default route" >&2
+    echo "::error title=crash-reconcile::stopping B did not restore active A default route" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" ip -4 route show >&2 || true
     exit 1
 fi
@@ -363,7 +363,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] reverse-order cleanup did not restore original default" >&2
+    echo "::error title=crash-reconcile::reverse-order cleanup did not restore original default" >&2
     exit 1
 fi
 
@@ -390,7 +390,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stacked DNS A did not finish setup" >&2
+    echo "::error title=crash-reconcile::stacked DNS A did not finish setup" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /etc/resolv.conf; ls -la $RUNDIR' >&2 || true
     exit 1
 fi
@@ -403,36 +403,38 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stacked DNS B did not finish setup" >&2
+    echo "::error title=crash-reconcile::stacked DNS B did not finish setup" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /etc/resolv.conf; ls -la $RUNDIR' >&2 || true
     exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s $RUNDIR/wg-rs-resolv-backup-wgdnsB /tmp/orig_resolv; then
-    echo "[FAIL] stacked DNS backup did not preserve original resolv.conf" >&2
+    echo "::error title=crash-reconcile::stacked DNS backup did not preserve original resolv.conf" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsA.pid)" 2>/dev/null || true'
 ok=0
 for _ in $(seq 1 100); do
-    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'grep -q "nameserver 8.8.8.8" /etc/resolv.conf && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-resolv-backup-wgdnsA' >/dev/null 2>&1; then
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'grep -q "nameserver 8.8.8.8" /etc/resolv.conf && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-resolv-backup-wgdnsA && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wgdnsA' >/dev/null 2>&1; then
         ok=1; break
     fi
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stopping A disturbed active B DNS" >&2
+    echo "::error title=crash-reconcile::stopping A disturbed active B DNS" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /etc/resolv.conf >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dnsB.pid)" 2>/dev/null || true'
+ok=0
 for _ in $(seq 1 100); do
     if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cmp -s /etc/resolv.conf /tmp/orig_resolv && ! test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wgdnsB' >/dev/null 2>&1; then
-        break
+        ok=1; break
     fi
     sleep 0.1
 done
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s /etc/resolv.conf /tmp/orig_resolv; then
-    echo "[FAIL] stacked DNS did not restore original resolv.conf" >&2
+if [ "$ok" != 1 ] || ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s /etc/resolv.conf /tmp/orig_resolv; then
+    echo "::error title=crash-reconcile::stacked DNS did not restore original resolv.conf" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /etc/resolv.conf; ls -la $RUNDIR' >&2 || true
     exit 1
 fi
 
@@ -461,18 +463,19 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] first gateway did not finish setup" >&2
+    echo "::error title=crash-reconcile::first gateway did not finish setup" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /proc/sys/net/ipv4/ip_forward; ls -la $RUNDIR' >&2 || true
     exit 1
 fi
 start_gateway_server wggwB /tmp/gwB.pid 10.99.10.1/24
+ok=0
 for _ in $(seq 1 100); do
-    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wggwB && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' >/dev/null 2>&1; then break; fi
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wggwB && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' >/dev/null 2>&1; then ok=1; break; fi
     sleep 0.1
 done
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" grep -q '^fwd4=0$' $RUNDIR/wg-rs-net-state-wggwB; then
-    echo "[FAIL] second gateway did not inherit original forwarding value" >&2
-    docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat $RUNDIR/wg-rs-net-state-wggwB >&2 || true
+if [ "$ok" != 1 ] || ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" grep -q '^fwd4=0$' $RUNDIR/wg-rs-net-state-wggwB; then
+    echo "::error title=crash-reconcile::second gateway did not inherit original forwarding value" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /proc/sys/net/ipv4/ip_forward; ls -la $RUNDIR; cat $RUNDIR/wg-rs-net-state-wggwB 2>/dev/null' >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gwA.pid)" 2>/dev/null || true'
@@ -484,7 +487,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] stopping first gateway disabled forwarding while second is active" >&2
+    echo "::error title=crash-reconcile::stopping first gateway disabled forwarding while second is active" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gwB.pid)" 2>/dev/null || true'
@@ -496,7 +499,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] gateway forwarding was not restored after last gateway stopped" >&2
+    echo "::error title=crash-reconcile::gateway forwarding was not restored after last gateway stopped" >&2
     exit 1
 fi
 else
@@ -520,7 +523,7 @@ for _ in $(seq 1 100); do
         >/dev/null 2>&1; then ok=1; break; fi
     sleep 0.1
 done
-if [ "$ok" != 1 ]; then echo "[FAIL] same-TUN primary did not start" >&2; exit 1; fi
+if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::same-TUN primary did not start" >&2; exit 1; fi
 primary_pid="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/sameA.pid)"
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/sameB.pid
@@ -529,7 +532,18 @@ docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
         --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
         --tun wgsame0 --address 10.99.11.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
 ' >/dev/null
-secondary_pid="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/sameB.pid)"
+secondary_pid=""
+for _ in $(seq 1 100); do
+    if secondary_pid="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/sameB.pid 2>/dev/null)" && [ -n "$secondary_pid" ]; then
+        break
+    fi
+    secondary_pid=""
+    sleep 0.05
+done
+if [ -z "$secondary_pid" ]; then
+    echo "::error title=crash-reconcile::same-TUN secondary did not write pidfile" >&2
+    exit 1
+fi
 ok=0
 for _ in $(seq 1 100); do
     if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
@@ -538,14 +552,14 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then
-    echo "[FAIL] same-TUN secondary helper did not attach" >&2
+    echo "::error title=crash-reconcile::same-TUN secondary helper did not attach" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/sameA.pid /tmp/sameB.pid; ps -ef; ls -l /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-tun-*' >&2 || true
     exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
     "grep -q '^pid=$primary_pid$' $RUNDIR/wg-rs-net-state-wgsame0 && ip -4 route show default | grep -q 'dev wgsame0'" \
     >/dev/null 2>&1; then
-    echo "[FAIL] same-TUN secondary disturbed primary state/route" >&2
+    echo "::error title=crash-reconcile::same-TUN secondary disturbed primary state/route" >&2
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/sameA.pid)" 2>/dev/null || true'
@@ -556,9 +570,9 @@ for _ in $(seq 1 100); do
     fi
     sleep 0.1
 done
-if [ "$ok" != 1 ]; then echo "[FAIL] primary cleanup failed with secondary attached" >&2; exit 1; fi
+if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::primary cleanup failed with secondary attached" >&2; exit 1; fi
 if ! wait_proc_gone /tmp/sameB.pid; then
-    echo "[FAIL] secondary helper did not exit after primary stopped" >&2
+    echo "::error title=crash-reconcile::secondary helper did not exit after primary stopped" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" kill -9 "$secondary_pid" >/dev/null 2>&1 || true
     exit 1
 fi
@@ -567,7 +581,7 @@ fi
 PERSIST_DIR=/tmp/wg-persist-state
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard; mkdir -p -m 0700 /var/run/wireguard"
 dummy_pub="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'wg genkey | wg pubkey' | tr -d '\r\n')"
-if [ -z "$dummy_pub" ]; then echo "[FAIL] failed to generate persistence test peer" >&2; exit 1; fi
+if [ -z "$dummy_pub" ]; then echo "::error title=crash-reconcile::failed to generate persistence test peer" >&2; exit 1; fi
 start_persist_server() {
     tag="$1"
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
@@ -589,7 +603,8 @@ start_persist_server() {
         fi
         sleep 0.1
     done
-    echo "[FAIL] persistence server $tag did not become ready" >&2
+    diag="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/persist-'"$tag"'.log 2>/dev/null | tail -n 3; wg show wgpersist0 2>&1 || true' | tr '\n' ' ' | head -c 400)"
+    echo "::error title=crash-reconcile::persistence server $tag did not become ready: $diag" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "
         cat /tmp/persist-$tag.log 2>/dev/null || true
         echo '--- processes ---'
@@ -611,32 +626,32 @@ stop_persist_server() {
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "kill -TERM \$(cat /tmp/persist-$tag.pid) 2>/dev/null || true"
     wait_proc_gone "/tmp/persist-$tag.pid"
 }
-start_persist_server A || { echo "[FAIL] persistence server A did not start" >&2; exit 1; }
+start_persist_server A || { echo "::error title=crash-reconcile::persistence server A did not start" >&2; exit 1; }
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg set wgpersist0 peer "$dummy_pub" \
     allowed-ips 10.99.20.5/32 endpoint 192.0.2.9:51820 persistent-keepalive 25
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
-    echo "[FAIL] dynamic peer not visible before restart" >&2; exit 1
+    echo "::error title=crash-reconcile::dynamic peer not visible before restart" >&2; exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "ls $PERSIST_DIR/wgpersist0.*.peers >/dev/null 2>&1"; then
-    echo "[FAIL] persisted peer state file was not written" >&2; exit 1
+    echo "::error title=crash-reconcile::persisted peer state file was not written" >&2; exit 1
 fi
-stop_persist_server A || { echo "[FAIL] persistence server A did not stop" >&2; exit 1; }
-start_persist_server B || { echo "[FAIL] persistence server B did not start" >&2; exit 1; }
+stop_persist_server A || { echo "::error title=crash-reconcile::persistence server A did not stop" >&2; exit 1; }
+start_persist_server B || { echo "::error title=crash-reconcile::persistence server B did not start" >&2; exit 1; }
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub' && wg show wgpersist0 | grep -q '$PEER'"; then
-    echo "[FAIL] dynamic peer did not survive restart" >&2
+    echo "::error title=crash-reconcile::dynamic peer did not survive restart" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg show wgpersist0 >&2 || true
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg set wgpersist0 peer "$dummy_pub" remove
-stop_persist_server B || { echo "[FAIL] persistence server B did not stop" >&2; exit 1; }
-start_persist_server C || { echo "[FAIL] persistence server C did not start" >&2; exit 1; }
+stop_persist_server B || { echo "::error title=crash-reconcile::persistence server B did not stop" >&2; exit 1; }
+start_persist_server C || { echo "::error title=crash-reconcile::persistence server C did not start" >&2; exit 1; }
 if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
-    echo "[FAIL] removed dynamic peer reappeared after restart" >&2; exit 1
+    echo "::error title=crash-reconcile::removed dynamic peer reappeared after restart" >&2; exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$PEER'"; then
-    echo "[FAIL] static config peer missing after persistence restart" >&2; exit 1
+    echo "::error title=crash-reconcile::static config peer missing after persistence restart" >&2; exit 1
 fi
-stop_persist_server C || { echo "[FAIL] persistence server C did not stop" >&2; exit 1; }
+stop_persist_server C || { echo "::error title=crash-reconcile::persistence server C did not stop" >&2; exit 1; }
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard/wgpersist0.sock" >/dev/null 2>&1 || true
 
 echo "crash reconcile check OK"
