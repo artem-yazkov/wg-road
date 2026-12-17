@@ -7,6 +7,7 @@ use super::super::SharedIdentity;
 use super::crypto::{CryptoJob, CryptoPool, CryptoResult};
 use super::rx_lanes::{RxSession, RxSnapshot};
 use super::spawn_guarded;
+use super::tuning;
 use super::tx_lanes::{TxSession, TxSnapshot};
 use super::writer::{TunPacket, TunWriterPool};
 use crate::engine::{ip_source, Action, Engine, IncomingDelivery, PeerConfig, Stats};
@@ -400,9 +401,7 @@ pub(super) fn shard_worker(
     let mut tun_out_batches: Vec<Vec<TunPacket>> = (0..shared.tun_writers.writer_count())
         .map(|_| Vec::new())
         .collect();
-    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
-        .map(|v| v != "1")
-        .unwrap_or(true);
+    let tcp_analytics = tuning::tcp_analytics_enabled();
     engine.set_tcp_analytics(tcp_analytics);
     let mut peer_traffic: HashMap<usize, TrafficStats> = HashMap::new();
     let mut last_stats_pub = 0u64;

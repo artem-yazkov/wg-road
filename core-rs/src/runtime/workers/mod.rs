@@ -8,6 +8,7 @@ mod rx_lanes;
 mod shard;
 #[cfg(test)]
 mod tests;
+mod tuning;
 mod tx_lanes;
 mod writer;
 
@@ -343,11 +344,7 @@ fn event_loop(
                 break;
             }
         }
-        let tun_queues = std::env::var("WG_TUN_QUEUES")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(workers)
-            .clamp(1, workers);
+        let tun_queues = tuning::tun_queues(workers);
         let mut tuns = vec![open_tun_multi(&config.tun_name)?];
         for _ in 1..tun_queues {
             match open_tun_extra_queue(&config.tun_name, tuns[0].vnet_hdr, tuns[0].udp_gso) {
@@ -597,11 +594,7 @@ fn event_loop(
     };
     let prep_queue = Arc::new(HandshakeQueue::new());
     threads.prep_tx = Some(prep_queue.clone());
-    let handshake_workers = std::env::var("WG_HANDSHAKE_WORKERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| workers.min(2))
-        .clamp(1, workers);
+    let handshake_workers = tuning::handshake_workers(workers);
     for _ in 0..handshake_workers {
         let senders: Vec<SyncSender<ShardTask>> = threads.shard_senders.clone();
         let handle = spawn_handshake_worker(

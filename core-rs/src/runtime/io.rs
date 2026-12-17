@@ -1199,6 +1199,131 @@ mod batch_io_tests {
     }
 
     #[test]
+    fn recv_batch_msgs_moves_received_buffers_without_copy() {
+        let recv_sock = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dest = recv_sock.local_addr().unwrap();
+        let sender = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let expected = vec![b"first".to_vec(), b"second-payload".to_vec()];
+        let batch: Vec<(SocketAddr, Vec<u8>)> =
+            expected.iter().cloned().map(|d| (dest, d)).collect();
+        let mut send_scratch = SendBatchScratch::default();
+        assert_eq!(send_scratch.send_batch(sender.as_raw_fd(), &batch), 2);
+
+        let mut bufs: Vec<Vec<u8>> = (0..8).map(|_| Vec::with_capacity(65535)).collect();
+        let mut scratch = RecvBatchScratch::new(8);
+        let mut msgs = Vec::new();
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            let n = recv_batch_msgs(&mut scratch, &recv_sock, &mut bufs, &mut msgs);
+            for (idx, msg) in msgs.drain(..).enumerate() {
+                let _ = idx;
+                assert_eq!(msg.gso, 0);
+                let buf = std::mem::take(&mut bufs[msg.buf_idx]);
+                assert_eq!(buf.len(), msg.len);
+                got.push(buf[..msg.len].to_vec());
+                bufs[msg.buf_idx] = Vec::with_capacity(65535);
+            }
+            if got.len() >= expected.len() || n == 0 {
+                if got.len() >= expected.len() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        got.sort();
+        let mut want = expected;
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn out_packet_send_batch_uses_offset_and_length() {
+        let recv_sock = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dest = recv_sock.local_addr().unwrap();
+        let sender = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut buf = vec![0xAAu8; 10];
+        buf.extend_from_slice(b"offset-payload");
+        buf.extend_from_slice(&[0xBBu8; 7]);
+        let batch = vec![(dest, OutPacket::new(buf, 10, 14))];
+        let mut send_scratch = SendBatchScratch::default();
+        assert_eq!(send_scratch.send_batch(sender.as_raw_fd(), &batch), 1);
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            let batch = recv_batch(&recv_sock, 4);
+            got.extend(batch.into_iter().map(|(_, data)| data));
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, vec![b"offset-payload".to_vec()]);
+    }
+
+    fn ipv4_tcp_gso_packet(payload: &[u8], gso_size: usize) -> Vec<u8> {
+        let total = 40 + payload.len();
+        let mut pkt = vec![0u8; total];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = IPPROTO_TCP;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&80u16.to_be_bytes());
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x18;
+        pkt[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        pkt[40..].copy_from_slice(payload);
+        let _ = gso_size;
+        pkt
+    }
+
+    #[test]
+    fn split_gso_packet_offsets_segments_and_builds_valid_checksums() {
+        let payload: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let packet = ipv4_tcp_gso_packet(&payload, 100);
+        let hdr = VirtioNetHdr {
+            flags: 0,
+            gso_type: VIRTIO_NET_HDR_GSO_TCPV4,
+            hdr_len: 40,
+            gso_size: 100,
+            csum_start: 20,
+            csum_offset: 16,
+        };
+        let mut out = Vec::new();
+        let mut free = Vec::new();
+        assert!(split_gso_packet(&packet, hdr, &mut out, &mut free));
+        assert_eq!(out.len(), 3);
+        for (index, (seg, start, len)) in out.iter().enumerate() {
+            assert_eq!(*start, TX_HEADROOM);
+            assert_eq!(*len, 140);
+            let pkt = &seg[*start..*start + *len];
+            assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 140);
+            assert_eq!(
+                u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]),
+                1000 + 100 * index as u32
+            );
+            assert_eq!(&pkt[40..], &payload[index * 100..(index + 1) * 100]);
+            assert_eq!(fold16(sum16(&pkt[..20], 0)), 0xffff);
+            let psum = pseudo_sum(IPPROTO_TCP, &pkt[12..16], &pkt[16..20], 120);
+            assert_eq!(fold16(sum16(&pkt[20..140], psum)), 0xffff);
+        }
+    }
+
+    #[test]
+    fn gso_none_checksum_fills_ipv4_tcp_checksum() {
+        let mut pkt = ipv4_tcp_gso_packet(b"hello", 5);
+        assert_eq!(pkt.len(), 45);
+        let psum = pseudo_sum(IPPROTO_TCP, &pkt[12..16], &pkt[16..20], 25);
+        // The kernel supplies the folded pseudo-header sum in the checksum
+        // field when VIRTIO_NET_HDR_F_NEEDS_CSUM is set.
+        pkt[36..38].copy_from_slice(&fold16(psum).to_be_bytes());
+        assert!(gso_none_checksum(&mut pkt, 20, 16));
+        assert_eq!(fold16(sum16(&pkt[20..], psum)), 0xffff);
+    }
+
+    #[test]
     fn reuseport_sockets_and_batch_udp_roundtrip() {
         let recv_sock = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = recv_sock.local_addr().unwrap().port();

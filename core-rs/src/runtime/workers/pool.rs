@@ -82,3 +82,37 @@ impl Drop for SharedPacket {
         self.pool.give_one(data);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_pool_roundtrip_clears_length_but_keeps_capacity() {
+        let pool = PacketPool::new();
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(b"payload");
+        pool.give_one(buf);
+        let batches = pool.take_batch(4);
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].is_empty());
+        assert!(batches[0].capacity() >= 4096);
+    }
+
+    #[test]
+    fn shared_packet_returns_buffer_after_last_reference() {
+        let pool = Arc::new(PacketPool::new());
+        let mut buf = Vec::with_capacity(2048);
+        buf.extend_from_slice(b"gro-buffer");
+        let shared = Arc::new(SharedPacket::new(buf, pool.clone()));
+        let clone = shared.clone();
+        assert_eq!(shared.as_slice(), b"gro-buffer");
+        drop(shared);
+        assert!(pool.take_batch(8).is_empty());
+        drop(clone);
+        let recycled = pool.take_batch(8);
+        assert_eq!(recycled.len(), 1);
+        assert!(recycled[0].is_empty());
+        assert!(recycled[0].capacity() >= 2048);
+    }
+}

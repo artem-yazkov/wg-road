@@ -451,6 +451,22 @@ Prometheus metrics include global `wg_tcp_connections_{opened,closed,active,fail
   `WG_RUNTIME_DIR=/run/wg-road` with `RuntimeDirectory=wg-road` so the service
   can run as the unprivileged `wg-road` user.
 
+Advanced data-plane tuning environment variables (optional; unset values use
+the defaults below and invalid values are ignored/clamped):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WG_RX_LANES` | `1` | RX fast-path lanes (max `min(workers, 4)`); `0` disables RX lanes and uses shard fallback |
+| `WG_RX_BATCH` | `256` | Target transport packets per RX lane batch (`16..=1024`) |
+| `WG_TUN_QUEUES` | `workers` | TUN multiqueue fds opened (`1..=workers`) |
+| `WG_WRITER_THREADS` | `workers` | TUN writer/GRO threads (`1..=workers`) |
+| `WG_CRYPTO_THREADS` | `min(workers, 2)` | Fallback crypto-pool workers |
+| `WG_HANDSHAKE_WORKERS` | `min(workers, 2)` | Handshake preprocessing workers |
+| `WG_DISABLE_TCP_ANALYTICS` | unset | Set to `1` to disable TCP analytics/TX parsing |
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#runtime-tuning-environment-variables)
+for data-plane ownership details and tuning caveats.
+
 ## Architecture
 
 `wg-road` is a Linux userspace implementation of WireGuard v1 in Rust. The
@@ -565,14 +581,22 @@ provides:
   transport/response/cookie datagrams route directly to the owning shard.
 - UDP sockets bound with `SO_REUSEADDR`/`SO_REUSEPORT` share the configured port
   (including an ephemeral `:0` port); dedicated reader threads reuse packet
-  buffers and `RecvBatchScratch` across `recvmmsg` batches, while workers reuse
-  `SendBatchScratch` for `sendmmsg`. Transport packets are decrypted/encrypted
-  in place (`Session::decrypt_in_place` / `encrypt_into`); the runtime uses the
-  owned-datagram path so delivered packets are moved, not copied. The
-  allocation budget (0 allocations per transport encrypt/decrypt pair with
+  buffers and `RecvBatchScratch` across `recvmmsg` batches. The fast path moves
+  pooled buffers between reader, RX lane and TUN writer without packet copies:
+  transport datagrams are decrypted in place in session-pinned RX lanes using
+  immutable `RxSnapshot` epochs, and written through flow-hashed writer threads
+  with TCP/UDP GRO when `vnet_hdr` is available.
+- TUN readers encrypt directly in place from the `TxSnapshot` (atomic shared
+  send counters), split GSO super-packets with fused copy+checksum, and send
+  UDP GSO directly via `OutPacket` slices; missing/unconfirmed sessions fall
+  back to the owning shard. See
+  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the thread, snapshot and
+  buffer-ownership diagrams.
+- TUN opens with `IFF_MULTI_QUEUE` and per-queue reader threads, applying
+  `TUNSETOFFLOAD` to every queue fd and falling back to fewer queues or plain
+  TUN I/O when offload/extra queues are unavailable.
+- The allocation budget (0 allocations per transport encrypt/decrypt pair with
   reused buffers) is enforced by `core-rs/tests/allocation_path.rs`.
-- TUN opens with `IFF_MULTI_QUEUE` and per-queue reader threads, falling back
-  to fewer queues if extra queues cannot be opened.
 - Bounded shard task queues (`4096`) and handshake queue (`1024`) drop on
   overflow and count drops.
 - `Runtime::local_addr()` exposes the actual bound UDP address;

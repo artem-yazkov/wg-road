@@ -9,6 +9,7 @@ use super::super::io::{
 use super::pool::{PacketPool, SharedPacket};
 use super::shard::AnalyticsInput;
 use super::spawn_guarded;
+use super::tuning;
 use crate::tcp::TcpPacket;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -155,11 +156,7 @@ impl TunWriterPool {
         analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
         start: Instant,
     ) -> io::Result<(Self, Vec<JoinHandle<()>>)> {
-        let count = std::env::var("WG_WRITER_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(workers)
-            .clamp(1, workers.max(1));
+        let count = tuning::writer_threads(workers);
         if tun_fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -240,9 +237,7 @@ fn tun_writer_loop(
     analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
     start: Instant,
 ) {
-    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
-        .map(|v| v != "1")
-        .unwrap_or(true);
+    let tcp_analytics = tuning::tcp_analytics_enabled();
     let shards = analytics_txs.len();
     let mut tcp_groups: FastMap<FlowKey, TcpGroup> = FastMap::default();
     let mut udp_groups: FastMap<UdpFlowKey, UdpGroup> = FastMap::default();
@@ -927,4 +922,46 @@ fn flow_writer_index(packet: &[u8], writers: usize) -> usize {
         }
     }
     (hash as usize) % writers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tun_packet_respects_start_offset_and_peer() {
+        let buf = vec![0u8; 32];
+        let packet = TunPacket::new_with_peer(buf, 10, 5, 7);
+        assert_eq!(packet.as_slice().len(), 5);
+        assert_eq!(packet.start, 10);
+        assert_eq!(packet.len, 5);
+        assert_eq!(packet.peer, Some(7));
+    }
+
+    #[test]
+    fn tun_packet_recycles_owned_buffer() {
+        let mut recycle = Vec::new();
+        let buf = vec![1u8; 16];
+        let packet = TunPacket::new(buf, 0, 4);
+        packet.recycle_into(&mut recycle);
+        assert_eq!(recycle.len(), 1);
+        assert_eq!(recycle[0].len(), 16);
+    }
+
+    #[test]
+    fn flow_writer_index_is_stable_and_bounded() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&80u16.to_be_bytes());
+        let first = flow_writer_index(&pkt, 8);
+        let mut pkt2 = pkt.clone();
+        pkt2[24..28].copy_from_slice(&1234u32.to_be_bytes());
+        assert_eq!(first, flow_writer_index(&pkt2, 8));
+        assert!(first < 8);
+        assert_eq!(flow_writer_index(&pkt, 1), 0);
+    }
 }

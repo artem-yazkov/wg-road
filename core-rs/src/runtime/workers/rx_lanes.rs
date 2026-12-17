@@ -6,6 +6,7 @@
 
 use super::pool::{PacketPool, SharedPacket};
 use super::spawn_guarded;
+use super::tuning;
 use super::writer::{TunPacket, TunWriterPool};
 use super::ShardTask;
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
@@ -22,8 +23,6 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
-
-const RX_LANE_MAX: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct RxSession {
@@ -120,12 +119,7 @@ pub(super) fn spawn(
     ready: Option<Arc<AtomicBool>>,
     start: Instant,
 ) -> io::Result<(Arc<RxLanes>, Vec<JoinHandle<()>>)> {
-    let count = std::env::var("WG_RX_LANES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1)
-        .min(workers.max(1))
-        .min(RX_LANE_MAX);
+    let count = tuning::rx_lane_count(workers);
     if count == 0 {
         return Ok((
             Arc::new(RxLanes {
@@ -193,6 +187,10 @@ fn route_fallback_shard(segment: &[u8], workers: usize) -> usize {
     (shard as usize) % workers.max(1)
 }
 
+fn session_fallback_shard(ridx: u32, workers: usize) -> usize {
+    (ridx >> 24) as usize % workers.max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rx_lane_loop(
     rx: mpsc::Receiver<RxBatch>,
@@ -206,11 +204,7 @@ fn rx_lane_loop(
     stop: Arc<AtomicBool>,
     start: Instant,
 ) {
-    let lane_batch = std::env::var("WG_RX_BATCH")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
-        .clamp(16, 1024);
+    let lane_batch = tuning::rx_batch();
     let writer_count = tun_writers.writer_count();
     let mut writer_batches: Vec<Vec<TunPacket>> = (0..writer_count).map(|_| Vec::new()).collect();
     let mut fallback: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers).map(|_| Vec::new()).collect();
@@ -284,7 +278,7 @@ fn rx_lane_loop(
                     cached_session = snap.sessions.get(&ridx);
                 }
                 let Some(entry) = cached_session else {
-                    let shard = (ridx >> 24) as usize % workers.max(1);
+                    let shard = session_fallback_shard(ridx, workers);
                     fallback[shard].push((src, segment.to_vec()));
                     off += seg_len;
                     continue;
@@ -294,7 +288,7 @@ fn rx_lane_loop(
                     || !epoch.confirmed.load(Ordering::Relaxed)
                     || now_ms.saturating_sub(epoch.created_ms) >= REJECT_AFTER_TIME_MS
                 {
-                    let shard = (ridx >> 24) as usize % workers.max(1);
+                    let shard = session_fallback_shard(ridx, workers);
                     fallback[shard].push((src, segment.to_vec()));
                     off += seg_len;
                     continue;
@@ -479,5 +473,89 @@ fn rx_lane_loop(
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn datagram_with_ridx(ridx: u32, tail: u8) -> Vec<u8> {
+        let mut data = vec![4u8, 0, 0, 0];
+        data.extend_from_slice(&ridx.to_le_bytes());
+        data.extend_from_slice(&[tail; 16]);
+        data
+    }
+
+    #[test]
+    fn rx_datagram_segment_count_handles_plain_and_gro() {
+        let plain = RxDatagram {
+            src: "127.0.0.1:1".parse().unwrap(),
+            buf: vec![0; 10],
+            len: 10,
+            gso: 0,
+        };
+        assert_eq!(plain.segment_count(), 1);
+        let gro = RxDatagram {
+            src: "127.0.0.1:1".parse().unwrap(),
+            buf: vec![0; 250],
+            len: 250,
+            gso: 100,
+        };
+        assert_eq!(gro.segment_count(), 3);
+    }
+
+    #[test]
+    fn lane_for_datagram_pins_receiver_index() {
+        let (tx0, _rx0) = mpsc::sync_channel::<RxBatch>(1);
+        let (tx1, _rx1) = mpsc::sync_channel::<RxBatch>(1);
+        let lanes = RxLanes {
+            senders: vec![tx0, tx1],
+            pool: Arc::new(PacketPool::new()),
+        };
+        let ridx = 0x0500_0001u32;
+        let a = datagram_with_ridx(ridx, 1);
+        let b = datagram_with_ridx(ridx, 2);
+        let lane_a = lanes.lane_for_datagram(&a);
+        assert_eq!(lane_a, lanes.lane_for_datagram(&b));
+        assert!(lane_a < lanes.lane_count());
+        assert_eq!(lanes.lane_for_datagram(&[4, 0, 0]), 0);
+    }
+
+    #[test]
+    fn full_rx_lane_channel_recycles_datagram_buffer() {
+        let pool = Arc::new(PacketPool::new());
+        let (tx, _rx) = mpsc::sync_channel::<RxBatch>(1);
+        let lanes = RxLanes {
+            senders: vec![tx],
+            pool: pool.clone(),
+        };
+        let drops = AtomicU64::new(0);
+        let make_batch = || RxBatch {
+            items: vec![RxDatagram {
+                src: "127.0.0.1:1".parse().unwrap(),
+                buf: vec![0xAA; 2048],
+                len: 2048,
+                gso: 0,
+            }],
+        };
+        lanes.send_batch(0, make_batch(), &drops);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        lanes.send_batch(0, make_batch(), &drops);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let recycled = pool.take_batch(8);
+        assert_eq!(recycled.len(), 1);
+        assert!(recycled[0].is_empty());
+    }
+
+    #[test]
+    fn fallback_shards_use_embedded_session_and_message_index() {
+        assert_eq!(session_fallback_shard(0x0500_0056, 8), 5);
+        assert_eq!(session_fallback_shard(0x0500_0056, 4), 1);
+        let type4 = [4u8, 0, 0, 0, 0x56, 0, 0, 0x05];
+        assert_eq!(route_fallback_shard(&type4, 8), 5);
+        let type2 = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03];
+        assert_eq!(route_fallback_shard(&type2, 8), 3);
+        assert_eq!(route_fallback_shard(&[1, 2], 8), 0);
     }
 }

@@ -4,6 +4,7 @@
 use super::super::io::{OutPacket, SendBatchScratch, TX_HEADROOM};
 use super::pool::PacketPool;
 use super::shard::AnalyticsInput;
+use super::tuning;
 use super::ShardTask;
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::aead_encrypt_in_place;
@@ -275,9 +276,7 @@ pub(super) fn spawn(
     queue_drops: Arc<AtomicU64>,
     start: Instant,
 ) -> io::Result<(Arc<TxContext>, Vec<JoinHandle<()>>)> {
-    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
-        .map(|v| v != "1")
-        .unwrap_or(true);
+    let tcp_analytics = tuning::tcp_analytics_enabled();
     let analytics_shards = analytics_txs.len();
     let workers = workers.max(1);
     let ctx = Arc::new(TxContext {
@@ -293,4 +292,128 @@ pub(super) fn spawn(
         analytics_shards,
     });
     Ok((ctx, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::aead_decrypt_in_place_combined;
+    use crate::engine::EpochSlot;
+    use crate::session::ReplayWindow;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use zeroize::Zeroizing;
+
+    fn test_context(
+        snapshot: TxSnapshot,
+        pool: Arc<PacketPool>,
+        socket: Arc<UdpSocket>,
+        shard_tx: SyncSender<ShardTask>,
+    ) -> TxContext {
+        TxContext {
+            snapshot: Arc::new(RwLock::new(Arc::new(snapshot))),
+            packet_pool: pool,
+            udp_socket: Arc::new(RwLock::new(socket)),
+            shard_senders: vec![shard_tx],
+            analytics_txs: Vec::new(),
+            queue_drops: Arc::new(AtomicU64::new(0)),
+            start: Instant::now(),
+            tcp_analytics: false,
+            workers: 1,
+            analytics_shards: 0,
+        }
+    }
+
+    #[test]
+    fn missing_session_uses_shard_fallback_and_recycles_buffer() {
+        let pool = Arc::new(PacketPool::new());
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel(4);
+        let ctx = test_context(
+            TxSnapshot {
+                sessions: HashMap::new(),
+            },
+            pool.clone(),
+            socket,
+            shard_tx,
+        );
+        let mut scratch = ctx.scratch();
+        let mut buf = vec![0xEEu8; TX_HEADROOM + 5 + 32];
+        buf[TX_HEADROOM..TX_HEADROOM + 5].copy_from_slice(b"hello");
+        let item = TxItem {
+            peer_global: 0,
+            packet: buf,
+            start: TX_HEADROOM,
+            len: 5,
+        };
+        ctx.process_batch(vec![item], &mut scratch);
+        match shard_rx.recv_timeout(Duration::from_millis(100)).unwrap() {
+            ShardTask::TunBatch { packets, .. } => {
+                assert_eq!(packets, vec![b"hello".to_vec()]);
+            }
+            _ => panic!("expected fallback TunBatch"),
+        }
+        assert_eq!(ctx.queue_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.take_batch(8).len(), 1);
+    }
+
+    #[test]
+    fn valid_session_encrypts_with_nonzero_buffer_offset_and_sends() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let dest = receiver.local_addr().unwrap();
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let (shard_tx, _shard_rx) = std::sync::mpsc::sync_channel(4);
+        let key = [7u8; 32];
+        let epoch = Arc::new(SessionEpoch {
+            slot: EpochSlot::Current,
+            peer_idx: 0,
+            replay_shared: Arc::new(Mutex::new(ReplayWindow::new())),
+            local_index: 1,
+            remote_index: 42,
+            send_key: Arc::new(Zeroizing::new(key)),
+            recv_key: Arc::new(Zeroizing::new(key)),
+            created_ms: 0,
+            is_initiator: true,
+            generation: 1,
+            confirmed: AtomicBool::new(true),
+            send_counter: Arc::new(AtomicU64::new(0)),
+        });
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            0,
+            TxSession {
+                epoch,
+                endpoint: dest,
+            },
+        );
+        let pool = Arc::new(PacketPool::new());
+        let ctx = test_context(TxSnapshot { sessions }, pool.clone(), sender, shard_tx);
+        let mut scratch = ctx.scratch();
+        let start = TX_HEADROOM + 10;
+        let mut buf = vec![0xCDu8; start + 5 + 32];
+        buf[start..start + 5].copy_from_slice(b"hello");
+        let item = TxItem {
+            peer_global: 0,
+            packet: buf,
+            start,
+            len: 5,
+        };
+        ctx.process_batch(vec![item], &mut scratch);
+        let mut recv_buf = [0u8; 2048];
+        let (n, _) = receiver.recv_from(&mut recv_buf).unwrap();
+        assert!(n >= 32);
+        assert_eq!(recv_buf[0], crate::messages::MSG_TRANSPORT_DATA);
+        assert_eq!(u32::from_le_bytes(recv_buf[4..8].try_into().unwrap()), 42);
+        assert_eq!(u64::from_le_bytes(recv_buf[8..16].try_into().unwrap()), 0);
+        let mut body = recv_buf[16..n].to_vec();
+        let plain_len = aead_decrypt_in_place_combined(&key, 0, &mut body, &[]).unwrap();
+        assert_eq!(plain_len, 16);
+        assert_eq!(&body[..5], b"hello");
+        assert!(body[5..16].iter().all(|&b| b == 0));
+        assert_eq!(pool.take_batch(8).len(), 1);
+    }
 }
