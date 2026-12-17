@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Rust ASan/TSan on core-rs
-        run: docker run --rm -v "$PWD:/src" -w /src rust:nightly bash -c 'rustup component add rust-src && bash harness/scripts/test-rust-sanitizers.sh'
+        run: docker run --rm -v "$PWD:/src" -w /src rust:1.86.0-bookworm bash -c 'rustup toolchain install nightly --profile minimal && rustup component add rust-src --toolchain nightly && bash harness/scripts/test-rust-sanitizers.sh'
 
   coverage:
     runs-on: ubuntu-latest

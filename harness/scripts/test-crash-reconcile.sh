@@ -465,7 +465,7 @@ fi
 
 # Dynamic UAPI peers persist across a process restart (and removals persist too).
 PERSIST_DIR=/tmp/wg-persist-state
-docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard/wgpersist0.sock; mkdir -p /var/run/wireguard"
+docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard; mkdir -p -m 0700 /var/run/wireguard"
 dummy_pub="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'wg genkey | wg pubkey' | tr -d '\r\n')"
 if [ -z "$dummy_pub" ]; then echo "[FAIL] failed to generate persistence test peer" >&2; exit 1; fi
 start_persist_server() {
@@ -476,14 +476,34 @@ start_persist_server() {
         exec /app/wg-road/build/wg-server-rust \
             --private-key '$PRIV' --peer-public-key '$PEER' \
             --listen 127.0.0.1:0 --tun wgpersist0 --address 10.99.20.1/24 \
-            --allowed-ips 10.99.20.2/32 --uapi /var/run/wireguard/wgpersist0.sock
+            --allowed-ips 10.99.20.2/32 --uapi /var/run/wireguard/wgpersist0.sock \
+            >/tmp/persist-$tag.log 2>&1
     " >/dev/null
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 200); do
         if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
             'test -S /var/run/wireguard/wgpersist0.sock && wg show wgpersist0 >/dev/null 2>&1' \
             >/dev/null 2>&1; then return 0; fi
+        if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
+            "test -e /proc/\$(cat /tmp/persist-$tag.pid)" >/dev/null 2>&1; then
+            break
+        fi
         sleep 0.1
     done
+    echo "[FAIL] persistence server $tag did not become ready" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "
+        cat /tmp/persist-$tag.log 2>/dev/null || true
+        echo '--- processes ---'
+        ps -ef || true
+        echo '--- uapi ---'
+        ls -la /var/run/wireguard 2>/dev/null || true
+        wg show wgpersist0 2>&1 || true
+        echo '--- links/addrs/routes ---'
+        ip -o link 2>/dev/null || true
+        ip -4 addr 2>/dev/null || true
+        ip -4 route 2>/dev/null || true
+        echo '--- runtime dir ---'
+        ls -la $RUNDIR 2>/dev/null || true
+    " >&2 || true
     return 1
 }
 stop_persist_server() {

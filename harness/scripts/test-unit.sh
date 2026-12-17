@@ -19,7 +19,7 @@ else
 fi
 
 echo "== rustdoc check =="
-if cargo doc --version >/dev/null 2>&1; then
+if rustdoc --version >/dev/null 2>&1; then
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 else
     echo "rustdoc not installed; skipping rustdoc check" >&2
