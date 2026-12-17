@@ -104,10 +104,7 @@ impl Engine {
     ) -> Result<IncomingPrep, EngineError> {
         let msg = TransportData::parse(data).ok_or(EngineError::InvalidMessage)?;
         let ridx = msg.receiver_index;
-        let sref = *self
-            .session_map
-            .get(&ridx)
-            .ok_or(EngineError::UnknownPeer)?;
+        let sref = self.lookup_session(ridx).ok_or(EngineError::UnknownPeer)?;
         let peer = &self.peers[sref.peer];
         let session = match sref.slot {
             SessionSlot::Current => peer.current.as_ref(),
@@ -140,9 +137,8 @@ impl Engine {
                 return Err(EngineError::Transport(e));
             }
         };
-        let sref = *self
-            .session_map
-            .get(&prep.ridx)
+        let sref = self
+            .lookup_session(prep.ridx)
             .ok_or(EngineError::UnknownPeer)?;
         let (peer_idx, slot) = (sref.peer, sref.slot);
         let (is_initiator, age, promoted) = {
@@ -173,10 +169,16 @@ impl Engine {
             let peer = &mut self.peers[peer_idx];
             let new_session = peer.next.take().ok_or(EngineError::UnknownPeer)?;
             if let Some(old_prev) = peer.previous.take() {
-                self.session_map.remove(&old_prev.local_index);
+                Self::cache_remove_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
+                    old_prev.local_index,
+                );
             }
             if let Some(old_cur) = peer.current.take() {
-                self.session_map.insert(
+                Self::cache_insert_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -186,7 +188,9 @@ impl Engine {
                 peer.previous = Some(old_cur);
             }
             peer.current = Some(new_session);
-            self.session_map.insert(
+            Self::cache_insert_session(
+                &mut self.session_map,
+                &mut self.session_cache,
                 prep.ridx,
                 SessionRef {
                     peer: peer_idx,

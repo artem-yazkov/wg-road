@@ -52,6 +52,7 @@ pub struct Engine {
     next_generation: u64,
     peer_by_pub: HashMap<Key32, usize>,
     session_map: HashMap<u32, SessionRef>,
+    session_cache: Vec<Option<(u32, SessionRef)>>,
     initiator_map: HashMap<u32, usize>,
     routes: RouteTable,
     timer_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
@@ -242,6 +243,7 @@ impl Engine {
             next_generation: 0,
             peer_by_pub: HashMap::new(),
             session_map: HashMap::new(),
+            session_cache: vec![None; 64],
             initiator_map: HashMap::new(),
             routes: RouteTable::new(),
             timer_heap: BinaryHeap::new(),
@@ -308,6 +310,7 @@ impl Engine {
         old.zeroize();
         self.initiator_map.clear();
         self.session_map.clear();
+        self.session_cache.fill(None);
         self.timer_heap.clear();
         self.tcp_fragments.clear();
         for deadline in &mut self.peer_deadlines {
@@ -437,7 +440,11 @@ impl Engine {
         }
         for slot in [&mut peer.current, &mut peer.previous, &mut peer.next] {
             if let Some(sess) = slot.take() {
-                self.session_map.remove(&sess.local_index);
+                Self::cache_remove_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
+                    sess.local_index,
+                );
             }
         }
         self.total_queued = self.total_queued.saturating_sub(peer.queue.len());
@@ -520,7 +527,11 @@ impl Engine {
                 }
                 for slot in [&mut peer.current, &mut peer.previous, &mut peer.next] {
                     if let Some(sess) = slot.take() {
-                        self.session_map.remove(&sess.local_index);
+                        Self::cache_remove_session(
+                            &mut self.session_map,
+                            &mut self.session_cache,
+                            sess.local_index,
+                        );
                     }
                 }
                 peer.cookie = None;
@@ -654,6 +665,43 @@ impl Engine {
             add(now_ms);
         }
         best
+    }
+
+    fn session_cache_slot(idx: u32) -> usize {
+        (idx as usize) & 63
+    }
+
+    fn cache_insert_session(
+        map: &mut HashMap<u32, SessionRef>,
+        cache: &mut [Option<(u32, SessionRef)>],
+        idx: u32,
+        sref: SessionRef,
+    ) {
+        map.insert(idx, sref);
+        let slot = Self::session_cache_slot(idx);
+        cache[slot] = Some((idx, sref));
+    }
+
+    fn cache_remove_session(
+        map: &mut HashMap<u32, SessionRef>,
+        cache: &mut [Option<(u32, SessionRef)>],
+        idx: u32,
+    ) {
+        map.remove(&idx);
+        let slot = Self::session_cache_slot(idx);
+        if matches!(cache[slot], Some((k, _)) if k == idx) {
+            cache[slot] = None;
+        }
+    }
+
+    fn lookup_session(&self, idx: u32) -> Option<SessionRef> {
+        let slot = Self::session_cache_slot(idx);
+        if let Some((k, v)) = self.session_cache[slot] {
+            if k == idx {
+                return Some(v);
+            }
+        }
+        self.session_map.get(&idx).copied()
     }
 
     fn mark_schedule_dirty(&mut self, peer_idx: usize) {

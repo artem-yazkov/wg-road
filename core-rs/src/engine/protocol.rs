@@ -353,11 +353,17 @@ impl Engine {
             peer.endpoint = Some(src);
             // Store pending responder session; it activates on the first authenticated transport packet.
             if let Some(old) = peer.next.take() {
-                self.session_map.remove(&old.local_index);
+                Self::cache_remove_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
+                    old.local_index,
+                );
             }
             peer.next = Some(session);
         }
-        self.session_map.insert(
+        Self::cache_insert_session(
+            &mut self.session_map,
+            &mut self.session_cache,
             new_next_idx,
             SessionRef {
                 peer: peer_idx,
@@ -419,10 +425,16 @@ impl Engine {
             peer.give_up = false;
             peer.endpoint = Some(src);
             if let Some(old_prev) = peer.previous.take() {
-                self.session_map.remove(&old_prev.local_index);
+                Self::cache_remove_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
+                    old_prev.local_index,
+                );
             }
             if let Some(old_cur) = peer.current.take() {
-                self.session_map.insert(
+                Self::cache_insert_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -439,7 +451,9 @@ impl Engine {
             peer.last_recv_ms = Some(now_ms);
             peer.handshakes += 1;
         }
-        self.session_map.insert(
+        Self::cache_insert_session(
+            &mut self.session_map,
+            &mut self.session_cache,
             new_idx,
             SessionRef {
                 peer: peer_idx,
@@ -543,10 +557,16 @@ impl Engine {
             let peer = &mut self.peers[peer_idx];
             let new_session = peer.next.take().ok_or(EngineError::UnknownPeer)?;
             if let Some(old_prev) = peer.previous.take() {
-                self.session_map.remove(&old_prev.local_index);
+                Self::cache_remove_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
+                    old_prev.local_index,
+                );
             }
             if let Some(old_cur) = peer.current.take() {
-                self.session_map.insert(
+                Self::cache_insert_session(
+                    &mut self.session_map,
+                    &mut self.session_cache,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -556,7 +576,9 @@ impl Engine {
                 peer.previous = Some(old_cur);
             }
             peer.current = Some(new_session);
-            self.session_map.insert(
+            Self::cache_insert_session(
+                &mut self.session_map,
+                &mut self.session_cache,
                 ridx,
                 SessionRef {
                     peer: peer_idx,
@@ -658,7 +680,11 @@ impl Engine {
                         SessionSlot::Next => peer.next.take(),
                     };
                     if let Some(s) = removed {
-                        self.session_map.remove(&s.local_index);
+                        Self::cache_remove_session(
+                            &mut self.session_map,
+                            &mut self.session_cache,
+                            s.local_index,
+                        );
                     }
                 }
             }
