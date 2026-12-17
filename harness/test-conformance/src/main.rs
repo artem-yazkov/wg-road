@@ -1174,10 +1174,17 @@ fn main() {
                 }
                 Err(e) => {
                     failed += 1;
-                    println!(
-                        "[FAIL] {title} ({:.2}s)\n{e}",
-                        start.elapsed().as_secs_f64()
-                    );
+                    let elapsed = start.elapsed().as_secs_f64();
+                    println!("[FAIL] {title} ({elapsed:.2}s)\n{e}");
+                    // Workflow-command annotation makes the exact failing
+                    // scenario and error visible in check-run annotations even
+                    // when full job logs are not accessible from the API.
+                    let escaped = e
+                        .replace('%', "%25")
+                        .replace('\r', "%0D")
+                        .replace('\n', "%0A");
+                    let truncated: String = escaped.chars().take(6000).collect();
+                    eprintln!("::error title=conformance::{title} ({elapsed:.2}s): {truncated}");
                     failures.push(title);
                 }
             }
