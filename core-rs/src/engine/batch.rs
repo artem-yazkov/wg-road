@@ -121,6 +121,32 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn record_offloaded_rx(
+        &mut self,
+        peer_idx: usize,
+        now_ms: u64,
+        packets: u64,
+        bytes: u64,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<(), EngineError> {
+        let Some(peer) = self.peers.get_mut(peer_idx) else {
+            return Ok(());
+        };
+        peer.last_recv_ms = Some(now_ms);
+        peer.rx_packets += packets;
+        peer.rx_bytes += bytes;
+        self.stats.rx_packets += packets;
+        self.stats.rx_bytes += bytes;
+        if let Some(ep) = endpoint {
+            if peer.endpoint != Some(ep) {
+                peer.endpoint = Some(ep);
+                self.session_version = self.session_version.wrapping_add(1);
+            }
+        }
+        self.mark_schedule_dirty(peer_idx);
+        Ok(())
+    }
+
     pub(crate) fn prepare_incoming(
         &self,
         src: SocketAddr,
@@ -173,11 +199,19 @@ impl Engine {
                 SessionSlot::Next => peer.next.as_mut(),
             }
             .ok_or(EngineError::UnknownPeer)?;
-            if !session.replay.would_accept(prep.counter) {
-                self.stats.dropped += 1;
-                return Err(EngineError::Transport(TransportError::Replay));
+            let replay_shared = session.replay_shared();
+            {
+                let mut replay = match replay_shared.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if !replay.would_accept(prep.counter) {
+                    self.stats.dropped += 1;
+                    return Err(EngineError::Transport(TransportError::Replay));
+                }
+                replay.mark(prep.counter);
+                session.replay = replay.clone();
             }
-            session.replay.mark(prep.counter);
             session.recv_packets += 1;
             session.recv_bytes += plain_len as u64;
             if slot == SessionSlot::Next {

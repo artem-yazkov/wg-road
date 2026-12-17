@@ -8,6 +8,7 @@ use super::super::io::{
 use super::super::network::helper_socket_path;
 use super::super::uapi::{DynamicState, ShardTask};
 use super::pool::PacketPool;
+use super::rx_lanes::{RxBatch, RxLanes};
 use super::spawn_guarded;
 use super::tx_lanes::{TxBatch, TxItem, TxLanes};
 use crate::engine::{ip_destination, Stats};
@@ -49,6 +50,8 @@ pub(super) fn dispatch_udp_buf(
     src: SocketAddr,
     workers: usize,
     batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
+    rx_lanes: &RxLanes,
+    rx_batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
     free_bufs: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
     frontend: &HandshakeFrontend,
@@ -60,6 +63,18 @@ pub(super) fn dispatch_udp_buf(
     if msg_type == 1 {
         let now_ms = start.elapsed().as_millis() as u64;
         frontend.handle_initiation(src, data, now_ms, queue_drops);
+        return;
+    }
+    if msg_type == 4 && rx_lanes.lane_count() > 0 {
+        let lane = rx_lanes.lane_for(data);
+        if let Some(items) = rx_batches.get_mut(lane) {
+            let mut buf = free_bufs.pop().unwrap_or_default();
+            buf.clear();
+            buf.extend_from_slice(data);
+            items.push((src, buf));
+        } else {
+            queue_drops.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     if let Some(shard) = udp_shard_for(data, workers) {
@@ -98,6 +113,7 @@ pub(super) fn flush_udp_batches(
 pub(super) fn udp_reader_loop(
     udp: Arc<UdpSocket>,
     packet_pool: Arc<PacketPool>,
+    rx_lanes: Arc<RxLanes>,
     shard_senders: Vec<SyncSender<ShardTask>>,
     workers: usize,
     stop: Arc<AtomicBool>,
@@ -113,6 +129,10 @@ pub(super) fn udp_reader_loop(
     let mut recv_out: Vec<(SocketAddr, usize, usize, usize)> =
         Vec::with_capacity(UDP_RECV_BATCH_SIZE);
     let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers)
+        .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
+        .collect();
+    let rx_lane_count = rx_lanes.lane_count();
+    let mut rx_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..rx_lane_count)
         .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
         .collect();
     let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(256);
@@ -143,6 +163,8 @@ pub(super) fn udp_reader_loop(
                     src,
                     workers,
                     &mut shard_batches,
+                    &rx_lanes,
+                    &mut rx_batches,
                     &mut free_bufs,
                     &queue_drops,
                     &frontend,
@@ -150,6 +172,13 @@ pub(super) fn udp_reader_loop(
                 );
             }
             flush_udp_batches(&mut shard_batches, &shard_senders, &queue_drops);
+            for (lane, items) in rx_batches.iter_mut().enumerate() {
+                if !items.is_empty() {
+                    let batch_items = std::mem::take(items);
+                    rx_lanes.send_batch(lane, RxBatch { items: batch_items }, &queue_drops);
+                    *items = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
+                }
+            }
             if got < UDP_RECV_BATCH_SIZE {
                 break;
             }
@@ -161,6 +190,7 @@ pub(super) fn udp_reader_loop(
 pub(super) fn spawn_udp_reader(
     sock: Arc<UdpSocket>,
     packet_pool: Arc<PacketPool>,
+    rx_lanes: Arc<RxLanes>,
     gate: Arc<HandshakeGate>,
     prep_queue: Arc<HandshakeQueue>,
     senders: Vec<SyncSender<ShardTask>>,
@@ -185,6 +215,7 @@ pub(super) fn spawn_udp_reader(
         udp_reader_loop(
             sock_loop,
             packet_pool,
+            rx_lanes,
             senders,
             workers,
             stop_loop,

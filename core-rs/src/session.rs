@@ -4,7 +4,7 @@ use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::{aead_decrypt_in_place_combined, aead_encrypt_in_place, Key32};
 use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Transport replay window size in packets.
@@ -147,6 +147,7 @@ pub struct Session {
     send_key_shared: Arc<Zeroizing<Key32>>,
     recv_key_shared: Arc<Zeroizing<Key32>>,
     send_counter_shared: Arc<AtomicU64>,
+    replay_shared: Arc<Mutex<ReplayWindow>>,
     /// Next transport send counter.
     pub send_counter: u64,
     /// Receive anti-replay window.
@@ -190,6 +191,7 @@ impl Session {
             send_key_shared: Arc::new(Zeroizing::new(send_key)),
             recv_key_shared: Arc::new(Zeroizing::new(recv_key)),
             send_counter_shared: Arc::new(AtomicU64::new(0)),
+            replay_shared: Arc::new(Mutex::new(ReplayWindow::new())),
             send_key,
             recv_key,
             send_counter: 0,
@@ -214,6 +216,10 @@ impl Session {
 
     pub(crate) fn send_counter_shared(&self) -> Arc<AtomicU64> {
         self.send_counter_shared.clone()
+    }
+
+    pub(crate) fn replay_shared(&self) -> Arc<Mutex<ReplayWindow>> {
+        self.replay_shared.clone()
     }
 
     pub(crate) fn current_send_counter(&self) -> u64 {
@@ -328,10 +334,18 @@ impl Session {
         aead_decrypt_in_place_combined(&self.recv_key, counter, &mut packet[16..], &[])
             .map_err(|_| TransportError::Decrypt)?;
         // Anti-replay is enforced only after successful authentication.
-        if !self.replay.would_accept(counter) {
-            return Err(TransportError::Replay);
+        let replay_shared = self.replay_shared.clone();
+        {
+            let mut replay = match replay_shared.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if !replay.would_accept(counter) {
+                return Err(TransportError::Replay);
+            }
+            replay.mark(counter);
+            self.replay = replay.clone();
         }
-        self.replay.mark(counter);
         let packet_len = strip_padding_len(&packet[16..tag_start]);
         packet.copy_within(16..16 + packet_len, 0);
         packet.truncate(packet_len);

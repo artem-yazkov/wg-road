@@ -4,10 +4,21 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
+use std::sync::Mutex;
 use zeroize::Zeroizing;
 
 /// Immutable session epoch shared by the control plane and data-plane lanes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EpochSlot {
+    Current,
+    Previous,
+    Next,
+}
+
 pub(crate) struct SessionEpoch {
+    pub(crate) slot: EpochSlot,
+    pub(crate) peer_idx: usize,
+    pub(crate) replay_shared: Arc<Mutex<crate::session::ReplayWindow>>,
     pub(crate) local_index: u32,
     pub(crate) remote_index: u32,
     pub(crate) send_key: Arc<Zeroizing<Key32>>,
@@ -39,22 +50,35 @@ impl Engine {
             if let Some(ep) = peer.endpoint {
                 endpoints.insert(peer_idx, ep);
             }
-            let Some(session) = peer.current.as_ref() else {
-                continue;
+            let mut add = |session: &Session, slot: EpochSlot, current: bool| {
+                let epoch = Arc::new(SessionEpoch {
+                    slot,
+                    peer_idx,
+                    replay_shared: session.replay_shared(),
+                    local_index: session.local_index,
+                    remote_index: session.remote_index,
+                    send_key: session.send_key_shared(),
+                    recv_key: session.recv_key_shared(),
+                    created_ms: session.created_ms,
+                    is_initiator: session.is_initiator,
+                    generation,
+                    confirmed: AtomicBool::new(session.confirmed),
+                    send_counter: session.send_counter_shared(),
+                });
+                by_index.insert(epoch.local_index, epoch.clone());
+                if current {
+                    by_peer.insert(peer_idx, epoch);
+                }
             };
-            let epoch = Arc::new(SessionEpoch {
-                local_index: session.local_index,
-                remote_index: session.remote_index,
-                send_key: session.send_key_shared(),
-                recv_key: session.recv_key_shared(),
-                created_ms: session.created_ms,
-                is_initiator: session.is_initiator,
-                generation,
-                confirmed: AtomicBool::new(session.confirmed),
-                send_counter: session.send_counter_shared(),
-            });
-            by_index.insert(epoch.local_index, epoch.clone());
-            by_peer.insert(peer_idx, epoch);
+            if let Some(session) = peer.current.as_ref() {
+                add(session, EpochSlot::Current, true);
+            }
+            if let Some(session) = peer.previous.as_ref() {
+                add(session, EpochSlot::Previous, false);
+            }
+            if let Some(session) = peer.next.as_ref() {
+                add(session, EpochSlot::Next, false);
+            }
         }
         SessionTableSnapshot {
             generation,

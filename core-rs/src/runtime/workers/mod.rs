@@ -4,6 +4,7 @@ mod control;
 mod crypto;
 mod pool;
 mod readers;
+mod rx_lanes;
 mod shard;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,7 @@ use pool::PacketPool;
 use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
+use rx_lanes::RxSnapshot;
 use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, WorkerShared};
 use tx_lanes::TxSnapshot;
 use writer::TunWriterPool;
@@ -95,6 +97,7 @@ struct RuntimeThreads {
     crypto_handles: Vec<JoinHandle<()>>,
     analytics_handles: Vec<JoinHandle<()>>,
     tx_lane_handles: Vec<JoinHandle<()>>,
+    rx_lane_handles: Vec<JoinHandle<()>>,
     uapi_handle: Option<JoinHandle<()>>,
     helper_handle: Option<JoinHandle<()>>,
     joined: bool,
@@ -116,6 +119,7 @@ impl RuntimeThreads {
             crypto_handles: Vec::new(),
             analytics_handles: Vec::new(),
             tx_lane_handles: Vec::new(),
+            rx_lane_handles: Vec::new(),
             uapi_handle: None,
             helper_handle: None,
             joined: false,
@@ -167,6 +171,9 @@ impl RuntimeThreads {
             let _ = h.join();
         }
         for h in self.tx_lane_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.rx_lane_handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -380,6 +387,9 @@ fn event_loop(
     let tx_snapshot: Arc<RwLock<Arc<TxSnapshot>>> = Arc::new(RwLock::new(Arc::new(TxSnapshot {
         sessions: HashMap::new(),
     })));
+    let rx_snapshot: Arc<RwLock<Arc<RxSnapshot>>> = Arc::new(RwLock::new(Arc::new(RxSnapshot {
+        sessions: HashMap::new(),
+    })));
     let uapi_stop = Arc::new(AtomicBool::new(false));
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
     let packet_pool = Arc::new(PacketPool::new());
@@ -467,6 +477,7 @@ fn event_loop(
             analytics: analytics_shards[shard].clone(),
             analytics_tx,
             tx_snapshot: tx_snapshot.clone(),
+            rx_snapshot: rx_snapshot.clone(),
             stats_slots: stats_shared.clone(),
             peer_metrics: peer_metrics.clone(),
             queue_drops: queue_drops.clone(),
@@ -506,6 +517,22 @@ fn event_loop(
     .map_err(|e| format!("spawn TX lanes: {e}"))?;
     threads.tx_lane_handles = tx_lane_handles;
 
+    let (rx_lanes, rx_lane_handles) = rx_lanes::spawn(
+        workers,
+        rx_snapshot.clone(),
+        dynamic_state.clone(),
+        threads.shard_senders.clone(),
+        writer_pool.clone(),
+        packet_pool.clone(),
+        queue_drops.clone(),
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+        start,
+    )
+    .map_err(|e| format!("spawn RX lanes: {e}"))?;
+    threads.rx_lane_handles = rx_lane_handles;
+
     // Spawn handshake preprocessing workers.
     let gate = match HandshakeGate::new(
         identity.clone(),
@@ -544,6 +571,7 @@ fn event_loop(
         let (handle, stop_reader) = spawn_udp_reader(
             udp_socket.clone(),
             packet_pool.clone(),
+            rx_lanes.clone(),
             gate.clone(),
             prep_queue.clone(),
             threads.shard_senders.clone(),
@@ -674,6 +702,7 @@ fn event_loop(
                         match spawn_udp_reader(
                             sock.clone(),
                             packet_pool.clone(),
+                            rx_lanes.clone(),
                             gate.clone(),
                             prep_queue.clone(),
                             threads.shard_senders.clone(),

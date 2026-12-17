@@ -5,6 +5,7 @@ use super::super::io::SendBatchScratch;
 use super::super::uapi::{DynamicState, PeerMetricsStore, ShardTask, UapiPeerMetrics};
 use super::super::SharedIdentity;
 use super::crypto::{CryptoJob, CryptoPool, CryptoResult};
+use super::rx_lanes::{RxSession, RxSnapshot};
 use super::spawn_guarded;
 use super::tx_lanes::{TxSession, TxSnapshot};
 use super::writer::{TunPacket, TunWriterPool};
@@ -91,6 +92,7 @@ pub(super) struct WorkerShared {
     pub(super) state: Arc<RwLock<DynamicState>>,
     pub(super) analytics_tx: SyncSender<(u64, Vec<AnalyticsEvent>)>,
     pub(super) tx_snapshot: Arc<RwLock<Arc<TxSnapshot>>>,
+    pub(super) rx_snapshot: Arc<RwLock<Arc<RxSnapshot>>>,
 }
 
 fn prepare_udp_jobs(
@@ -332,6 +334,28 @@ fn publish_tx_snapshot(
     if let Ok(mut guard) = shared.tx_snapshot.write() {
         *guard = Arc::new(TxSnapshot { sessions });
     }
+    let mut rx_sessions = HashMap::new();
+    for (local_index, epoch) in table.by_index {
+        if epoch.slot == crate::engine::EpochSlot::Next {
+            continue;
+        }
+        if let Some(&global) = local_to_global.get(epoch.peer_idx) {
+            if global != usize::MAX {
+                rx_sessions.insert(
+                    local_index,
+                    RxSession {
+                        epoch,
+                        peer_global: global,
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(mut guard) = shared.rx_snapshot.write() {
+        *guard = Arc::new(RxSnapshot {
+            sessions: rx_sessions,
+        });
+    }
     *last_tx_version = version;
 }
 
@@ -520,6 +544,28 @@ pub(super) fn shard_worker(
                             bytes,
                             &mut actions,
                         );
+                    }
+                }
+                ShardTask::RxOffloaded {
+                    global_id,
+                    packets,
+                    bytes,
+                    tcp,
+                    endpoint,
+                } => {
+                    if let Some(&local_idx) = global_to_local.get(&global_id) {
+                        let now = start.elapsed().as_millis() as u64;
+                        let traffic = peer_traffic.entry(local_idx).or_default();
+                        traffic.rx_packets += packets;
+                        traffic.rx_bytes += bytes;
+                        for pkt in tcp {
+                            analytics_events.push(AnalyticsEvent::Parsed {
+                                peer: global_id,
+                                tcp: pkt,
+                            });
+                        }
+                        let _ =
+                            engine.record_offloaded_rx(local_idx, now, packets, bytes, endpoint);
                     }
                 }
                 ShardTask::RemovePeer { global_id } => {

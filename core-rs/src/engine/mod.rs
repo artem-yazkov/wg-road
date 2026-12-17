@@ -5,7 +5,7 @@ mod cookie;
 mod peer;
 mod protocol;
 mod snapshot;
-pub(crate) use snapshot::SessionEpoch;
+pub(crate) use snapshot::{EpochSlot, SessionEpoch};
 #[cfg(test)]
 mod tests;
 mod types;
