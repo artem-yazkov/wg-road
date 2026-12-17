@@ -886,6 +886,7 @@ pub(super) enum ShardTask {
     },
     TunBatch {
         packets: Vec<Vec<u8>>,
+        recycle: Option<SyncSender<Vec<Vec<u8>>>>,
     },
     AddPeer {
         global_id: usize,

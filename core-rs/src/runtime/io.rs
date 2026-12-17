@@ -309,7 +309,12 @@ fn gso_none_checksum(packet: &mut [u8], csum_start: u16, csum_offset: u16) -> bo
     true
 }
 
-fn split_gso_packet(packet: &[u8], hdr: VirtioNetHdr, out: &mut Vec<Vec<u8>>) -> bool {
+fn split_gso_packet(
+    packet: &[u8],
+    hdr: VirtioNetHdr,
+    out: &mut Vec<Vec<u8>>,
+    free: &mut Vec<Vec<u8>>,
+) -> bool {
     if packet.is_empty() {
         return false;
     }
@@ -363,7 +368,9 @@ fn split_gso_packet(packet: &[u8], hdr: VirtioNetHdr, out: &mut Vec<Vec<u8>>) ->
         let next_end = (next_data + gso_size).min(packet.len());
         let seg_data_len = next_end - next_data;
         let total_len = hdr_len + seg_data_len;
-        let mut seg = vec![0u8; total_len];
+        let mut seg = free.pop().unwrap_or_default();
+        seg.clear();
+        seg.resize(total_len, 0);
         seg[..iph_len].copy_from_slice(&packet[..iph_len]);
         if !is_v6 {
             if index > 0 {
@@ -415,6 +422,7 @@ pub(super) fn read_tun_packets(
     vnet_hdr: bool,
     buf: &mut [u8],
     out: &mut Vec<Vec<u8>>,
+    free: &mut Vec<Vec<u8>>,
 ) -> io::Result<usize> {
     let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
     if n < 0 {
@@ -425,7 +433,10 @@ pub(super) fn read_tun_packets(
     }
     let n = n as usize;
     if !vnet_hdr {
-        out.push(buf[..n].to_vec());
+        let mut pkt = free.pop().unwrap_or_default();
+        pkt.clear();
+        pkt.extend_from_slice(&buf[..n]);
+        out.push(pkt);
         return Ok(n);
     }
     if n < VIRTIO_NET_HDR_LEN {
@@ -438,7 +449,9 @@ pub(super) fn read_tun_packets(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad virtio net header"))?;
     let packet = &buf[VIRTIO_NET_HDR_LEN..n];
     if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
-        let mut pkt = packet.to_vec();
+        let mut pkt = free.pop().unwrap_or_default();
+        pkt.clear();
+        pkt.extend_from_slice(packet);
         if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
             && !gso_none_checksum(&mut pkt, hdr.csum_start, hdr.csum_offset)
         {
@@ -448,7 +461,7 @@ pub(super) fn read_tun_packets(
             ));
         }
         out.push(pkt);
-    } else if !split_gso_packet(packet, hdr, out) {
+    } else if !split_gso_packet(packet, hdr, out, free) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid virtio GSO packet",

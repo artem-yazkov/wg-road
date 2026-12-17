@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -217,6 +217,8 @@ pub(super) fn tun_reader_loop(
 ) {
     let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
     let mut read_packets: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+    let mut free_pkts: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE * 2);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(16);
     let mut shard_batches: Vec<Vec<Vec<u8>>> = (0..workers)
         .map(|_| Vec::with_capacity(TUN_READ_BATCH_SIZE))
         .collect();
@@ -246,7 +248,19 @@ pub(super) fn tun_reader_loop(
             let mut fatal = false;
             for _ in 0..TUN_READ_BATCH_SIZE {
                 read_packets.clear();
-                match read_tun_packets(tun_fd, vnet_hdr, &mut buf, &mut read_packets) {
+                while let Ok(mut batch) = recycle_rx.try_recv() {
+                    free_pkts.append(&mut batch);
+                }
+                if free_pkts.len() < TUN_READ_BATCH_SIZE {
+                    free_pkts.resize_with(TUN_READ_BATCH_SIZE * 2, Vec::new);
+                }
+                match read_tun_packets(
+                    tun_fd,
+                    vnet_hdr,
+                    &mut buf,
+                    &mut read_packets,
+                    &mut free_pkts,
+                ) {
                     Ok(0) => {
                         stop.store(true, Ordering::SeqCst);
                         fatal = true;
@@ -293,7 +307,13 @@ pub(super) fn tun_reader_loop(
                 let batch = std::mem::take(packets);
                 let dropped = batch.len() as u64;
                 if let Some(tx) = shard_senders.get(shard) {
-                    if tx.try_send(ShardTask::TunBatch { packets: batch }).is_err() {
+                    if tx
+                        .try_send(ShardTask::TunBatch {
+                            packets: batch,
+                            recycle: Some(recycle_tx.clone()),
+                        })
+                        .is_err()
+                    {
                         queue_drops.fetch_add(dropped, Ordering::Relaxed);
                     }
                 } else {
@@ -501,6 +521,7 @@ pub(super) fn run_secondary_loop(
     let vnet_hdr = tun.vnet_hdr;
     let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
     let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut free_pkts: Vec<Vec<u8>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
             libc::pollfd {
@@ -549,7 +570,8 @@ pub(super) fn run_secondary_loop(
                 return Ok(Stats::default());
             }
             packets.clear();
-            match read_tun_packets(tun.fd, vnet_hdr, &mut buf, &mut packets) {
+            free_pkts.append(&mut packets);
+            match read_tun_packets(tun.fd, vnet_hdr, &mut buf, &mut packets, &mut free_pkts) {
                 Ok(0) => return Ok(Stats::default()),
                 Ok(_) => {
                     for pkt in packets.drain(..) {

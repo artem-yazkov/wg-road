@@ -122,15 +122,16 @@ fn prepare_udp_jobs(
 fn prepare_tun_jobs(
     engine: &mut Engine,
     packets: Vec<Vec<u8>>,
+    recycle: Option<SyncSender<Vec<Vec<u8>>>>,
     start: Instant,
     actions: &mut Vec<Action>,
     tx_pool: &mut Vec<Vec<u8>>,
 ) -> Vec<CryptoJob> {
     let now_ms = start.elapsed().as_millis() as u64;
     let mut jobs = Vec::with_capacity(packets.len());
-    for packet in packets {
+    for packet in &packets {
         let mut buf = tx_pool.pop().unwrap_or_default();
-        match engine.prepare_outgoing(now_ms, &packet, &mut buf, actions) {
+        match engine.prepare_outgoing(now_ms, packet, &mut buf, actions) {
             Ok(Some(prep)) => jobs.push(CryptoJob::Encrypt { prep, packet: buf }),
             Ok(None) | Err(_) => {
                 buf.clear();
@@ -139,6 +140,9 @@ fn prepare_tun_jobs(
                 }
             }
         }
+    }
+    if let Some(tx) = recycle {
+        let _ = tx.try_send(packets);
     }
     jobs
 }
@@ -218,6 +222,7 @@ fn prepare_pending_batches(
     engine: &mut Engine,
     pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
     pending_tx: &mut Vec<Vec<u8>>,
+    pending_tx_recycle: &mut Option<SyncSender<Vec<Vec<u8>>>>,
     start: Instant,
     actions: &mut Vec<Action>,
     tx_pool: &mut Vec<Vec<u8>>,
@@ -229,7 +234,14 @@ fn prepare_pending_batches(
     }
     if !pending_tx.is_empty() {
         let packets = std::mem::take(pending_tx);
-        jobs.extend(prepare_tun_jobs(engine, packets, start, actions, tx_pool));
+        jobs.extend(prepare_tun_jobs(
+            engine,
+            packets,
+            pending_tx_recycle.take(),
+            start,
+            actions,
+            tx_pool,
+        ));
     }
     jobs
 }
@@ -271,13 +283,22 @@ fn flush_pending_batches(
     engine: &mut Engine,
     pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
     pending_tx: &mut Vec<Vec<u8>>,
+    pending_tx_recycle: &mut Option<SyncSender<Vec<Vec<u8>>>>,
     start: Instant,
     crypto: &CryptoPool,
     actions: &mut Vec<Action>,
     tx_pool: &mut Vec<Vec<u8>>,
     deliveries: &mut Vec<IncomingDelivery>,
 ) {
-    let jobs = prepare_pending_batches(engine, pending_rx, pending_tx, start, actions, tx_pool);
+    let jobs = prepare_pending_batches(
+        engine,
+        pending_rx,
+        pending_tx,
+        pending_tx_recycle,
+        start,
+        actions,
+        tx_pool,
+    );
     if let Some(batch) = crypto.submit(jobs) {
         let now_ms = start.elapsed().as_millis() as u64;
         let results = batch.finish();
@@ -313,6 +334,7 @@ pub(super) fn shard_worker(
     let mut tx_pool: Vec<Vec<u8>> = Vec::new();
     let mut pending_rx: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     let mut pending_tx: Vec<Vec<u8>> = Vec::new();
+    let mut pending_tx_recycle: Option<SyncSender<Vec<Vec<u8>>>> = None;
     let mut deliveries: Vec<IncomingDelivery> = Vec::new();
     let mut inflight: Option<super::crypto::CryptoBatch> = None;
     let mut tun_out_batches: Vec<Vec<TunPacket>> = (0..shared.tun_writers.writer_count())
@@ -375,6 +397,7 @@ pub(super) fn shard_worker(
                     &mut engine,
                     &mut pending_rx,
                     &mut pending_tx,
+                    &mut pending_tx_recycle,
                     start,
                     &shared.crypto,
                     &mut actions,
@@ -402,8 +425,11 @@ pub(super) fn shard_worker(
                 ShardTask::Tun { packet } => {
                     pending_tx.push(packet);
                 }
-                ShardTask::TunBatch { packets } => {
+                ShardTask::TunBatch { packets, recycle } => {
                     pending_tx.extend(packets);
+                    if recycle.is_some() {
+                        pending_tx_recycle = recycle;
+                    }
                 }
                 ShardTask::AddPeer { global_id, peer } => {
                     let res = engine.add_peer(PeerConfig {
@@ -495,6 +521,7 @@ pub(super) fn shard_worker(
                 &mut engine,
                 &mut pending_rx,
                 &mut pending_tx,
+                &mut pending_tx_recycle,
                 start,
                 &mut actions,
                 &mut tx_pool,
