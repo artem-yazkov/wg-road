@@ -22,6 +22,7 @@ subtle = "2"
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 zeroize = "1"
+ring = "0.17"
 netlink-packet-core = "0.7"
 netlink-packet-route = "0.19"
 netlink-sys = "0.8"

@@ -3,8 +3,8 @@
 use blake2::digest::consts::U16;
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s, Blake2s256, Blake2sMac, Digest};
-use chacha20poly1305::aead::{Aead, AeadInPlace, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -159,6 +159,12 @@ fn nonce12(counter: u64) -> [u8; 12] {
     n
 }
 
+fn ring_key(key: &Key32) -> Result<ring::aead::LessSafeKey, CryptoError> {
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key)
+        .map_err(|_| CryptoError::Aead)?;
+    Ok(ring::aead::LessSafeKey::new(unbound))
+}
+
 /// Encrypt with ChaCha20-Poly1305 AEAD.
 pub fn aead_encrypt(
     key: &Key32,
@@ -166,17 +172,16 @@ pub fn aead_encrypt(
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ring_key(key)?;
     let nonce = nonce12(counter);
-    cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Aead)
+    let nonce = ring::aead::Nonce::assume_unique_for_key(nonce);
+    let mut out = Vec::with_capacity(plaintext.len() + 16);
+    out.extend_from_slice(plaintext);
+    let tag = cipher
+        .seal_in_place_separate_tag(nonce, ring::aead::Aad::from(aad), &mut out)
+        .map_err(|_| CryptoError::Aead)?;
+    out.extend_from_slice(tag.as_ref());
+    Ok(out)
 }
 
 /// Decrypt with ChaCha20-Poly1305 AEAD.
@@ -186,17 +191,16 @@ pub fn aead_decrypt(
     ciphertext: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ring_key(key)?;
     let nonce = nonce12(counter);
-    cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: ciphertext,
-                aad,
-            },
-        )
-        .map_err(|_| CryptoError::Aead)
+    let nonce = ring::aead::Nonce::assume_unique_for_key(nonce);
+    let mut out = ciphertext.to_vec();
+    let plaintext = cipher
+        .open_in_place(nonce, ring::aead::Aad::from(aad), &mut out)
+        .map_err(|_| CryptoError::Aead)?;
+    let len = plaintext.len();
+    out.truncate(len);
+    Ok(out)
 }
 
 /// Encrypt `buffer` in place with ChaCha20-Poly1305 and return the detached
@@ -208,14 +212,31 @@ pub fn aead_encrypt_in_place(
     buffer: &mut [u8],
     aad: &[u8],
 ) -> Result<[u8; 16], CryptoError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ring_key(key)?;
     let nonce = nonce12(counter);
+    let nonce = ring::aead::Nonce::assume_unique_for_key(nonce);
     let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce), aad, buffer)
+        .seal_in_place_separate_tag(nonce, ring::aead::Aad::from(aad), buffer)
         .map_err(|_| CryptoError::Aead)?;
     let mut out = [0u8; 16];
-    out.copy_from_slice(tag.as_slice());
+    out.copy_from_slice(tag.as_ref());
     Ok(out)
+}
+
+/// Decrypt a contiguous ciphertext+tag buffer in place without allocating.
+pub fn aead_decrypt_in_place_combined(
+    key: &Key32,
+    counter: u64,
+    buffer: &mut [u8],
+    aad: &[u8],
+) -> Result<usize, CryptoError> {
+    let cipher = ring_key(key)?;
+    let nonce = nonce12(counter);
+    let nonce = ring::aead::Nonce::assume_unique_for_key(nonce);
+    let plaintext = cipher
+        .open_in_place(nonce, ring::aead::Aad::from(aad), buffer)
+        .map_err(|_| CryptoError::Aead)?;
+    Ok(plaintext.len())
 }
 
 /// Decrypt `buffer` in place with a detached 16-byte tag without allocating.
@@ -226,11 +247,15 @@ pub fn aead_decrypt_in_place(
     tag: &[u8; 16],
     aad: &[u8],
 ) -> Result<(), CryptoError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce = nonce12(counter);
-    cipher
-        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, buffer, Tag::from_slice(tag))
-        .map_err(|_| CryptoError::Aead)
+    let mut combined = Vec::with_capacity(buffer.len() + 16);
+    combined.extend_from_slice(buffer);
+    combined.extend_from_slice(tag);
+    let len = aead_decrypt_in_place_combined(key, counter, &mut combined, aad)?;
+    if len != buffer.len() {
+        return Err(CryptoError::Aead);
+    }
+    buffer.copy_from_slice(&combined[..len]);
+    Ok(())
 }
 
 /// Encrypt with XChaCha20-Poly1305 AEAD.

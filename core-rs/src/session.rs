@@ -1,7 +1,7 @@
 //! Transport data sessions, replay window and padding.
 
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
-use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place, Key32};
+use crate::crypto::{aead_decrypt_in_place_combined, aead_encrypt_in_place, Key32};
 use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
@@ -301,16 +301,8 @@ impl Session {
             return Err(TransportError::InvalidPacket);
         }
         let tag_start = packet.len() - 16;
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&packet[tag_start..]);
-        aead_decrypt_in_place(
-            &self.recv_key,
-            counter,
-            &mut packet[16..tag_start],
-            &tag,
-            &[],
-        )
-        .map_err(|_| TransportError::Decrypt)?;
+        aead_decrypt_in_place_combined(&self.recv_key, counter, &mut packet[16..], &[])
+            .map_err(|_| TransportError::Decrypt)?;
         // Anti-replay is enforced only after successful authentication.
         if !self.replay.would_accept(counter) {
             return Err(TransportError::Replay);

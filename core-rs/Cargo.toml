@@ -17,6 +17,7 @@ subtle.workspace = true
 x25519-dalek.workspace = true
 chacha20poly1305.workspace = true
 zeroize.workspace = true
+ring.workspace = true
 netlink-packet-core.workspace = true
 netlink-packet-route.workspace = true
 netlink-sys.workspace = true

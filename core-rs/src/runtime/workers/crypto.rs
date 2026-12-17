@@ -151,18 +151,14 @@ impl CryptoPool {
         let chunk_size = total.div_ceil(workers);
         let mut iter = jobs.into_iter();
         let mut slots: Vec<Option<Vec<CryptoResult>>> = Vec::with_capacity(workers);
-        let mut pending_chunks: Vec<(usize, Vec<CryptoJob>)> = Vec::new();
+        let (tx_global, rx_global) = mpsc::channel::<(usize, Vec<CryptoResult>)>();
+        let mut async_chunks = 0usize;
         for index in 0..workers {
             let chunk: Vec<CryptoJob> = iter.by_ref().take(chunk_size).collect();
             if chunk.is_empty() {
                 break;
             }
             slots.push(None);
-            pending_chunks.push((index, chunk));
-        }
-        let (tx_global, rx_global) = mpsc::channel::<(usize, Vec<CryptoResult>)>();
-        let mut async_chunks = 0usize;
-        for (index, chunk) in pending_chunks {
             let reply = tx_global.clone();
             let work = CryptoWork {
                 index,
@@ -173,8 +169,10 @@ impl CryptoPool {
                 Ok(()) => async_chunks += 1,
                 Err(err) => {
                     let work = err.0;
-                    let results: Vec<CryptoResult> =
-                        work.jobs.into_iter().map(execute_job).collect();
+                    let mut results = Vec::with_capacity(work.jobs.len());
+                    for job in work.jobs {
+                        results.push(execute_job(job));
+                    }
                     if let Some(slot) = slots.get_mut(index) {
                         *slot = Some(results);
                     }
@@ -211,7 +209,10 @@ fn crypto_worker(rx: Receiver<CryptoWork>, stop: Arc<AtomicBool>) {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let results: Vec<CryptoResult> = work.jobs.into_iter().map(execute_job).collect();
+        let mut results = Vec::with_capacity(work.jobs.len());
+        for job in work.jobs {
+            results.push(execute_job(job));
+        }
         let _ = work.reply.send((work.index, results));
     }
 }

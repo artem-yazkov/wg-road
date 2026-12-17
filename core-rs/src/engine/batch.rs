@@ -6,7 +6,7 @@ use crate::constants::{
     KEEPALIVE_TIMEOUT_MS, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS, REKEY_AFTER_MESSAGES,
     REKEY_AFTER_TIME_MS, REKEY_TIMEOUT_MS,
 };
-use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place};
+use crate::crypto::{aead_decrypt_in_place_combined, aead_encrypt_in_place};
 use crate::messages::MSG_TRANSPORT_DATA;
 use crate::session::strip_padding_len;
 use std::net::SocketAddr;
@@ -40,18 +40,9 @@ impl IncomingPrep {
         if packet.len() < 32 {
             return Err(TransportError::InvalidPacket);
         }
-        let tag_start = packet.len() - 16;
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&packet[tag_start..]);
-        aead_decrypt_in_place(
-            &self.key,
-            self.counter,
-            &mut packet[16..tag_start],
-            &tag,
-            &[],
-        )
-        .map_err(|_| TransportError::Decrypt)?;
-        let packet_len = strip_padding_len(&packet[16..tag_start]);
+        aead_decrypt_in_place_combined(&self.key, self.counter, &mut packet[16..], &[])
+            .map_err(|_| TransportError::Decrypt)?;
+        let packet_len = strip_padding_len(&packet[16..packet.len() - 16]);
         // Keep the 16-byte WireGuard header prefix in front of the plaintext
         // and let the runtime write from an offset instead of memmoving the
         // packet to the start of the allocation.

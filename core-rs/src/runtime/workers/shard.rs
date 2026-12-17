@@ -484,11 +484,11 @@ pub(super) fn shard_worker(
                 Err(mpsc::TryRecvError::Empty) => {
                     // Accumulate a larger crypto batch when traffic is light:
                     // short coalescing window, bounded by pending packet count.
-                    if pending_rx.len() + pending_tx.len() < 64
+                    if pending_rx.len() + pending_tx.len() < 128
                         && drained < SHARD_DRAIN_BATCH
                         && !shutdown
                     {
-                        match rx.recv_timeout(Duration::from_micros(200)) {
+                        match rx.recv_timeout(Duration::from_micros(400)) {
                             Ok(task) => Some(task),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
