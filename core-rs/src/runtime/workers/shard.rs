@@ -1,17 +1,19 @@
 //! Shard worker loop, handshake preprocessing worker and shard task dispatch.
 
 use super::super::handshake::HandshakeQueue;
-use super::super::io::{write_tun, SendBatchScratch};
+use super::super::io::SendBatchScratch;
 use super::super::uapi::{DynamicState, PeerMetricsStore, ShardTask, UapiPeerMetrics};
 use super::super::SharedIdentity;
+use super::crypto::{CryptoJob, CryptoPool, CryptoResult};
 use super::spawn_guarded;
+use super::writer::TunWriterPool;
 use crate::engine::{ip_source, Action, Engine, PeerConfig, Stats};
 use crate::handshake::process_initiation;
 use crate::tcp::{AnalyticsShard, TcpPacket, TrafficStats};
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,15 +28,166 @@ enum AnalyticsEvent {
     Reassemble { peer: usize, packet: Vec<u8> },
 }
 
+type SendMeta = Option<(usize, usize, usize, Option<TcpPacket>)>;
+
+const UDP_SEND_FLUSH_BATCH: usize = 128;
+
+#[allow(clippy::too_many_arguments)]
+fn flush_udp_batch(
+    udp_batch: &mut Vec<(SocketAddr, Vec<u8>)>,
+    send_meta: &mut Vec<SendMeta>,
+    send_scratch: &mut SendBatchScratch,
+    shared: &WorkerShared,
+    peer_traffic: &mut HashMap<usize, TrafficStats>,
+    analytics_events: &mut Vec<AnalyticsEvent>,
+    tx_pool: &mut Vec<Vec<u8>>,
+) {
+    if udp_batch.is_empty() {
+        return;
+    }
+    let sent = {
+        let sock = match shared.udp.read() {
+            Ok(sock) => sock,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        send_scratch.send_batch(sock.as_raw_fd(), udp_batch)
+    };
+    let dropped = udp_batch.len().saturating_sub(sent);
+    if dropped > 0 {
+        shared
+            .queue_drops
+            .fetch_add(dropped as u64, Ordering::Relaxed);
+    }
+    for (local_peer, global_peer, plaintext_len, tcp) in send_meta.drain(..).take(sent).flatten() {
+        let traffic = peer_traffic.entry(local_peer).or_default();
+        traffic.tx_packets += 1;
+        traffic.tx_bytes += plaintext_len as u64;
+        if let Some(tcp) = tcp {
+            analytics_events.push(AnalyticsEvent::Parsed {
+                peer: global_peer,
+                tcp,
+            });
+        }
+    }
+    for (_, mut data) in udp_batch.drain(..) {
+        data.clear();
+        if tx_pool.len() < 256 {
+            tx_pool.push(data);
+        }
+    }
+    send_meta.clear();
+}
+
 pub(super) struct WorkerShared {
     pub(super) udp: Arc<RwLock<Arc<UdpSocket>>>,
-    pub(super) tun_fd: RawFd,
+    pub(super) tun_writers: Arc<TunWriterPool>,
+    pub(super) crypto: Arc<CryptoPool>,
     pub(super) analytics: Arc<Mutex<AnalyticsShard>>,
     pub(super) stats_slots: Arc<Mutex<Vec<Stats>>>,
     pub(super) peer_metrics: Arc<PeerMetricsStore>,
     pub(super) queue_drops: Arc<AtomicU64>,
     pub(super) engine_drops: Arc<AtomicU64>,
     pub(super) state: Arc<RwLock<DynamicState>>,
+}
+
+fn process_udp_batch(
+    engine: &mut Engine,
+    items: Vec<(SocketAddr, Vec<u8>)>,
+    start: Instant,
+    crypto: &CryptoPool,
+    actions: &mut Vec<Action>,
+) {
+    let now_ms = start.elapsed().as_millis() as u64;
+    let all_transport = items.iter().all(|(_, data)| data.first() == Some(&4u8));
+    if !all_transport {
+        for (src, data) in items {
+            let now = start.elapsed().as_millis() as u64;
+            let _ = engine.handle_datagram_owned(now, src, data, actions);
+        }
+        return;
+    }
+    let mut jobs = Vec::with_capacity(items.len());
+    for (src, data) in items {
+        if let Ok(prep) = engine.prepare_incoming(src, &data) {
+            jobs.push(CryptoJob::Decrypt {
+                prep,
+                packet: data,
+                now_ms,
+            });
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let results = crypto.run_batch(jobs);
+    for result in results {
+        if let CryptoResult::Decrypt {
+            prep,
+            mut packet,
+            result,
+        } = result
+        {
+            let _ = engine.finish_incoming(prep, now_ms, result, &mut packet, actions);
+        }
+    }
+}
+
+fn process_tun_batch(
+    engine: &mut Engine,
+    packets: Vec<Vec<u8>>,
+    start: Instant,
+    crypto: &CryptoPool,
+    actions: &mut Vec<Action>,
+    tx_pool: &mut Vec<Vec<u8>>,
+) {
+    let now_ms = start.elapsed().as_millis() as u64;
+    let mut jobs = Vec::with_capacity(packets.len());
+    for packet in packets {
+        let mut buf = tx_pool.pop().unwrap_or_default();
+        match engine.prepare_outgoing(now_ms, &packet, &mut buf, actions) {
+            Ok(Some(prep)) => jobs.push(CryptoJob::Encrypt { prep, packet: buf }),
+            Ok(None) | Err(_) => {
+                buf.clear();
+                if tx_pool.len() < 256 {
+                    tx_pool.push(buf);
+                }
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let results = crypto.run_batch(jobs);
+    for result in results {
+        if let CryptoResult::Encrypt {
+            prep,
+            packet,
+            result,
+        } = result
+        {
+            let _ = engine.finish_outgoing(prep, now_ms, packet, result, actions);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_batches(
+    engine: &mut Engine,
+    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
+    pending_tx: &mut Vec<Vec<u8>>,
+    start: Instant,
+    crypto: &CryptoPool,
+    actions: &mut Vec<Action>,
+    tx_pool: &mut Vec<Vec<u8>>,
+) {
+    if !pending_rx.is_empty() {
+        let items = std::mem::take(pending_rx);
+        process_udp_batch(engine, items, start, crypto, actions);
+    }
+    if !pending_tx.is_empty() {
+        let packets = std::mem::take(pending_tx);
+        process_tun_batch(engine, packets, start, crypto, actions, tx_pool);
+    }
 }
 
 pub(super) fn shard_worker(
@@ -58,11 +211,20 @@ pub(super) fn shard_worker(
     let mut prev_dropped = 0u64;
     let mut published_dropped = 0u64;
     let mut actions: Vec<Action> = Vec::new();
-    type SendMeta = Option<(usize, usize, usize, Option<TcpPacket>)>;
     let mut udp_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     let mut send_meta: Vec<SendMeta> = Vec::new();
     let mut analytics_events: Vec<AnalyticsEvent> = Vec::new();
     let mut send_scratch = SendBatchScratch::default();
+    let mut tx_pool: Vec<Vec<u8>> = Vec::new();
+    let mut pending_rx: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+    let mut pending_tx: Vec<Vec<u8>> = Vec::new();
+    let mut tun_out_batches: Vec<Vec<Vec<u8>>> = (0..shared.tun_writers.writer_count())
+        .map(|_| Vec::new())
+        .collect();
+    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
+        .map(|v| v != "1")
+        .unwrap_or(true);
+    engine.set_tcp_analytics(tcp_analytics);
     let mut peer_traffic: HashMap<usize, TrafficStats> = HashMap::new();
     let mut last_stats_pub = 0u64;
     let publish_stats = |engine: &Engine, slot: usize| {
@@ -91,12 +253,33 @@ pub(super) fn shard_worker(
         let mut drained = 0usize;
         while let Some(task) = next {
             let now_ms = start.elapsed().as_millis() as u64;
+            if matches!(
+                task,
+                ShardTask::PreparedInit { .. }
+                    | ShardTask::Barrier { .. }
+                    | ShardTask::SetPrivateKey { .. }
+                    | ShardTask::AddPeer { .. }
+                    | ShardTask::UpdatePeer { .. }
+                    | ShardTask::RemovePeer { .. }
+                    | ShardTask::Shutdown
+            ) && (!pending_rx.is_empty() || !pending_tx.is_empty())
+            {
+                flush_pending_batches(
+                    &mut engine,
+                    &mut pending_rx,
+                    &mut pending_tx,
+                    start,
+                    &shared.crypto,
+                    &mut actions,
+                    &mut tx_pool,
+                );
+            }
             match task {
                 ShardTask::Shutdown => {
                     shutdown = true;
                 }
-                ShardTask::Udp { src, data } => {
-                    let _ = engine.handle_datagram_owned(now_ms, src, data, &mut actions);
+                ShardTask::UdpBatch { items } => {
+                    pending_rx.extend(items);
                 }
                 ShardTask::PreparedInit { src, data, rstate } => {
                     let _ =
@@ -109,7 +292,10 @@ pub(super) fn shard_worker(
                     engine.set_private_key(key, now_ms);
                 }
                 ShardTask::Tun { packet } => {
-                    let _ = engine.send_ip_packet(now_ms, &packet, &mut actions);
+                    pending_tx.push(packet);
+                }
+                ShardTask::TunBatch { packets } => {
+                    pending_tx.extend(packets);
                 }
                 ShardTask::AddPeer { global_id, peer } => {
                     let res = engine.add_peer(PeerConfig {
@@ -161,7 +347,25 @@ pub(super) fn shard_worker(
             }
             next = match rx.try_recv() {
                 Ok(task) => Some(task),
-                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Accumulate a larger crypto batch when traffic is light:
+                    // short coalescing window, bounded by pending packet count.
+                    if pending_rx.len() + pending_tx.len() < 32
+                        && drained < SHARD_DRAIN_BATCH
+                        && !shutdown
+                    {
+                        match rx.recv_timeout(Duration::from_micros(150)) {
+                            Ok(task) => Some(task),
+                            Err(mpsc::RecvTimeoutError::Timeout) => None,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                shutdown = true;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     shutdown = true;
                     None
@@ -169,6 +373,15 @@ pub(super) fn shard_worker(
             };
         }
 
+        flush_pending_batches(
+            &mut engine,
+            &mut pending_rx,
+            &mut pending_tx,
+            start,
+            &shared.crypto,
+            &mut actions,
+            &mut tx_pool,
+        );
         let now_ms = start.elapsed().as_millis() as u64;
         if !shutdown {
             engine.tick(now_ms, &mut actions);
@@ -195,6 +408,17 @@ pub(super) fn shard_worker(
                     };
                     udp_batch.push((dest, data));
                     send_meta.push(meta);
+                    if udp_batch.len() >= UDP_SEND_FLUSH_BATCH {
+                        flush_udp_batch(
+                            &mut udp_batch,
+                            &mut send_meta,
+                            &mut send_scratch,
+                            &shared,
+                            &mut peer_traffic,
+                            &mut analytics_events,
+                            &mut tx_pool,
+                        );
+                    }
                 }
                 Action::DeliverPacket { peer, packet } => {
                     let global_peer = local_to_global
@@ -218,60 +442,63 @@ pub(super) fn shard_worker(
                             continue;
                         }
                     }
-                    match write_tun(shared.tun_fd, &packet) {
-                        Ok(true) => {
-                            if let Some(global_peer) = global_peer {
-                                let traffic = peer_traffic.entry(peer).or_default();
-                                traffic.rx_packets += 1;
-                                traffic.rx_bytes += packet.len() as u64;
-                                if let Some(tcp) = crate::tcp::parse_tcp(&packet) {
-                                    analytics_events.push(AnalyticsEvent::Parsed {
-                                        peer: global_peer,
-                                        tcp,
-                                    });
-                                } else if crate::tcp::is_fragmented_ipv6(&packet) {
-                                    analytics_events.push(AnalyticsEvent::Reassemble {
-                                        peer: global_peer,
-                                        packet,
-                                    });
-                                }
-                            }
-                        }
-                        Ok(false) | Err(_) => {
-                            shared.queue_drops.fetch_add(1, Ordering::Relaxed);
+                    let parsed_tcp = if tcp_analytics && global_peer.is_some() {
+                        crate::tcp::parse_tcp(&packet)
+                    } else {
+                        None
+                    };
+                    let fragmented = tcp_analytics
+                        && global_peer.is_some()
+                        && parsed_tcp.is_none()
+                        && crate::tcp::is_fragmented_ipv6(&packet);
+                    let reassemble_packet = if fragmented {
+                        Some(packet.clone())
+                    } else {
+                        None
+                    };
+                    let packet_len = packet.len() as u64;
+                    let writer_idx = shared.tun_writers.writer_index(&packet);
+                    if let Some(batch) = tun_out_batches.get_mut(writer_idx) {
+                        batch.push(packet);
+                    } else {
+                        shared.queue_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(global_peer) = global_peer {
+                        let traffic = peer_traffic.entry(peer).or_default();
+                        traffic.rx_packets += 1;
+                        traffic.rx_bytes += packet_len;
+                        if let Some(tcp) = parsed_tcp {
+                            analytics_events.push(AnalyticsEvent::Parsed {
+                                peer: global_peer,
+                                tcp,
+                            });
+                        } else if let Some(packet) = reassemble_packet {
+                            analytics_events.push(AnalyticsEvent::Reassemble {
+                                peer: global_peer,
+                                packet,
+                            });
                         }
                     }
                 }
             }
         }
-        if !udp_batch.is_empty() {
-            let sent = {
-                let sock = match shared.udp.read() {
-                    Ok(sock) => sock,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                send_scratch.send_batch(sock.as_raw_fd(), &udp_batch)
-            };
-            let dropped = udp_batch.len().saturating_sub(sent);
-            if dropped > 0 {
+        for (idx, batch) in tun_out_batches.iter_mut().enumerate() {
+            if !batch.is_empty() {
+                let packets = std::mem::take(batch);
                 shared
-                    .queue_drops
-                    .fetch_add(dropped as u64, Ordering::Relaxed);
-            }
-            for (local_peer, global_peer, plaintext_len, tcp) in
-                send_meta.drain(..).take(sent).flatten()
-            {
-                let traffic = peer_traffic.entry(local_peer).or_default();
-                traffic.tx_packets += 1;
-                traffic.tx_bytes += plaintext_len as u64;
-                if let Some(tcp) = tcp {
-                    analytics_events.push(AnalyticsEvent::Parsed {
-                        peer: global_peer,
-                        tcp,
-                    });
-                }
+                    .tun_writers
+                    .try_send_batch(idx, packets, &shared.queue_drops);
             }
         }
+        flush_udp_batch(
+            &mut udp_batch,
+            &mut send_meta,
+            &mut send_scratch,
+            &shared,
+            &mut peer_traffic,
+            &mut analytics_events,
+            &mut tx_pool,
+        );
         if !analytics_events.is_empty() {
             if let Ok(mut a) = shared.analytics.lock() {
                 for event in &analytics_events {

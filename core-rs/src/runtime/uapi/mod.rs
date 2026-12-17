@@ -873,9 +873,8 @@ pub(super) fn spawn_uapi(
 }
 
 pub(super) enum ShardTask {
-    Udp {
-        src: SocketAddr,
-        data: Vec<u8>,
+    UdpBatch {
+        items: Vec<(SocketAddr, Vec<u8>)>,
     },
     PreparedInit {
         src: SocketAddr,
@@ -884,6 +883,9 @@ pub(super) enum ShardTask {
     },
     Tun {
         packet: Vec<u8>,
+    },
+    TunBatch {
+        packets: Vec<Vec<u8>>,
     },
     AddPeer {
         global_id: usize,

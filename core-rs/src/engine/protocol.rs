@@ -134,6 +134,7 @@ impl Engine {
             out,
             &mut self.stats,
             &mut self.tcp_fragments,
+            self.tcp_analytics,
         );
         self.schedule_peer(peer_idx, now_ms);
     }
@@ -163,6 +164,7 @@ impl Engine {
                     out,
                     &mut self.stats,
                     &mut self.tcp_fragments,
+                    self.tcp_analytics,
                 )
             };
             match res {
@@ -454,6 +456,7 @@ impl Engine {
                 &mut self.stats,
                 &mut self.total_queued,
                 &mut self.tcp_fragments,
+                self.tcp_analytics,
             );
         }
         self.schedule_peer(peer_idx, now_ms);
@@ -606,6 +609,7 @@ impl Engine {
                 &mut self.stats,
                 &mut self.total_queued,
                 &mut self.tcp_fragments,
+                self.tcp_analytics,
             );
         }
         if is_initiator

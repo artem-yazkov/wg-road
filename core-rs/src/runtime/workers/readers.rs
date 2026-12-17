@@ -18,13 +18,31 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const UDP_RECV_BATCH_SIZE: usize = 8;
+const UDP_RECV_BATCH_SIZE: usize = 32;
+const TUN_READ_BATCH_SIZE: usize = 64;
 
-pub(super) fn dispatch_udp_to_shard(
+fn udp_shard_for(data: &[u8], workers: usize) -> Option<usize> {
+    let &msg_type = data.first()?;
+    match msg_type {
+        2 if data.len() >= 12 => {
+            let idx = u32::from_le_bytes(data[8..12].try_into().unwrap());
+            let shard = (idx >> 24) as usize;
+            (shard < workers).then_some(shard)
+        }
+        3 | 4 if data.len() >= 8 => {
+            let idx = u32::from_le_bytes(data[4..8].try_into().unwrap());
+            let shard = (idx >> 24) as usize;
+            (shard < workers).then_some(shard)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn dispatch_udp_buf(
     data: &[u8],
     src: SocketAddr,
     workers: usize,
-    shard_senders: &[SyncSender<ShardTask>],
+    batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
     queue_drops: &AtomicU64,
     frontend: &HandshakeFrontend,
     start: Instant,
@@ -32,40 +50,37 @@ pub(super) fn dispatch_udp_to_shard(
     let Some(&msg_type) = data.first() else {
         return;
     };
-    match msg_type {
-        1 => {
-            let now_ms = start.elapsed().as_millis() as u64;
-            frontend.handle_initiation(src, data, now_ms, queue_drops);
+    if msg_type == 1 {
+        let now_ms = start.elapsed().as_millis() as u64;
+        frontend.handle_initiation(src, data, now_ms, queue_drops);
+        return;
+    }
+    if let Some(shard) = udp_shard_for(data, workers) {
+        if shard < batches.len() {
+            batches[shard].push((src, data.to_vec()));
         }
-        2 if data.len() >= 12 => {
-            let idx = u32::from_le_bytes(data[8..12].try_into().unwrap());
-            let shard = (idx >> 24) as usize;
-            if shard < workers
-                && shard_senders[shard]
-                    .try_send(ShardTask::Udp {
-                        src,
-                        data: data.to_vec(),
-                    })
-                    .is_err()
-            {
-                queue_drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn flush_udp_batches(
+    batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
+    shard_senders: &[SyncSender<ShardTask>],
+    queue_drops: &AtomicU64,
+) {
+    for (shard, items) in batches.iter_mut().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let batch = std::mem::take(items);
+        let dropped = batch.len() as u64;
+        if let Some(tx) = shard_senders.get(shard) {
+            if tx.try_send(ShardTask::UdpBatch { items: batch }).is_err() {
+                queue_drops.fetch_add(dropped, Ordering::Relaxed);
             }
+        } else {
+            queue_drops.fetch_add(dropped, Ordering::Relaxed);
         }
-        3 | 4 if data.len() >= 8 => {
-            let idx = u32::from_le_bytes(data[4..8].try_into().unwrap());
-            let shard = (idx >> 24) as usize;
-            if shard < workers
-                && shard_senders[shard]
-                    .try_send(ShardTask::Udp {
-                        src,
-                        data: data.to_vec(),
-                    })
-                    .is_err()
-            {
-                queue_drops.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        _ => {}
+        *items = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
     }
 }
 
@@ -80,10 +95,14 @@ pub(super) fn udp_reader_loop(
 ) {
     let fd = udp.as_raw_fd();
     // Reuse large packet buffers across recvmmsg calls instead of allocating
-    // and zeroing ~4 MiB on every receive iteration.
+    // and zeroing them on every receive iteration.
     let mut recv_bufs: Vec<Vec<u8>> = (0..UDP_RECV_BATCH_SIZE).map(|_| vec![0u8; 65535]).collect();
     let mut recv_scratch = RecvBatchScratch::new(UDP_RECV_BATCH_SIZE);
-    let mut recv_out: Vec<(SocketAddr, usize, usize)> = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
+    let mut recv_out: Vec<(SocketAddr, usize, usize, usize)> =
+        Vec::with_capacity(UDP_RECV_BATCH_SIZE);
+    let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers)
+        .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
+        .collect();
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
             fd,
@@ -98,22 +117,22 @@ pub(super) fn udp_reader_loop(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            recv_batch_into(&mut recv_scratch, &udp, &mut recv_bufs, &mut recv_out);
-            let got = recv_out.len();
+            let got = recv_batch_into(&mut recv_scratch, &udp, &mut recv_bufs, &mut recv_out);
             if got == 0 {
                 break;
             }
-            for (src, buf_idx, len) in recv_out.drain(..) {
-                dispatch_udp_to_shard(
-                    &recv_bufs[buf_idx][..len],
+            for (src, buf_idx, off, len) in recv_out.drain(..) {
+                dispatch_udp_buf(
+                    &recv_bufs[buf_idx][off..off + len],
                     src,
                     workers,
-                    &shard_senders,
+                    &mut shard_batches,
                     &queue_drops,
                     &frontend,
                     start,
                 );
             }
+            flush_udp_batches(&mut shard_batches, &shard_senders, &queue_drops);
             if got < UDP_RECV_BATCH_SIZE {
                 break;
             }
@@ -193,6 +212,9 @@ pub(super) fn tun_reader_loop(
     queue_drops: Arc<AtomicU64>,
 ) {
     let mut buf = vec![0u8; 65536];
+    let mut shard_batches: Vec<Vec<Vec<u8>>> = (0..workers)
+        .map(|_| Vec::with_capacity(TUN_READ_BATCH_SIZE))
+        .collect();
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
             fd: tun_fd,
@@ -215,32 +237,64 @@ pub(super) fn tun_reader_loop(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let n = unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            match n {
-                1.. => {
-                    dispatch_tun_packet(
-                        &buf[..n as usize],
-                        &shard_senders,
-                        &dynamic_state,
-                        workers,
-                        &queue_drops,
-                    );
-                }
-                0 => {
-                    stop.store(true, Ordering::SeqCst);
-                    break;
-                }
-                _ => {
-                    let err = io::Error::last_os_error();
-                    match err.kind() {
-                        io::ErrorKind::WouldBlock => break,
-                        io::ErrorKind::Interrupted => continue,
-                        _ => {
-                            stop.store(true, Ordering::SeqCst);
-                            break;
+            let mut read_any = false;
+            for _ in 0..TUN_READ_BATCH_SIZE {
+                let n =
+                    unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                match n {
+                    1.. => {
+                        read_any = true;
+                        let pkt = &buf[..n as usize];
+                        if let Some(dst) = ip_destination(pkt) {
+                            let global_peer = dynamic_state
+                                .read()
+                                .ok()
+                                .and_then(|st| st.route_table.lookup(dst));
+                            if let Some(global_peer) = global_peer {
+                                let shard = global_peer % workers;
+                                if let Some(items) = shard_batches.get_mut(shard) {
+                                    items.push(pkt.to_vec());
+                                }
+                            }
+                        }
+                    }
+                    0 => {
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    _ => {
+                        let err = io::Error::last_os_error();
+                        match err.kind() {
+                            io::ErrorKind::WouldBlock => break,
+                            io::ErrorKind::Interrupted => {
+                                read_any = true;
+                                continue;
+                            }
+                            _ => {
+                                stop.store(true, Ordering::SeqCst);
+                                break;
+                            }
                         }
                     }
                 }
+            }
+            for (shard, packets) in shard_batches.iter_mut().enumerate() {
+                if packets.is_empty() {
+                    continue;
+                }
+                let batch = std::mem::take(packets);
+                let dropped = batch.len() as u64;
+                if let Some(tx) = shard_senders.get(shard) {
+                    if tx.try_send(ShardTask::TunBatch { packets: batch }).is_err() {
+                        queue_drops.fetch_add(dropped, Ordering::Relaxed);
+                    }
+                } else {
+                    queue_drops.fetch_add(dropped, Ordering::Relaxed);
+                }
+                *packets = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+            }
+            if !read_any {
+                break;
             }
         }
     }

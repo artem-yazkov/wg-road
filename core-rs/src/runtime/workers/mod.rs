@@ -1,18 +1,22 @@
 //! Runtime workers: shards, handshake pool, gate, reader threads and event loop.
 
 mod control;
+mod crypto;
 mod readers;
 mod shard;
 #[cfg(test)]
 mod tests;
+mod writer;
 
 use control::{
     apply_fwmark_to_sockets, bind_udp_set, send_task_with_deadline, sync_shard_barriers,
 };
+use crypto::CryptoPool;
 use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
 use shard::{shard_worker, spawn_handshake_worker, WorkerShared};
+use writer::TunWriterPool;
 
 use super::handshake::{HandshakeGate, HandshakeQueue};
 use super::io::{bind_udp_reuseport, open_tun_extra_queue, open_tun_multi, TunDevice};
@@ -83,6 +87,8 @@ struct RuntimeThreads {
     udp_reader_handles: Vec<JoinHandle<()>>,
     udp_reader_stops: Vec<Arc<AtomicBool>>,
     tun_reader_handles: Vec<JoinHandle<()>>,
+    tun_writer_handles: Vec<JoinHandle<()>>,
+    crypto_handles: Vec<JoinHandle<()>>,
     uapi_handle: Option<JoinHandle<()>>,
     helper_handle: Option<JoinHandle<()>>,
     joined: bool,
@@ -100,6 +106,8 @@ impl RuntimeThreads {
             udp_reader_handles: Vec::new(),
             udp_reader_stops: Vec::new(),
             tun_reader_handles: Vec::new(),
+            tun_writer_handles: Vec::new(),
+            crypto_handles: Vec::new(),
             uapi_handle: None,
             helper_handle: None,
             joined: false,
@@ -139,6 +147,12 @@ impl RuntimeThreads {
         }
         self.shard_senders.clear();
         for h in self.shard_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.tun_writer_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.crypto_handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -336,12 +350,32 @@ fn event_loop(
         .first()
         .and_then(|s| s.local_addr().ok())
         .unwrap_or(config.listen);
-    let tun_fd = tuns[0].fd;
+    let tun_fds: Vec<std::os::fd::RawFd> = tuns.iter().map(|t| t.fd).collect();
     let send_udp_socket = Arc::new(RwLock::new(current_udps[0].clone()));
 
     let peer_metrics = Arc::new(PeerMetricsStore::new(workers));
     let uapi_stop = Arc::new(AtomicBool::new(false));
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
+    let (writer_pool, writer_handles) = TunWriterPool::spawn(
+        &tun_fds,
+        workers,
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+        queue_drops.clone(),
+    )
+    .map_err(|e| format!("spawn TUN writer pool: {e}"))?;
+    threads.tun_writer_handles = writer_handles;
+    let writer_pool = Arc::new(writer_pool);
+    let (crypto_pool, crypto_handles) = CryptoPool::spawn(
+        workers,
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+    )
+    .map_err(|e| format!("spawn crypto pool: {e}"))?;
+    threads.crypto_handles = crypto_handles;
+    let crypto_pool = Arc::new(crypto_pool);
 
     // Spawn shard workers.
     for shard in 0..workers {
@@ -367,7 +401,8 @@ fn event_loop(
         let (tx, rx) = mpsc::sync_channel(SHARD_TASK_QUEUE_CAPACITY);
         let shared = WorkerShared {
             udp: send_udp_socket.clone(),
-            tun_fd,
+            tun_writers: writer_pool.clone(),
+            crypto: crypto_pool.clone(),
             analytics: analytics_shards[shard].clone(),
             stats_slots: stats_shared.clone(),
             peer_metrics: peer_metrics.clone(),

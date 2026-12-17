@@ -123,6 +123,40 @@ it records the remaining gap against `wireguard-go`; the allocation/copy
 optimizations are in place and longer profiling on target hardware is the next
 step.
 
+## Data-path optimization pass (2026-12-17)
+
+Implemented:
+
+- UDP GSO send coalescing (`UDP_SEGMENT`, automatic fallback when unsupported)
+  and UDP GRO receive splitting (`UDP_GRO` cmsg), plus larger `recvmmsg` batches;
+- batched reader-to-shard packets (TUN read batches up to 64, UDP batches) and
+  short batching in the shard loop to form larger crypto batches;
+- parallel AEAD crypto worker pool: nonce allocation, replay and timer state stay
+  on the owning shard, while encrypt/decrypt runs on a shared worker pool across
+  CPUs (single-peer traffic is no longer serialized on one core);
+- parallel per-flow TUN writer pool across TUN multiqueue fds with batched
+  writer queues and reusable TX buffers (preserves per-flow packet ordering);
+- runtime switch `WG_DISABLE_TCP_ANALYTICS=1` to skip per-packet TCP flow
+  parsing when only traffic/handshake counters are needed.
+
+Measurements on the same host (`BENCH_DURATION=3 BENCH_STREAMS=4`, quick
+Criterion settings), with `wireguard-go` and `boringtun` built from `reference/`:
+
+| Implementation / pair | Gbps |
+|---|---:|
+| `wg-road` rust-rust | 1.850 (0.839 before) |
+| `wg-road` rust-kernel | 2.620 |
+| `wg-road` kernel-rust | 1.961 |
+| `wg-road` kernel-kernel | 1.734 |
+| `wireguard-go` | 5.255 |
+| `boringtun` | 0.750 |
+
+Longer 8-10 s runs of the same rust-rust matrix measured ~2.4-2.6 Gbps
+(steady state) versus ~1.1-1.3 Gbps before the pass. The remaining gap to
+`wireguard-go` is largely due to full TUN `IFF_VNET_HDR`/GSO/GRO offload and
+further batching; the optimizations above close roughly half of the original
+gap on this host.
+
 ## Performance budget / acceptance policy
 
 1. **Allocations:** `allocation_path` test must report 0 allocations per

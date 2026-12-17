@@ -1,4 +1,6 @@
 //! Protocol engine: peers, handshakes, sessions, queues and timers without any OS I/O.
+mod batch;
+pub(crate) use batch::{IncomingPrep, OutgoingPrep};
 mod cookie;
 mod peer;
 mod protocol;
@@ -63,6 +65,7 @@ pub struct Engine {
     last_ts: [u8; 12],
     stats: Stats,
     tcp_fragments: Ipv6FragmentReassembler,
+    tcp_analytics: bool,
 }
 
 fn next_timestamp(last: &mut [u8; 12]) -> [u8; 12] {
@@ -131,6 +134,7 @@ pub fn ip_destination(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_transport_packet(
     peer: &mut Peer,
     peer_idx: usize,
@@ -139,6 +143,7 @@ fn send_transport_packet(
     out: &mut Vec<Action>,
     stats: &mut Stats,
     fragments: &mut Ipv6FragmentReassembler,
+    tcp_analytics: bool,
 ) -> Result<(), TransportError> {
     let dest = peer.endpoint.ok_or(TransportError::InvalidPacket)?;
     let Some(session) = peer.current.as_mut() else {
@@ -155,7 +160,7 @@ fn send_transport_packet(
         peer.tx_packets += 1;
         peer.tx_bytes += plaintext.len() as u64;
     }
-    let tcp = if plaintext.is_empty() {
+    let tcp = if plaintext.is_empty() || !tcp_analytics {
         None
     } else {
         fragments.observe_packet(peer_idx, plaintext, now_ms)
@@ -170,6 +175,7 @@ fn send_transport_packet(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_peer_queue(
     peer: &mut Peer,
     peer_idx: usize,
@@ -178,11 +184,23 @@ fn flush_peer_queue(
     stats: &mut Stats,
     total_queued: &mut usize,
     fragments: &mut Ipv6FragmentReassembler,
+    tcp_analytics: bool,
 ) {
     let mut sent_any = false;
     while let Some(mut pkt) = peer.queue.pop_front() {
         *total_queued = total_queued.saturating_sub(1);
-        if send_transport_packet(peer, peer_idx, now_ms, &pkt, out, stats, fragments).is_ok() {
+        if send_transport_packet(
+            peer,
+            peer_idx,
+            now_ms,
+            &pkt,
+            out,
+            stats,
+            fragments,
+            tcp_analytics,
+        )
+        .is_ok()
+        {
             sent_any = true;
         } else {
             pkt.fill(0);
@@ -192,7 +210,16 @@ fn flush_peer_queue(
     }
     if !sent_any {
         // Key confirmation: initiator sends an empty transport packet if nothing else is queued.
-        let _ = send_transport_packet(peer, peer_idx, now_ms, &[], out, stats, fragments);
+        let _ = send_transport_packet(
+            peer,
+            peer_idx,
+            now_ms,
+            &[],
+            out,
+            stats,
+            fragments,
+            tcp_analytics,
+        );
     }
 }
 
@@ -226,6 +253,7 @@ impl Engine {
             last_ts: [0u8; 12],
             stats: Stats::default(),
             tcp_fragments: Ipv6FragmentReassembler::default(),
+            tcp_analytics: true,
         })
     }
 
@@ -256,6 +284,11 @@ impl Engine {
     /// Enable or disable automatic under-load detection.
     pub fn set_auto_under_load(&mut self, auto: bool) {
         self.auto_under_load = auto;
+    }
+
+    /// Enable or disable per-packet TCP analytics parsing on the data path.
+    pub fn set_tcp_analytics(&mut self, enabled: bool) {
+        self.tcp_analytics = enabled;
     }
 
     /// Replace the local static private key, flushing all sessions, handshakes,

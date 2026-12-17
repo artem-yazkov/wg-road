@@ -1,0 +1,372 @@
+//! Split out transport encryption/decryption from engine state updates so the
+//! runtime can execute the expensive AEAD work in parallel batches.
+
+use super::*;
+use crate::constants::{
+    KEEPALIVE_TIMEOUT_MS, REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS, REKEY_AFTER_MESSAGES,
+    REKEY_AFTER_TIME_MS, REKEY_TIMEOUT_MS,
+};
+use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place};
+use crate::messages::MSG_TRANSPORT_DATA;
+use crate::session::strip_padding_len;
+use std::net::SocketAddr;
+use zeroize::Zeroize;
+
+/// Pre-validated incoming transport packet awaiting parallel AEAD decrypt.
+pub(crate) struct IncomingPrep {
+    pub(crate) src: SocketAddr,
+    pub(crate) ridx: u32,
+    pub(crate) counter: u64,
+    pub(crate) key: Key32,
+    pub(crate) created_ms: u64,
+}
+
+impl Drop for IncomingPrep {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl IncomingPrep {
+    /// Authenticate and decrypt the packet payload in place, stripping the
+    /// WireGuard transport header and padding. Replay/session state updates
+    /// are performed later by `Engine::finish_incoming` on the shard thread.
+    pub(crate) fn decrypt(&self, now_ms: u64, packet: &mut Vec<u8>) -> Result<(), TransportError> {
+        if now_ms.saturating_sub(self.created_ms) >= REJECT_AFTER_TIME_MS {
+            return Err(TransportError::TooOld);
+        }
+        if self.counter >= REJECT_AFTER_MESSAGES {
+            return Err(TransportError::TooManyMessages);
+        }
+        if packet.len() < 32 {
+            return Err(TransportError::InvalidPacket);
+        }
+        let tag_start = packet.len() - 16;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&packet[tag_start..]);
+        aead_decrypt_in_place(
+            &self.key,
+            self.counter,
+            &mut packet[16..tag_start],
+            &tag,
+            &[],
+        )
+        .map_err(|_| TransportError::Decrypt)?;
+        let packet_len = strip_padding_len(&packet[16..tag_start]);
+        packet.copy_within(16..16 + packet_len, 0);
+        packet.truncate(packet_len);
+        Ok(())
+    }
+}
+
+/// Pre-validated outgoing packet with an assigned nonce and prepared buffer
+/// awaiting parallel AEAD encrypt.
+pub(crate) struct OutgoingPrep {
+    pub(crate) peer_idx: usize,
+    pub(crate) dest: SocketAddr,
+    pub(crate) counter: u64,
+    pub(crate) key: Key32,
+    pub(crate) plaintext_len: usize,
+    pub(crate) tcp: Option<crate::tcp::TcpPacket>,
+}
+
+impl Drop for OutgoingPrep {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl OutgoingPrep {
+    pub(crate) fn encrypt(&self, packet: &mut Vec<u8>) -> Result<(), TransportError> {
+        let padded_len = packet
+            .len()
+            .checked_sub(16)
+            .ok_or(TransportError::InvalidPacket)?;
+        let tag = aead_encrypt_in_place(
+            &self.key,
+            self.counter,
+            &mut packet[16..16 + padded_len],
+            &[],
+        )
+        .map_err(|_| TransportError::Decrypt)?;
+        packet.extend_from_slice(&tag);
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub(crate) fn prepare_incoming(
+        &self,
+        src: SocketAddr,
+        data: &[u8],
+    ) -> Result<IncomingPrep, EngineError> {
+        let msg = TransportData::parse(data).ok_or(EngineError::InvalidMessage)?;
+        let ridx = msg.receiver_index;
+        let sref = *self
+            .session_map
+            .get(&ridx)
+            .ok_or(EngineError::UnknownPeer)?;
+        let peer = &self.peers[sref.peer];
+        let session = match sref.slot {
+            SessionSlot::Current => peer.current.as_ref(),
+            SessionSlot::Previous => peer.previous.as_ref(),
+            SessionSlot::Next => peer.next.as_ref(),
+        }
+        .ok_or(EngineError::UnknownPeer)?;
+        Ok(IncomingPrep {
+            src,
+            ridx,
+            counter: msg.counter,
+            key: session.recv_key,
+            created_ms: session.created_ms,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_incoming(
+        &mut self,
+        prep: IncomingPrep,
+        now_ms: u64,
+        result: Result<(), TransportError>,
+        data: &mut Vec<u8>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), EngineError> {
+        if let Err(e) = result {
+            self.stats.dropped += 1;
+            return Err(EngineError::Transport(e));
+        }
+        let sref = *self
+            .session_map
+            .get(&prep.ridx)
+            .ok_or(EngineError::UnknownPeer)?;
+        let (peer_idx, slot) = (sref.peer, sref.slot);
+        let (is_initiator, age, promoted) = {
+            let peer = &mut self.peers[peer_idx];
+            let session = match slot {
+                SessionSlot::Current => peer.current.as_mut(),
+                SessionSlot::Previous => peer.previous.as_mut(),
+                SessionSlot::Next => peer.next.as_mut(),
+            }
+            .ok_or(EngineError::UnknownPeer)?;
+            if !session.replay.would_accept(prep.counter) {
+                self.stats.dropped += 1;
+                return Err(EngineError::Transport(TransportError::Replay));
+            }
+            session.replay.mark(prep.counter);
+            session.recv_packets += 1;
+            session.recv_bytes += data.len() as u64;
+            if slot == SessionSlot::Next {
+                session.confirmed = true;
+            }
+            (
+                session.is_initiator,
+                session.age_ms(now_ms),
+                slot == SessionSlot::Next,
+            )
+        };
+        if promoted {
+            let peer = &mut self.peers[peer_idx];
+            let new_session = peer.next.take().ok_or(EngineError::UnknownPeer)?;
+            if let Some(old_prev) = peer.previous.take() {
+                self.session_map.remove(&old_prev.local_index);
+            }
+            if let Some(old_cur) = peer.current.take() {
+                self.session_map.insert(
+                    old_cur.local_index,
+                    SessionRef {
+                        peer: peer_idx,
+                        slot: SessionSlot::Previous,
+                    },
+                );
+                peer.previous = Some(old_cur);
+            }
+            peer.current = Some(new_session);
+            self.session_map.insert(
+                prep.ridx,
+                SessionRef {
+                    peer: peer_idx,
+                    slot: SessionSlot::Current,
+                },
+            );
+            peer.last_handshake_completed_ms = Some(now_ms);
+            peer.handshakes += 1;
+            self.stats.handshakes += 1;
+        }
+        let source_allowed = if data.is_empty() {
+            true
+        } else {
+            ip_source(data)
+                .map(|src_ip| self.routes.lookup(src_ip) == Some(peer_idx))
+                .unwrap_or(false)
+        };
+        let deliver = {
+            let peer = &mut self.peers[peer_idx];
+            peer.endpoint = Some(prep.src);
+            peer.last_recv_ms = Some(now_ms);
+            if data.is_empty() {
+                None
+            } else if source_allowed {
+                Some(std::mem::take(data))
+            } else {
+                None
+            }
+        };
+        if deliver.is_none() && !data.is_empty() {
+            self.stats.dropped += 1;
+        }
+        if let Some(packet) = deliver {
+            self.stats.rx_packets += 1;
+            self.stats.rx_bytes += packet.len() as u64;
+            self.peers[peer_idx].rx_packets += 1;
+            self.peers[peer_idx].rx_bytes += packet.len() as u64;
+            out.push(Action::DeliverPacket {
+                peer: peer_idx,
+                packet,
+            });
+        }
+        if promoted {
+            let peer = &mut self.peers[peer_idx];
+            flush_peer_queue(
+                peer,
+                peer_idx,
+                now_ms,
+                out,
+                &mut self.stats,
+                &mut self.total_queued,
+                &mut self.tcp_fragments,
+                self.tcp_analytics,
+            );
+        }
+        if is_initiator
+            && age >= REKEY_AFTER_TIME_MS.saturating_sub(KEEPALIVE_TIMEOUT_MS + REKEY_TIMEOUT_MS)
+        {
+            self.trigger_handshake(peer_idx, now_ms, out, false);
+        }
+        self.schedule_peer(peer_idx, now_ms);
+        Ok(())
+    }
+
+    /// Prepare an outbound transport packet. Returns `None` when the packet
+    /// took the existing queueing/handshake path (actions were appended to
+    /// `out`). The expensive AEAD encryption is done later by a crypto worker.
+    pub(crate) fn prepare_outgoing(
+        &mut self,
+        now_ms: u64,
+        packet: &[u8],
+        buf: &mut Vec<u8>,
+        out: &mut Vec<Action>,
+    ) -> Result<Option<OutgoingPrep>, EngineError> {
+        let dst = ip_destination(packet).ok_or(EngineError::InvalidPacket)?;
+        let idx = self.routes.lookup(dst).ok_or(EngineError::NoRoute)?;
+        let has_session = self.peers[idx]
+            .current
+            .as_ref()
+            .map(|s| s.confirmed && !s.is_expired(now_ms))
+            .unwrap_or(false);
+        if !has_session {
+            self.send_ip_packet(now_ms, packet, out)?;
+            return Ok(None);
+        }
+        if packet.len() > 65535 - 32 {
+            return Err(EngineError::Transport(TransportError::TooLarge));
+        }
+        let pad_len = (16 - (packet.len() % 16)) % 16;
+        let padded_len = packet.len() + pad_len;
+        if padded_len + 16 + 16 > 65535 {
+            return Err(EngineError::Transport(TransportError::TooLarge));
+        }
+        let dest;
+        let counter;
+        let remote_index;
+        let key;
+        {
+            let peer = &mut self.peers[idx];
+            dest = peer
+                .endpoint
+                .ok_or(EngineError::Transport(TransportError::InvalidPacket))?;
+            let session = peer
+                .current
+                .as_mut()
+                .ok_or(EngineError::Transport(TransportError::InvalidPacket))?;
+            if session.send_counter >= REJECT_AFTER_MESSAGES {
+                return Err(EngineError::Transport(TransportError::TooManyMessages));
+            }
+            counter = session.send_counter;
+            remote_index = session.remote_index;
+            key = session.send_key;
+            session.send_counter = session.send_counter.saturating_add(1);
+            session.send_packets += 1;
+            session.send_bytes += packet.len() as u64;
+        }
+        buf.clear();
+        buf.reserve(16 + padded_len + 16);
+        buf.resize(16 + padded_len, 0);
+        buf[16..16 + packet.len()].copy_from_slice(packet);
+        buf[16 + packet.len()..16 + padded_len].fill(0);
+        buf[0] = MSG_TRANSPORT_DATA;
+        buf[1..4].fill(0);
+        buf[4..8].copy_from_slice(&remote_index.to_le_bytes());
+        buf[8..16].copy_from_slice(&counter.to_le_bytes());
+        let tcp = if packet.is_empty() || !self.tcp_analytics {
+            None
+        } else {
+            self.tcp_fragments.observe_packet(idx, packet, now_ms)
+        };
+        Ok(Some(OutgoingPrep {
+            peer_idx: idx,
+            dest,
+            counter,
+            key,
+            plaintext_len: packet.len(),
+            tcp,
+        }))
+    }
+
+    pub(crate) fn finish_outgoing(
+        &mut self,
+        prep: OutgoingPrep,
+        now_ms: u64,
+        packet: Vec<u8>,
+        result: Result<(), TransportError>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), EngineError> {
+        if let Err(e) = result {
+            return Err(EngineError::Transport(e));
+        }
+        let mut prep = prep;
+        let idx = prep.peer_idx;
+        let plaintext_len = prep.plaintext_len;
+        let tcp = prep.tcp.take();
+        {
+            let peer = &mut self.peers[idx];
+            peer.last_sent_ms = Some(now_ms);
+            if plaintext_len > 0 {
+                self.stats.tx_packets += 1;
+                self.stats.tx_bytes += plaintext_len as u64;
+                peer.tx_packets += 1;
+                peer.tx_bytes += plaintext_len as u64;
+            }
+        }
+        out.push(Action::SendDatagram {
+            peer: Some(idx),
+            dest: prep.dest,
+            data: packet,
+            plaintext_len,
+            tcp,
+        });
+        let needs_rekey = self.peers[idx]
+            .current
+            .as_ref()
+            .map(|s| {
+                s.is_initiator
+                    && (s.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
+                        || s.send_counter > REKEY_AFTER_MESSAGES)
+            })
+            .unwrap_or(false);
+        if needs_rekey {
+            self.trigger_handshake(idx, now_ms, out, false);
+        }
+        self.schedule_peer(idx, now_ms);
+        Ok(())
+    }
+}
