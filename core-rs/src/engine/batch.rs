@@ -10,21 +10,16 @@ use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place};
 use crate::messages::MSG_TRANSPORT_DATA;
 use crate::session::strip_padding_len;
 use std::net::SocketAddr;
-use zeroize::Zeroize;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Pre-validated incoming transport packet awaiting parallel AEAD decrypt.
 pub(crate) struct IncomingPrep {
     pub(crate) src: SocketAddr,
     pub(crate) ridx: u32,
     pub(crate) counter: u64,
-    pub(crate) key: Key32,
+    pub(crate) key: Arc<Zeroizing<Key32>>,
     pub(crate) created_ms: u64,
-}
-
-impl Drop for IncomingPrep {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
 }
 
 impl IncomingPrep {
@@ -78,15 +73,9 @@ pub(crate) struct OutgoingPrep {
     pub(crate) peer_idx: usize,
     pub(crate) dest: SocketAddr,
     pub(crate) counter: u64,
-    pub(crate) key: Key32,
+    pub(crate) key: Arc<Zeroizing<Key32>>,
     pub(crate) plaintext_len: usize,
     pub(crate) tcp: Option<crate::tcp::TcpPacket>,
-}
-
-impl Drop for OutgoingPrep {
-    fn drop(&mut self) {
-        self.key.zeroize();
-    }
 }
 
 impl OutgoingPrep {
@@ -130,7 +119,7 @@ impl Engine {
             src,
             ridx,
             counter: msg.counter,
-            key: session.recv_key,
+            key: session.recv_key_shared(),
             created_ms: session.created_ms,
         })
     }
@@ -307,7 +296,7 @@ impl Engine {
             }
             counter = session.send_counter;
             remote_index = session.remote_index;
-            key = session.send_key;
+            key = session.send_key_shared();
             session.send_counter = session.send_counter.saturating_add(1);
             session.send_packets += 1;
             session.send_bytes += packet.len() as u64;

@@ -324,7 +324,7 @@ fn event_loop(
         }
         let mut tuns = vec![open_tun_multi(&config.tun_name)?];
         for _ in 1..workers {
-            match open_tun_extra_queue(&config.tun_name, tuns[0].vnet_hdr) {
+            match open_tun_extra_queue(&config.tun_name, tuns[0].vnet_hdr, tuns[0].udp_gso) {
                 Ok(t) => tuns.push(t),
                 Err(_) => break,
             }
@@ -368,6 +368,7 @@ fn event_loop(
     let (writer_pool, writer_handles) = TunWriterPool::spawn(
         &tun_fds,
         tuns[0].vnet_hdr,
+        tuns[0].udp_gso,
         workers,
         stop.clone(),
         panicked.clone(),

@@ -127,56 +127,48 @@ step.
 
 Implemented:
 
-- full TUN `IFF_VNET_HDR` + `TUNSETOFFLOAD` (`CSUM|TSO4|TSO6`):
-  virtio GSO read splitting with per-segment IPv4/TCP checksum recalculation
-  and inbound TCP GRO coalescing on TUN writes (multi-segment checksum
-  offload); automatic fallback to plain TUN mode if the kernel rejects
-  `TUNSETOFFLOAD`;
-- UDP GSO send coalescing (`UDP_SEGMENT`, automatic fallback when unsupported)
-  and UDP GRO receive splitting (`UDP_GRO` cmsg), plus larger `recvmmsg` batches;
-- batched reader-to-shard packets (TUN read batches up to 64, UDP batches) and
-  shard-side batching/coalescing (64-packet window) that combines RX/TX crypto
-  work into one parallel pool batch;
-- parallel AEAD crypto worker pool: nonce allocation, replay and timer state stay
-  on the owning shard, while encrypt/decrypt runs on a shared worker pool across
-  CPUs;
+- full TUN `IFF_VNET_HDR` + `TUNSETOFFLOAD` (`CSUM|TSO4|TSO6|USO4|USO6`,
+  falling back to TCP offloads or plain TUN when rejected): virtio GSO read
+  splitting with per-segment checksum recalculation, inbound TCP and UDP GRO
+  coalescing on TUN writes with persistent GRO tables (reused across writer
+  batches);
+- UDP GSO send coalescing with zero-copy multi-iovec `sendmsg` (`UDP_SEGMENT`,
+  automatic fallback) and UDP GRO receive splitting (`UDP_GRO` cmsg);
+- batched reader-to-shard packets, larger batching windows, and asynchronous
+  shard crypto pipeline: preparation of the next batch is overlapped with
+  crypto of the previous batch (`CryptoBatch` handles, RX/TX jobs combined);
+- parallel AEAD crypto worker pool using shared key epochs (`Arc<Zeroizing<Key32>>`)
+  — no per-packet key copy/zeroization; nonce/replay/timer state stays on the
+  owning shard;
 - parallel per-flow TUN writer pool across TUN multiqueue fds with batched
-  writer queues and GRO coalescing (preserves per-flow packet ordering);
-- zero-copy decrypt offset path (WireGuard transport header remains as a prefix;
-  the runtime reads/writes the plaintext slice without `copy_within`), reusable
-  TX buffers and router-state read-lock caching per batch;
-- runtime switch `WG_DISABLE_TCP_ANALYTICS=1` to skip per-packet TCP flow
-  parsing when only traffic/handshake counters are needed;
-- structured `tun_offload` log event reporting `vnet_hdr` and queue count.
+  writer queues, zero-copy decrypt offset delivery (`(Vec, start, len)` without
+  `copy_within`) and reusable TX buffers;
+- router-state read-lock caching per batch and `WG_DISABLE_TCP_ANALYTICS=1`
+  to skip per-packet TCP flow tracking;
+- structured `tun_offload` log event (`vnet_hdr`, queue count) and UDP GSO/GRO
+  unit test verifying coalescing/splitting.
 
-Measurements on the same host (`BENCH_DURATION=3 BENCH_STREAMS=4`, quick
-Criterion settings), with `wireguard-go` and `boringtun` built from `reference/`:
-
-| Implementation / pair | Gbps |
-|---|---:|
-| `wg-road` rust-rust (gateway matrix) | 3.025 (0.839 before) |
-| `wg-road` rust-kernel | 2.940 |
-| `wg-road` kernel-rust | 2.329 |
-| `wg-road` kernel-kernel | 1.959 |
-| `wireguard-go` | 6.175 |
-| `boringtun` | 0.820 |
+Measurements on the same host (note: host load varied significantly; compare
+numbers from the same back-to-back run). Gateway matrix (`BENCH_DURATION=3
+BENCH_STREAMS=4`): `wg-road` rust-rust improved from ~0.84 to ~3.0 Gbps;
+`wireguard-go` reference ~5.3-6.2 Gbps; `boringtun` ~0.75-0.82 Gbps.
 
 Fair direct-bridge comparison (`bench-reference.sh`, same two-container
-topology, `BENCH_DURATION=5 BENCH_STREAMS=4`):
+topology, `BENCH_DURATION=5 BENCH_STREAMS=4`, back-to-back):
 
 | Implementation | Gbps |
 |---|---:|
-| `wg-road` (glibc build) | 4.112 |
-| `wireguard-go` | 6.334 |
-| `boringtun` | 0.806 |
+| `wg-road` (glibc build) | 3.214 |
+| `wireguard-go` | 5.406 |
+| `boringtun` | 0.770 |
+| `wg-road` (static musl build) | 1.880 |
 
-The remaining gap to `wireguard-go` in the same topology is ~1.5x (down from
-~7x), while `wg-road` is ~5x faster than `boringtun`. Note: the static musl
-binary measured ~2.3 Gbps in the direct test (musl allocator/threading path),
-so release/benchmark numbers should compare glibc builds or optimize the musl
-allocator path separately. UDP GSO/GRO activation was verified by the unit test
-`batch_udp_gso_gro_preserves_all_datagrams` (4 sent packets arrive as 1 GRO
-message and are split back to 4 correct datagrams).
+The direct gap to `wireguard-go` is ~1.7x in this run (earlier low-load runs
+measured ~4.1 vs ~6.2 Gbps, ~1.5x); `wg-road` remains ~4-5x faster than
+`boringtun`. TCP analytics disablement measured 2.64 -> 3.19 Gbps in a
+back-to-back gateway pair (~20% under load). The remaining gap is mainly
+shard-side orchestration/allocation overhead and the musl allocator path;
+static musl binaries are still noticeably slower than glibc builds.
 
 ## Performance budget / acceptance policy
 

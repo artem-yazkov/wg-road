@@ -2,8 +2,9 @@
 //! GRO coalescing when the TUN device supports virtio net headers.
 
 use super::super::io::{
-    ip_packet_checksum_valid, ipv4_header_checksum, tcp_pseudo_folded_sum, write_tun, VirtioNetHdr,
-    IPPROTO_TCP, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    ip_packet_checksum_valid, ipv4_header_checksum, transport_pseudo_folded_sum, write_tun,
+    VirtioNetHdr, IPPROTO_TCP, IPPROTO_UDP, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4,
+    VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4,
 };
 use super::spawn_guarded;
 use std::collections::HashMap;
@@ -39,9 +40,11 @@ pub(super) struct TunWriterPool {
 }
 
 impl TunWriterPool {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         tun_fds: &[RawFd],
         vnet_hdr: bool,
+        udp_gso: bool,
         workers: usize,
         stop: Arc<AtomicBool>,
         panicked: Arc<AtomicBool>,
@@ -67,7 +70,7 @@ impl TunWriterPool {
                 stop.clone(),
                 panicked.clone(),
                 ready.clone(),
-                move || tun_writer_loop(fd, vnet_hdr, rx, stop_w, drops_w),
+                move || tun_writer_loop(fd, vnet_hdr, udp_gso, rx, stop_w, drops_w),
             )?;
             senders.push(tx);
             handles.push(handle);
@@ -114,10 +117,13 @@ impl TunWriterPool {
 fn tun_writer_loop(
     fd: RawFd,
     vnet_hdr: bool,
+    udp_gso: bool,
     rx: Receiver<Vec<TunPacket>>,
     stop: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
 ) {
+    let mut tcp_groups: HashMap<FlowKey, TcpGroup> = HashMap::new();
+    let mut udp_groups: HashMap<UdpFlowKey, UdpGroup> = HashMap::new();
     loop {
         let packets = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(p) => p,
@@ -130,7 +136,14 @@ fn tun_writer_loop(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if vnet_hdr {
-            write_batch_gro(fd, packets, &queue_drops);
+            write_batch_gro(
+                fd,
+                packets,
+                udp_gso,
+                &mut tcp_groups,
+                &mut udp_groups,
+                &queue_drops,
+            );
         } else {
             for packet in packets {
                 write_one(fd, packet.as_slice(), 1, &queue_drops);
@@ -326,20 +339,226 @@ impl TcpGroup {
             self.buf[10 + 10..10 + 12].copy_from_slice(&csum.to_be_bytes());
         }
         let transport_len = (pkt_len - self.iph_len) as u16;
-        if let Some(psum) =
-            tcp_pseudo_folded_sum(&self.buf[10..], self.iph_len, self.is_v6, transport_len)
-        {
+        if let Some(psum) = transport_pseudo_folded_sum(
+            &self.buf[10..],
+            self.iph_len,
+            self.is_v6,
+            IPPROTO_TCP,
+            transport_len,
+        ) {
             let at = 10 + self.iph_len + 16;
             self.buf[at..at + 2].copy_from_slice(&psum.to_be_bytes());
         }
     }
 }
 
-fn write_batch_gro(fd: RawFd, packets: Vec<TunPacket>, queue_drops: &AtomicU64) {
-    let mut groups: HashMap<FlowKey, TcpGroup> = HashMap::new();
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct UdpFlowKey {
+    is_v6: bool,
+    src: [u8; 16],
+    dst: [u8; 16],
+    sport: u16,
+    dport: u16,
+}
+
+struct UdpMeta {
+    key: UdpFlowKey,
+    is_v6: bool,
+    iph_len: usize,
+    hdr_len: usize,
+    payload_len: usize,
+    candidate: bool,
+}
+
+fn parse_udp(packet: &[u8]) -> Option<UdpMeta> {
+    if packet.is_empty() {
+        return None;
+    }
+    let is_v6 = match packet[0] >> 4 {
+        4 => false,
+        6 => true,
+        _ => return None,
+    };
+    let iph_len;
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    if !is_v6 {
+        if packet.len() < 28 {
+            return None;
+        }
+        iph_len = ((packet[0] & 0x0f) as usize) * 4;
+        if iph_len < 20 || packet.len() < iph_len + 8 || packet[9] != IPPROTO_UDP {
+            return None;
+        }
+        let frag = u16::from_be_bytes([packet[6], packet[7]]);
+        if frag & 0x3fff != 0 {
+            return None;
+        }
+        src[..4].copy_from_slice(&packet[12..16]);
+        dst[..4].copy_from_slice(&packet[16..20]);
+    } else {
+        if packet.len() < 48 || packet[6] != IPPROTO_UDP {
+            return None;
+        }
+        iph_len = 40;
+        src.copy_from_slice(&packet[8..24]);
+        dst.copy_from_slice(&packet[24..40]);
+    }
+    let udp = &packet[iph_len..];
+    if udp.len() < 8 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let dport = u16::from_be_bytes([udp[2], udp[3]]);
+    let payload_len = packet.len() - iph_len - 8;
+    let udp_csum = u16::from_be_bytes([udp[6], udp[7]]);
+    let checksum_ok =
+        (!is_v6 && udp_csum == 0) || ip_packet_checksum_valid(packet, iph_len, IPPROTO_UDP, is_v6);
+    let candidate = payload_len > 0 && payload_len <= u16::MAX as usize && checksum_ok;
+    Some(UdpMeta {
+        key: UdpFlowKey {
+            is_v6,
+            src,
+            dst,
+            sport,
+            dport,
+        },
+        is_v6,
+        iph_len,
+        hdr_len: iph_len + 8,
+        payload_len,
+        candidate,
+    })
+}
+
+struct UdpGroup {
+    buf: Vec<u8>,
+    is_v6: bool,
+    iph_len: usize,
+    hdr_len: usize,
+    gso_size: u16,
+    num_merged: u32,
+    closed: bool,
+}
+
+impl UdpGroup {
+    fn finalize(&mut self) {
+        if self.num_merged == 0 {
+            self.buf[..10].fill(0);
+            return;
+        }
+        let pkt_len = self.buf.len() - 10;
+        let hdr = VirtioNetHdr {
+            flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+            gso_type: VIRTIO_NET_HDR_GSO_UDP_L4,
+            hdr_len: self.hdr_len as u16,
+            gso_size: self.gso_size,
+            csum_start: self.iph_len as u16,
+            csum_offset: 6,
+        };
+        hdr.encode(&mut self.buf[..10]);
+        if self.is_v6 {
+            let payload_len = (pkt_len - self.iph_len) as u16;
+            self.buf[10 + 4..10 + 6].copy_from_slice(&payload_len.to_be_bytes());
+        } else {
+            self.buf[10 + 2..10 + 4].copy_from_slice(&(pkt_len as u16).to_be_bytes());
+            self.buf[10 + 10] = 0;
+            self.buf[10 + 11] = 0;
+            let csum = ipv4_header_checksum(&self.buf[10..10 + self.iph_len]);
+            self.buf[10 + 10..10 + 12].copy_from_slice(&csum.to_be_bytes());
+        }
+        let udp_len = (pkt_len - self.iph_len) as u16;
+        self.buf[10 + self.iph_len + 4..10 + self.iph_len + 6]
+            .copy_from_slice(&udp_len.to_be_bytes());
+        if let Some(psum) = transport_pseudo_folded_sum(
+            &self.buf[10..],
+            self.iph_len,
+            self.is_v6,
+            IPPROTO_UDP,
+            udp_len,
+        ) {
+            let at = 10 + self.iph_len + 6;
+            self.buf[at..at + 2].copy_from_slice(&psum.to_be_bytes());
+        }
+    }
+}
+
+fn ip_headers_can_coalesce(old: &[u8], new: &[u8], iph_len: usize, is_v6: bool) -> bool {
+    if old.len() < iph_len || new.len() < iph_len {
+        return false;
+    }
+    if is_v6 {
+        old[0] == new[0] && old[1] >> 4 == new[1] >> 4 && old[7] == new[7]
+    } else {
+        old[1] == new[1] && old[6] >> 5 == new[6] >> 5 && old[8] == new[8]
+    }
+}
+
+fn write_batch_gro(
+    fd: RawFd,
+    packets: Vec<TunPacket>,
+    udp_gso: bool,
+    groups: &mut HashMap<FlowKey, TcpGroup>,
+    udp_groups: &mut HashMap<UdpFlowKey, UdpGroup>,
+    queue_drops: &AtomicU64,
+) {
     for packet in packets {
         let pkt = packet.as_slice();
         let Some(meta) = parse_tcp(pkt) else {
+            if udp_gso {
+                if let Some(umeta) = parse_udp(pkt) {
+                    if !umeta.candidate {
+                        if let Some(mut old) = udp_groups.remove(&umeta.key) {
+                            old.finalize();
+                            write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                        }
+                        let mut out = Vec::with_capacity(10 + pkt.len());
+                        out.resize(10, 0);
+                        out.extend_from_slice(pkt);
+                        write_one(fd, &out, 1, queue_drops);
+                        continue;
+                    }
+                    if let Some(group) = udp_groups.get_mut(&umeta.key) {
+                        let can_append = !group.closed
+                            && ip_headers_can_coalesce(
+                                &group.buf[10..],
+                                pkt,
+                                umeta.iph_len,
+                                umeta.is_v6,
+                            )
+                            && umeta.payload_len <= group.gso_size as usize
+                            && group.buf.len() + umeta.payload_len <= MAX_GRO_PACKET + 10;
+                        if can_append {
+                            group.buf.extend_from_slice(&pkt[umeta.hdr_len..]);
+                            group.num_merged += 1;
+                            if umeta.payload_len < group.gso_size as usize {
+                                group.closed = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(mut old) = udp_groups.remove(&umeta.key) {
+                        old.finalize();
+                        write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                    }
+                    let mut buf = Vec::with_capacity(10 + pkt.len());
+                    buf.resize(10, 0);
+                    buf.extend_from_slice(pkt);
+                    udp_groups.insert(
+                        umeta.key,
+                        UdpGroup {
+                            buf,
+                            is_v6: umeta.is_v6,
+                            iph_len: umeta.iph_len,
+                            hdr_len: umeta.hdr_len,
+                            gso_size: umeta.payload_len as u16,
+                            num_merged: 0,
+                            closed: false,
+                        },
+                    );
+                    continue;
+                }
+            }
             let mut out = Vec::with_capacity(10 + pkt.len());
             out.resize(10, 0);
             out.extend_from_slice(pkt);
@@ -399,7 +618,11 @@ fn write_batch_gro(fd: RawFd, packets: Vec<TunPacket>, queue_drops: &AtomicU64) 
         };
         groups.insert(meta.key, group);
     }
-    for mut group in groups.into_values() {
+    for mut group in groups.drain().map(|(_, g)| g) {
+        group.finalize();
+        write_one(fd, &group.buf, (group.num_merged + 1) as u64, queue_drops);
+    }
+    for mut group in udp_groups.drain().map(|(_, g)| g) {
         group.finalize();
         write_one(fd, &group.buf, (group.num_merged + 1) as u64, queue_drops);
     }

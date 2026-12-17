@@ -13,14 +13,17 @@ const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 const TUN_F_CSUM: libc::c_int = 0x01;
 const TUN_F_TSO4: libc::c_int = 0x02;
 const TUN_F_TSO6: libc::c_int = 0x04;
+const TUN_F_USO4: libc::c_int = 0x20;
+const TUN_F_USO6: libc::c_int = 0x40;
 
 pub(super) const VIRTIO_NET_HDR_LEN: usize = 10;
 pub(super) const TUN_OFFLOAD_FLAGS: libc::c_int = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
+const TUN_OFFLOAD_FLAGS_UDP: libc::c_int = TUN_OFFLOAD_FLAGS | TUN_F_USO4 | TUN_F_USO6;
 pub(super) const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
 pub(super) const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
 pub(super) const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
 pub(super) const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
-pub(super) const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 3;
+pub(super) const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 5;
 pub(super) const IPPROTO_TCP: u8 = 6;
 pub(super) const IPPROTO_UDP: u8 = 17;
 
@@ -49,6 +52,7 @@ struct IfReq {
 pub(super) struct TunDevice {
     pub(super) fd: RawFd,
     pub(super) vnet_hdr: bool,
+    pub(super) udp_gso: bool,
 }
 
 impl Drop for TunDevice {
@@ -68,16 +72,20 @@ pub(super) fn open_tun_multi(name: &str) -> Result<TunDevice, String> {
     // plain packet reads/writes.
     match open_tun_vnet(name) {
         Ok(dev) => Ok(dev),
-        Err(_) => open_tun_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE, false),
+        Err(_) => open_tun_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE, false, false),
     }
 }
 
-pub(super) fn open_tun_extra_queue(name: &str, vnet_hdr: bool) -> Result<TunDevice, String> {
+pub(super) fn open_tun_extra_queue(
+    name: &str,
+    vnet_hdr: bool,
+    udp_gso: bool,
+) -> Result<TunDevice, String> {
     let mut flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE;
     if vnet_hdr {
         flags |= IFF_VNET_HDR;
     }
-    open_tun_with_flags(name, flags, vnet_hdr)
+    open_tun_with_flags(name, flags, vnet_hdr, udp_gso)
 }
 
 fn open_tun_vnet(name: &str) -> Result<TunDevice, String> {
@@ -85,15 +93,30 @@ fn open_tun_vnet(name: &str) -> Result<TunDevice, String> {
         name,
         IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE | IFF_VNET_HDR,
         true,
+        false,
     )?;
     let rc = unsafe {
+        libc::ioctl(
+            dev.fd,
+            TUNSETOFFLOAD as _,
+            TUN_OFFLOAD_FLAGS_UDP as libc::c_ulong,
+        )
+    };
+    if rc >= 0 {
+        return Ok(TunDevice {
+            fd: dev.fd,
+            vnet_hdr: true,
+            udp_gso: true,
+        });
+    }
+    let tcp_rc = unsafe {
         libc::ioctl(
             dev.fd,
             TUNSETOFFLOAD as _,
             TUN_OFFLOAD_FLAGS as libc::c_ulong,
         )
     };
-    if rc < 0 {
+    if tcp_rc < 0 {
         let err = io::Error::last_os_error();
         drop(dev);
         return Err(format!("TUNSETOFFLOAD({name}): {err}"));
@@ -105,6 +128,7 @@ fn open_tun_with_flags(
     name: &str,
     flags: libc::c_short,
     vnet_hdr: bool,
+    udp_gso: bool,
 ) -> Result<TunDevice, String> {
     let cpath = std::ffi::CString::new("/dev/net/tun").unwrap();
     let fd = unsafe {
@@ -136,7 +160,11 @@ fn open_tun_with_flags(
         unsafe { libc::close(fd) };
         return Err(format!("TUNSETIFF({name}): {err}"));
     }
-    Ok(TunDevice { fd, vnet_hdr })
+    Ok(TunDevice {
+        fd,
+        vnet_hdr,
+        udp_gso,
+    })
 }
 
 pub(super) fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
@@ -178,10 +206,11 @@ pub(super) fn ipv4_header_checksum(header: &[u8]) -> u16 {
     checksum_invert(header, 0)
 }
 
-pub(super) fn tcp_pseudo_folded_sum(
+pub(super) fn transport_pseudo_folded_sum(
     packet: &[u8],
     iph_len: usize,
     is_v6: bool,
+    proto: u8,
     transport_len: u16,
 ) -> Option<u16> {
     let (addr_offset, addr_len) = if is_v6 {
@@ -194,7 +223,7 @@ pub(super) fn tcp_pseudo_folded_sum(
     }
     let src = &packet[addr_offset..addr_offset + addr_len];
     let dst = &packet[addr_offset + addr_len..addr_offset + addr_len * 2];
-    Some(fold16(pseudo_sum(IPPROTO_TCP, src, dst, transport_len)))
+    Some(fold16(pseudo_sum(proto, src, dst, transport_len)))
 }
 
 fn checksum_invert(data: &[u8], initial: u32) -> u16 {
@@ -704,9 +733,7 @@ pub(super) struct SendBatchScratch {
     iovs: Vec<libc::iovec>,
     msgs: Vec<libc::mmsghdr>,
     controls: Vec<CmsgControl>,
-    payload: Vec<u8>,
     group_counts: Vec<usize>,
-    group_offsets: Vec<usize>,
     group_starts: Vec<usize>,
     group_lens: Vec<usize>,
 }
@@ -782,9 +809,7 @@ impl SendBatchScratch {
         if total == 0 {
             return 0;
         }
-        self.payload.clear();
         self.group_counts.clear();
-        self.group_offsets.clear();
         self.group_starts.clear();
         self.group_lens.clear();
         let mut used_gso = false;
@@ -805,21 +830,16 @@ impl SendBatchScratch {
                     count += 1;
                 }
             }
-            let payload_off = self.payload.len();
             if count > 1 {
                 used_gso = true;
-                self.payload.reserve(count * len);
-                for k in 0..count {
-                    self.payload.extend_from_slice(&batch[i + k].1);
-                }
             }
             self.group_counts.push(count);
-            self.group_offsets.push(payload_off);
             self.group_starts.push(i);
             self.group_lens.push(len);
             i += count;
         }
         let groups = self.group_counts.len();
+        let total_iovs: usize = self.group_counts.iter().sum();
         self.addrs.clear();
         self.lens.clear();
         self.iovs.clear();
@@ -829,7 +849,7 @@ impl SendBatchScratch {
             .resize_with(groups, || unsafe { std::mem::zeroed() });
         self.lens.resize(groups, 0);
         self.iovs.resize(
-            groups,
+            total_iovs,
             libc::iovec {
                 iov_base: std::ptr::null_mut(),
                 iov_len: 0,
@@ -838,30 +858,35 @@ impl SendBatchScratch {
         self.msgs
             .resize_with(groups, || unsafe { std::mem::zeroed() });
         self.controls.resize_with(groups, CmsgControl::default);
+        let mut iov_cursor = 0usize;
+        let mut ctl_ok = Vec::with_capacity(groups);
         for g in 0..groups {
             let start = self.group_starts[g];
             let count = self.group_counts[g];
             let len = self.group_lens[g];
             self.lens[g] = sockaddr_to_libc(batch[start].0, &mut self.addrs[g]);
+            let iov_start = iov_cursor;
+            // Build one iovec per original packet: UDP_SEGMENT concatenates
+            // iovec payloads and segments by gso_size, so no contiguous copy
+            // of the packet bytes is needed here.
+            for k in 0..count {
+                let data = &batch[start + k].1;
+                self.iovs[iov_cursor] = libc::iovec {
+                    iov_base: data.as_ptr() as *mut libc::c_void,
+                    iov_len: data.len(),
+                };
+                iov_cursor += 1;
+            }
             let mut ctl_len = 0usize;
             if count > 1 {
-                self.iovs[g] = libc::iovec {
-                    iov_base: unsafe { self.payload.as_mut_ptr().add(self.group_offsets[g]) }
-                        as *mut libc::c_void,
-                    iov_len: count * len,
-                };
                 ctl_len = unsafe { write_gso_cmsg(&mut self.controls[g], len as u16) };
-            } else {
-                self.iovs[g] = libc::iovec {
-                    iov_base: batch[start].1.as_ptr() as *mut libc::c_void,
-                    iov_len: len,
-                };
             }
+            ctl_ok.push(ctl_len);
             let m = &mut self.msgs[g];
             m.msg_hdr.msg_name = &mut self.addrs[g] as *mut _ as *mut libc::c_void;
             m.msg_hdr.msg_namelen = self.lens[g];
-            m.msg_hdr.msg_iov = &mut self.iovs[g] as *mut libc::iovec;
-            m.msg_hdr.msg_iovlen = 1;
+            m.msg_hdr.msg_iov = &mut self.iovs[iov_start] as *mut libc::iovec;
+            m.msg_hdr.msg_iovlen = count as _;
             if ctl_len > 0 {
                 m.msg_hdr.msg_control = self.controls[g].0.as_mut_ptr() as *mut libc::c_void;
                 m.msg_hdr.msg_controllen = ctl_len as _;
@@ -870,6 +895,7 @@ impl SendBatchScratch {
                 m.msg_hdr.msg_controllen = 0;
             }
         }
+        let _ = ctl_ok;
         let sent = loop {
             let r = unsafe { libc::sendmmsg(fd, self.msgs.as_mut_ptr(), groups as u32, 0) };
             if r < 0 {

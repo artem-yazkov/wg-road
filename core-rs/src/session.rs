@@ -3,7 +3,8 @@
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::{aead_decrypt_in_place, aead_encrypt_in_place, Key32};
 use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
-use zeroize::Zeroize;
+use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Transport replay window size in packets.
 pub const REPLAY_WINDOW_SIZE: u64 = 2048;
@@ -142,6 +143,8 @@ pub struct Session {
     pub send_key: Key32,
     /// Transport receive key.
     pub recv_key: Key32,
+    send_key_shared: Arc<Zeroizing<Key32>>,
+    recv_key_shared: Arc<Zeroizing<Key32>>,
     /// Next transport send counter.
     pub send_counter: u64,
     /// Receive anti-replay window.
@@ -182,6 +185,8 @@ impl Session {
         Self {
             local_index,
             remote_index,
+            send_key_shared: Arc::new(Zeroizing::new(send_key)),
+            recv_key_shared: Arc::new(Zeroizing::new(recv_key)),
             send_key,
             recv_key,
             send_counter: 0,
@@ -194,6 +199,14 @@ impl Session {
             send_bytes: 0,
             recv_bytes: 0,
         }
+    }
+
+    pub(crate) fn send_key_shared(&self) -> Arc<Zeroizing<Key32>> {
+        self.send_key_shared.clone()
+    }
+
+    pub(crate) fn recv_key_shared(&self) -> Arc<Zeroizing<Key32>> {
+        self.recv_key_shared.clone()
     }
 
     /// Return session age at the given time.

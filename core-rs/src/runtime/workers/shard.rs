@@ -143,55 +143,6 @@ fn prepare_tun_jobs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_pending_batches(
-    engine: &mut Engine,
-    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
-    pending_tx: &mut Vec<Vec<u8>>,
-    start: Instant,
-    crypto: &CryptoPool,
-    actions: &mut Vec<Action>,
-    tx_pool: &mut Vec<Vec<u8>>,
-    deliveries: &mut Vec<IncomingDelivery>,
-) {
-    let mut jobs = Vec::with_capacity(pending_rx.len() + pending_tx.len());
-    if !pending_rx.is_empty() {
-        let items = std::mem::take(pending_rx);
-        jobs.extend(prepare_udp_jobs(engine, items, start, actions));
-    }
-    if !pending_tx.is_empty() {
-        let packets = std::mem::take(pending_tx);
-        jobs.extend(prepare_tun_jobs(engine, packets, start, actions, tx_pool));
-    }
-    if jobs.is_empty() {
-        return;
-    }
-    let results = crypto.run_batch(jobs);
-    let now_ms = start.elapsed().as_millis() as u64;
-    for result in results {
-        match result {
-            CryptoResult::Decrypt {
-                prep,
-                mut packet,
-                result,
-            } => {
-                if let Ok(Some(delivery)) =
-                    engine.finish_incoming(prep, now_ms, result, &mut packet, actions)
-                {
-                    deliveries.push(delivery);
-                }
-            }
-            CryptoResult::Encrypt {
-                prep,
-                packet,
-                result,
-            } => {
-                let _ = engine.finish_outgoing(prep, now_ms, packet, result, actions);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn handle_incoming_delivery(
     delivery: IncomingDelivery,
     local_to_global: &[usize],
@@ -262,6 +213,76 @@ fn handle_incoming_delivery(
     }
 }
 
+fn prepare_pending_batches(
+    engine: &mut Engine,
+    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
+    pending_tx: &mut Vec<Vec<u8>>,
+    start: Instant,
+    actions: &mut Vec<Action>,
+    tx_pool: &mut Vec<Vec<u8>>,
+) -> Vec<CryptoJob> {
+    let mut jobs = Vec::with_capacity(pending_rx.len() + pending_tx.len());
+    if !pending_rx.is_empty() {
+        let items = std::mem::take(pending_rx);
+        jobs.extend(prepare_udp_jobs(engine, items, start, actions));
+    }
+    if !pending_tx.is_empty() {
+        let packets = std::mem::take(pending_tx);
+        jobs.extend(prepare_tun_jobs(engine, packets, start, actions, tx_pool));
+    }
+    jobs
+}
+
+fn finish_crypto_results(
+    engine: &mut Engine,
+    results: Vec<CryptoResult>,
+    now_ms: u64,
+    actions: &mut Vec<Action>,
+    deliveries: &mut Vec<IncomingDelivery>,
+) {
+    for result in results {
+        match result {
+            CryptoResult::Decrypt {
+                prep,
+                mut packet,
+                result,
+            } => {
+                if let Ok(Some(delivery)) =
+                    engine.finish_incoming(prep, now_ms, result, &mut packet, actions)
+                {
+                    deliveries.push(delivery);
+                }
+            }
+            CryptoResult::Encrypt {
+                prep,
+                packet,
+                result,
+            } => {
+                let _ = engine.finish_outgoing(prep, now_ms, packet, result, actions);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pending_batches(
+    engine: &mut Engine,
+    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
+    pending_tx: &mut Vec<Vec<u8>>,
+    start: Instant,
+    crypto: &CryptoPool,
+    actions: &mut Vec<Action>,
+    tx_pool: &mut Vec<Vec<u8>>,
+    deliveries: &mut Vec<IncomingDelivery>,
+) {
+    let jobs = prepare_pending_batches(engine, pending_rx, pending_tx, start, actions, tx_pool);
+    if let Some(batch) = crypto.submit(jobs) {
+        let now_ms = start.elapsed().as_millis() as u64;
+        let results = batch.finish();
+        finish_crypto_results(engine, results, now_ms, actions, deliveries);
+    }
+}
+
 pub(super) fn shard_worker(
     shard_id: usize,
     mut engine: Engine,
@@ -291,6 +312,7 @@ pub(super) fn shard_worker(
     let mut pending_rx: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
     let mut pending_tx: Vec<Vec<u8>> = Vec::new();
     let mut deliveries: Vec<IncomingDelivery> = Vec::new();
+    let mut inflight: Option<super::crypto::CryptoBatch> = None;
     let mut tun_out_batches: Vec<Vec<TunPacket>> = (0..shared.tun_writers.writer_count())
         .map(|_| Vec::new())
         .collect();
@@ -310,10 +332,14 @@ pub(super) fn shard_worker(
     loop {
         deliveries.clear();
         let now_for_timeout = start.elapsed().as_millis() as u64;
-        let timeout = match engine.next_deadline_ms() {
-            Some(due) if due > now_for_timeout => (due - now_for_timeout).min(100),
-            Some(_) => 1,
-            None => 100,
+        let timeout = if inflight.is_some() {
+            0
+        } else {
+            match engine.next_deadline_ms() {
+                Some(due) if due > now_for_timeout => (due - now_for_timeout).min(100),
+                Some(_) => 1,
+                None => 100,
+            }
         };
         let mut shutdown = false;
         let mut next = match rx.recv_timeout(Duration::from_millis(timeout)) {
@@ -338,6 +364,11 @@ pub(super) fn shard_worker(
                     | ShardTask::Shutdown
             ) && (!pending_rx.is_empty() || !pending_tx.is_empty())
             {
+                if let Some(batch) = inflight.take() {
+                    let now = start.elapsed().as_millis() as u64;
+                    let results = batch.finish();
+                    finish_crypto_results(&mut engine, results, now, &mut actions, &mut deliveries);
+                }
                 flush_pending_batches(
                     &mut engine,
                     &mut pending_rx,
@@ -448,19 +479,25 @@ pub(super) fn shard_worker(
             };
         }
 
-        flush_pending_batches(
-            &mut engine,
-            &mut pending_rx,
-            &mut pending_tx,
-            start,
-            &shared.crypto,
-            &mut actions,
-            &mut tx_pool,
-            &mut deliveries,
-        );
+        if let Some(batch) = inflight.take() {
+            let now = start.elapsed().as_millis() as u64;
+            let results = batch.finish();
+            finish_crypto_results(&mut engine, results, now, &mut actions, &mut deliveries);
+        }
         let now_ms = start.elapsed().as_millis() as u64;
         if !shutdown {
             engine.tick(now_ms, &mut actions);
+        }
+        if !pending_rx.is_empty() || !pending_tx.is_empty() {
+            let jobs = prepare_pending_batches(
+                &mut engine,
+                &mut pending_rx,
+                &mut pending_tx,
+                start,
+                &mut actions,
+                &mut tx_pool,
+            );
+            inflight = shared.crypto.submit(jobs);
         }
         udp_batch.clear();
         send_meta.clear();
