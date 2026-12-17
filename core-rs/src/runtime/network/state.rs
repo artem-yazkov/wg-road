@@ -40,6 +40,15 @@ pub(super) fn proc_starttime(pid: u32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Kernel process state character from `/proc/<pid>/stat` field 3.
+/// Zombie/dead entries still have a `/proc` directory and a matching
+/// starttime, but cannot own a live runtime or hold stale-state locks.
+pub(super) fn proc_state(pid: u32) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    text.get(close + 2..)?.chars().next()
+}
+
 pub(super) fn current_starttime() -> u64 {
     proc_starttime(std::process::id()).unwrap_or(0)
 }
@@ -194,6 +203,12 @@ impl NetworkState {
             return false;
         }
         if !std::path::Path::new(&format!("/proc/{}", self.pid)).exists() {
+            return false;
+        }
+        // A zombie process still has /proc/<pid>/stat with the original
+        // starttime, but it has already exited and cannot own resources.
+        let state = proc_state(self.pid);
+        if matches!(state, Some('Z') | Some('X') | Some('x')) {
             return false;
         }
         // Protect against PID reuse: if the state file recorded the kernel

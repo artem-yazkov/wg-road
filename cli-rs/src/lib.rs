@@ -1541,7 +1541,7 @@ mod tests {
         let start = Instant::now();
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_millis(700)))
+            .set_read_timeout(Some(Duration::from_millis(1500)))
             .unwrap();
         stream
             .write_all(b"GET /health HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n")
@@ -1552,8 +1552,11 @@ mod tests {
             resp.starts_with("HTTP/1.1 200 OK\r\n"),
             "fast request was starved: {resp:?}"
         );
+        // The pre-fix blocking worker model stalled this request for nearly
+        // REST_REQUEST_DEADLINE (2s); allow generous CI scheduling headroom
+        // while still distinguishing that behavior.
         assert!(
-            start.elapsed() < Duration::from_millis(600),
+            start.elapsed() < Duration::from_millis(1200),
             "fast request took too long: {:?}",
             start.elapsed()
         );

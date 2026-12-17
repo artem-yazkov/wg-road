@@ -23,6 +23,22 @@ if docker exec "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward' >/dev/null
     FORWARD_WRITABLE=1
 fi
 
+wait_proc_gone() {
+    pidfile="$1"
+    for _ in $(seq 1 100); do
+        if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c '
+            pid=$(cat "$1" 2>/dev/null) || exit 0
+            [ -n "$pid" ] || exit 0
+            [ -r "/proc/$pid/status" ] || exit 0
+            grep -qE "^State:[[:space:]]+[ZX]" "/proc/$pid/status"
+        ' _ "$pidfile" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show default | head -n1 > /tmp/orig_default'
 
 # Start a redirect-gateway client, then kill it with SIGKILL so cleanup does
@@ -55,13 +71,10 @@ if [ "$ok" != 1 ]; then
 fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/client.pid)"'
-for _ in $(seq 1 100); do
-    if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e /proc/"$(cat /tmp/client.pid)"' \
-        >/dev/null 2>&1; then
-        break
-    fi
-    sleep 0.05
-done
+if ! wait_proc_gone /tmp/client.pid; then
+    echo "[FAIL] redirect client did not exit after SIGKILL" >&2
+    exit 1
+fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test -e $RUNDIR/wg-rs-net-state-wgcrash0; then
     echo "[FAIL] state file missing after SIGKILL" >&2
     exit 1
@@ -115,7 +128,10 @@ if [ -z "$restored_route" ] || echo "$restored_route" | grep -q 'dev wgcrash0' |
 fi
 
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/reconcile.pid)" 2>/dev/null || true'
-sleep 0.2
+if ! wait_proc_gone /tmp/reconcile.pid; then
+    echo "[FAIL] reconcile server did not stop on SIGTERM" >&2
+    exit 1
+fi
 
 # DNS fallback crash reconciliation.
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" cp /etc/resolv.conf /tmp/orig_resolv
@@ -141,7 +157,10 @@ if [ "$ok" != 1 ]; then
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/dns.pid)"'
-sleep 0.2
+if ! wait_proc_gone /tmp/dns.pid; then
+    echo "[FAIL] DNS server did not exit after SIGKILL" >&2
+    exit 1
+fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test -e $RUNDIR/wg-rs-net-state-wgdns0; then
     echo "[FAIL] DNS state file missing after SIGKILL" >&2
     exit 1
@@ -169,7 +188,10 @@ if [ "$ok" != 1 ]; then
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/dns-reconcile.pid)" 2>/dev/null || true'
-sleep 0.2
+if ! wait_proc_gone /tmp/dns-reconcile.pid; then
+    echo "[FAIL] DNS reconcile server did not stop on SIGTERM" >&2
+    exit 1
+fi
 
 if [ "$FORWARD_WRITABLE" = 1 ]; then
 # Gateway NAT/forwarding crash reconciliation.
@@ -196,7 +218,10 @@ if [ "$ok" != 1 ]; then
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -9 "$(cat /tmp/gw.pid)"'
-sleep 0.2
+if ! wait_proc_gone /tmp/gw.pid; then
+    echo "[FAIL] gateway server did not exit after SIGKILL" >&2
+    exit 1
+fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/gw-reconcile.pid
     exec /app/wg-road/build/wg-server-rust \
@@ -219,7 +244,10 @@ if [ "$ok" != 1 ]; then
     exit 1
 fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'kill -TERM "$(cat /tmp/gw-reconcile.pid)" 2>/dev/null || true'
-sleep 0.2
+if ! wait_proc_gone /tmp/gw-reconcile.pid; then
+    echo "[FAIL] gateway reconcile server did not stop on SIGTERM" >&2
+    exit 1
+fi
 else
     echo "[SKIP] gateway forwarding crash-reconcile check (ip_forward is not writable in this container)" >&2
 fi
@@ -301,7 +329,7 @@ start_redirect_client() {
 wait_default_dev() {
     tun="$1"
     for _ in $(seq 1 100); do
-        if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "ip -4 route show default | grep -q 'dev $tun'" >/dev/null 2>&1; then
+        if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "test -e \$RUNDIR/wg-rs-net-state-$tun && ip -4 route show default | grep -q 'dev $tun'" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.1
@@ -354,9 +382,31 @@ start_dns_server() {
 }
 
 start_dns_server wgdnsA /tmp/dnsA.pid 1.1.1.1
-for _ in $(seq 1 100); do docker exec -e "RUNDIR=$RUNDIR" "$NAME" grep -q 'nameserver 1.1.1.1' /etc/resolv.conf 2>/dev/null && break; sleep 0.1; done
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e $RUNDIR/wg-rs-net-state-wgdnsA && test -e $RUNDIR/wg-rs-resolv-backup-wgdnsA && grep -q "nameserver 1.1.1.1" /etc/resolv.conf' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] stacked DNS A did not finish setup" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /etc/resolv.conf; ls -la $RUNDIR' >&2 || true
+    exit 1
+fi
 start_dns_server wgdnsB /tmp/dnsB.pid 8.8.8.8
-for _ in $(seq 1 100); do docker exec -e "RUNDIR=$RUNDIR" "$NAME" grep -q 'nameserver 8.8.8.8' /etc/resolv.conf 2>/dev/null && break; sleep 0.1; done
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e $RUNDIR/wg-rs-net-state-wgdnsB && test -e $RUNDIR/wg-rs-resolv-backup-wgdnsB && grep -q "nameserver 8.8.8.8" /etc/resolv.conf' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] stacked DNS B did not finish setup" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /etc/resolv.conf; ls -la $RUNDIR' >&2 || true
+    exit 1
+fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" cmp -s $RUNDIR/wg-rs-resolv-backup-wgdnsB /tmp/orig_resolv; then
     echo "[FAIL] stacked DNS backup did not preserve original resolv.conf" >&2
     exit 1
@@ -403,7 +453,18 @@ start_gateway_server() {
     " >/dev/null
 }
 start_gateway_server wggwA /tmp/gwA.pid 10.99.9.1/24
-sleep 0.4
+ok=0
+for _ in $(seq 1 100); do
+    if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e $RUNDIR/wg-rs-net-state-wggwA && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' >/dev/null 2>&1; then
+        ok=1; break
+    fi
+    sleep 0.1
+done
+if [ "$ok" != 1 ]; then
+    echo "[FAIL] first gateway did not finish setup" >&2
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /proc/sys/net/ipv4/ip_forward; ls -la $RUNDIR' >&2 || true
+    exit 1
+fi
 start_gateway_server wggwB /tmp/gwB.pid 10.99.10.1/24
 for _ in $(seq 1 100); do
     if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'test -e /run/wg-rs-netns-$(stat -Lc %i /proc/self/ns/net)/wg-rs-net-state-wggwB && test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1' >/dev/null 2>&1; then break; fi
@@ -496,14 +557,7 @@ for _ in $(seq 1 100); do
     sleep 0.1
 done
 if [ "$ok" != 1 ]; then echo "[FAIL] primary cleanup failed with secondary attached" >&2; exit 1; fi
-ok=0
-for _ in $(seq 1 100); do
-    if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "kill -0 $secondary_pid" >/dev/null 2>&1; then
-        ok=1; break
-    fi
-    sleep 0.1
-done
-if [ "$ok" != 1 ]; then
+if ! wait_proc_gone /tmp/sameB.pid; then
     echo "[FAIL] secondary helper did not exit after primary stopped" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" kill -9 "$secondary_pid" >/dev/null 2>&1 || true
     exit 1
@@ -555,13 +609,7 @@ start_persist_server() {
 stop_persist_server() {
     tag="$1"
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "kill -TERM \$(cat /tmp/persist-$tag.pid) 2>/dev/null || true"
-    for _ in $(seq 1 100); do
-        if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "test -e /proc/\$(cat /tmp/persist-$tag.pid)" >/dev/null 2>&1; then
-            return 0
-        fi
-        sleep 0.1
-    done
-    return 1
+    wait_proc_gone "/tmp/persist-$tag.pid"
 }
 start_persist_server A || { echo "[FAIL] persistence server A did not start" >&2; exit 1; }
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg set wgpersist0 peer "$dummy_pub" \

@@ -641,3 +641,338 @@ fn handshake_attempt_timer_is_not_reset_by_outbound_traffic() {
         .iter()
         .any(|act| matches!(act, Action::SendDatagram { data, .. } if data[0] == 1)));
 }
+
+fn offload_pair() -> (Engine, Engine, SocketAddr, SocketAddr) {
+    let c_priv = random_key().unwrap();
+    let c_pub = public_key(&c_priv);
+    let s_priv = random_key().unwrap();
+    let s_pub = public_key(&s_priv);
+    let c_addr: SocketAddr = "127.0.0.1:62100".parse().unwrap();
+    let s_addr: SocketAddr = "127.0.0.1:62101".parse().unwrap();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
+
+    let mut c = Engine::new(c_priv, false).unwrap();
+    c.add_peer(PeerConfig {
+        public_key: s_pub,
+        preshared_key: None,
+        endpoint: Some(s_addr),
+        allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+        persistent_keepalive_secs: None,
+    })
+    .unwrap();
+    let mut cs = Session::new(1, 2, ka, kb, 0, true);
+    cs.confirmed = true;
+    c.peers[0].current = Some(cs);
+    c.session_map.insert(
+        1,
+        SessionRef {
+            peer: 0,
+            slot: SessionSlot::Current,
+        },
+    );
+
+    let mut s = Engine::new(s_priv, false).unwrap();
+    s.add_peer(PeerConfig {
+        public_key: c_pub,
+        preshared_key: None,
+        endpoint: Some(c_addr),
+        allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+        persistent_keepalive_secs: None,
+    })
+    .unwrap();
+    let mut ss = Session::new(2, 1, kb, ka, 0, false);
+    ss.confirmed = true;
+    s.peers[0].current = Some(ss);
+    s.session_map.insert(
+        2,
+        SessionRef {
+            peer: 0,
+            slot: SessionSlot::Current,
+        },
+    );
+    (c, s, c_addr, s_addr)
+}
+
+#[test]
+fn offloaded_batch_path_roundtrips_accounts_and_rejects_replay() {
+    let (mut c, mut s, c_addr, _s_addr) = offload_pair();
+    let packet = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"offloaded-batch");
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let prep = c
+        .prepare_outgoing(10, &packet, &mut buf, &mut out)
+        .unwrap()
+        .expect("established peer must use offload path");
+    assert!(out.is_empty());
+    prep.encrypt(&mut buf).unwrap();
+    let datagram = buf.clone();
+    let original_datagram = datagram.clone();
+    c.finish_outgoing(prep, 10, buf, Ok(()), &mut out).unwrap();
+    assert_eq!(c.stats().tx_packets, 1);
+    assert_eq!(c.stats().tx_bytes, packet.len() as u64);
+    assert!(matches!(out.as_slice(), [Action::SendDatagram { .. }]));
+
+    let mut incoming = datagram;
+    let prep = s.prepare_incoming(c_addr, &incoming).unwrap();
+    let plain_len = prep.decrypt(20, &mut incoming).unwrap();
+    assert_eq!(plain_len, packet.len());
+    let mut sout = Vec::new();
+    let delivery = s
+        .finish_incoming(prep, 20, Ok(plain_len), &mut incoming, &mut sout)
+        .unwrap()
+        .expect("allowed source must be delivered");
+    assert_eq!(
+        &delivery.packet[delivery.start..delivery.start + delivery.len],
+        packet.as_slice()
+    );
+    assert_eq!(s.stats().rx_packets, 1);
+    assert_eq!(s.stats().rx_bytes, packet.len() as u64);
+
+    // Replaying the same counter must be rejected without advancing counters.
+    let mut replay = original_datagram;
+    let prep = s.prepare_incoming(c_addr, &replay).unwrap();
+    let len = prep.decrypt(20, &mut replay).unwrap();
+    assert!(matches!(
+        s.finish_incoming(prep, 20, Ok(len), &mut replay, &mut sout),
+        Err(EngineError::Transport(
+            crate::session::TransportError::Replay
+        ))
+    ));
+    assert_eq!(s.stats().dropped, 1);
+}
+
+#[test]
+fn offloaded_batch_records_stats_roaming_and_rekey() {
+    let (_c, mut s, _c_addr, s_addr) = offload_pair();
+    let mut out = Vec::new();
+    assert_eq!(s.record_offloaded_tx(99, 10, 1, 1, &mut out), Ok(()));
+    assert_eq!(s.record_offloaded_rx(99, 10, 1, 1, None), Ok(()));
+
+    assert_eq!(s.record_offloaded_rx(0, 30, 2, 200, Some(s_addr)), Ok(()));
+    assert_eq!(s.peer_endpoint(0), Some(s_addr));
+    assert_eq!(s.stats().rx_packets, 2);
+    assert_eq!(s.stats().rx_bytes, 200);
+
+    // Initiator past REKEY_AFTER_TIME must trigger a handshake from the TX
+    // fast path while still recording the offloaded counters.
+    let c_priv = random_key().unwrap();
+    let c_pub = public_key(&c_priv);
+    let s_priv = random_key().unwrap();
+    let s_pub = public_key(&s_priv);
+    let mut c = Engine::new(c_priv, false).unwrap();
+    c.add_peer(PeerConfig {
+        public_key: s_pub,
+        preshared_key: None,
+        endpoint: Some(s_addr),
+        allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+        persistent_keepalive_secs: None,
+    })
+    .unwrap();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
+    c.peers[0].current = Some(Session::new(1, 2, ka, kb, 0, true));
+    let mut cout = Vec::new();
+    c.record_offloaded_tx(0, REKEY_AFTER_TIME_MS + 1, 3, 300, &mut cout)
+        .unwrap();
+    assert_eq!(c.stats().tx_packets, 3);
+    assert_eq!(c.stats().tx_bytes, 300);
+    assert!(cout.iter().any(|a| matches!(
+        a,
+        Action::SendDatagram { data, .. } if data.first() == Some(&1)
+    )));
+    let _ = (c_pub, s);
+}
+
+#[test]
+fn offloaded_batch_error_paths_and_next_session_promotion() {
+    use crate::session::TransportError;
+    let (mut c, mut s, c_addr, s_addr) = offload_pair();
+    let mut out = Vec::new();
+    assert!(matches!(
+        s.prepare_incoming(c_addr, b"short"),
+        Err(EngineError::InvalidMessage)
+    ));
+    let mut unknown = vec![0u8; 32];
+    unknown[0] = 4;
+    unknown[4..8].copy_from_slice(&77u32.to_le_bytes());
+    assert!(matches!(
+        s.prepare_incoming(c_addr, &unknown),
+        Err(EngineError::UnknownPeer)
+    ));
+
+    // Packet with disallowed source IP is decrypted but not delivered.
+    let bad_src = ipv4([10, 0, 9, 9], [10, 0, 0, 2], b"blocked");
+    let mut buf = Vec::new();
+    let prep = c
+        .prepare_outgoing(10, &bad_src, &mut buf, &mut out)
+        .unwrap()
+        .unwrap();
+    prep.encrypt(&mut buf).unwrap();
+    let mut incoming = buf;
+    let prep = s.prepare_incoming(c_addr, &incoming).unwrap();
+    let len = prep.decrypt(20, &mut incoming).unwrap();
+    let mut sout = Vec::new();
+    assert!(s
+        .finish_incoming(prep, 20, Ok(len), &mut incoming, &mut sout)
+        .unwrap()
+        .is_none());
+    assert_eq!(s.stats().dropped, 1);
+
+    // Transport decrypt errors increment dropped and propagate.
+    let mut incoming = {
+        let mut b = Vec::new();
+        let p = c
+            .prepare_outgoing(
+                10,
+                &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"err"),
+                &mut b,
+                &mut out,
+            )
+            .unwrap()
+            .unwrap();
+        p.encrypt(&mut b).unwrap();
+        b
+    };
+    let prep = s.prepare_incoming(c_addr, &incoming).unwrap();
+    assert!(matches!(
+        s.finish_incoming(
+            prep,
+            20,
+            Err(TransportError::Decrypt),
+            &mut incoming,
+            &mut sout
+        ),
+        Err(EngineError::Transport(TransportError::Decrypt))
+    ));
+
+    // Outgoing failures: bad direction/endpoint/oversize and crypto result.
+    let mut buf = Vec::new();
+    assert!(matches!(
+        c.prepare_outgoing(10, b"", &mut buf, &mut out),
+        Err(EngineError::InvalidPacket)
+    ));
+    c.peers[0].endpoint = None;
+    assert!(matches!(
+        c.prepare_outgoing(
+            10,
+            &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"x"),
+            &mut buf,
+            &mut out
+        ),
+        Err(EngineError::Transport(TransportError::InvalidPacket))
+    ));
+    c.peers[0].endpoint = Some(s_addr);
+    let mut big = vec![0u8; 65536];
+    big[0] = 0x45;
+    big[16..20].copy_from_slice(&[10, 0, 0, 2]);
+    assert!(matches!(
+        c.prepare_outgoing(10, &big, &mut buf, &mut out),
+        Err(EngineError::Transport(TransportError::TooLarge))
+    ));
+    let prep = c
+        .prepare_outgoing(
+            10,
+            &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"fail"),
+            &mut buf,
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        c.finish_outgoing(
+            prep,
+            10,
+            buf.clone(),
+            Err(TransportError::Decrypt),
+            &mut out
+        ),
+        Err(EngineError::Transport(TransportError::Decrypt))
+    ));
+
+    // Peer without a session falls back to queueing/handshake path.
+    let mut idle = Engine::new(random_key().unwrap(), false).unwrap();
+    idle.add_peer(PeerConfig {
+        public_key: public_key(&random_key().unwrap()),
+        preshared_key: None,
+        endpoint: Some(s_addr),
+        allowed_ips: vec![AllowedIp::parse("10.1.0.0/24").unwrap()],
+        persistent_keepalive_secs: None,
+    })
+    .unwrap();
+    assert!(idle
+        .prepare_outgoing(
+            10,
+            &ipv4([10, 1, 0, 1], [10, 1, 0, 2], b"queued"),
+            &mut buf,
+            &mut out
+        )
+        .unwrap()
+        .is_none());
+    assert!(!idle.peers[0].queue.is_empty());
+
+    // Incoming prep rejections: age, message counter, truncated packet.
+    let mut incoming = {
+        let mut b = Vec::new();
+        let p = c
+            .prepare_outgoing(
+                10,
+                &ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"old"),
+                &mut b,
+                &mut out,
+            )
+            .unwrap()
+            .unwrap();
+        p.encrypt(&mut b).unwrap();
+        b
+    };
+    let prep = s.prepare_incoming(c_addr, &incoming).unwrap();
+    assert!(matches!(
+        prep.decrypt(REJECT_AFTER_TIME_MS + 1000, &mut incoming),
+        Err(TransportError::TooOld)
+    ));
+    let mut too_many = s.prepare_incoming(c_addr, &incoming).unwrap();
+    too_many.counter = REJECT_AFTER_MESSAGES;
+    assert!(matches!(
+        too_many.decrypt(20, &mut incoming),
+        Err(TransportError::TooManyMessages)
+    ));
+    let mut short = incoming[..31].to_vec();
+    let mut truncated = s.prepare_incoming(c_addr, &incoming).unwrap();
+    truncated.src = c_addr;
+    assert!(matches!(
+        truncated.decrypt(20, &mut short),
+        Err(TransportError::InvalidPacket)
+    ));
+
+    // Next-session packet promotes to current, moves previous session, and
+    // flushes queued packets on handshake completion.
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
+    let mut next_server = Session::new(3, 1, kb, ka, 0, false);
+    next_server.confirmed = false;
+    s.peers[0].next = Some(next_server);
+    s.session_map.insert(
+        3,
+        SessionRef {
+            peer: 0,
+            slot: SessionSlot::Next,
+        },
+    );
+    let mut client_next = Session::new(4, 3, ka, kb, 0, true);
+    let payload = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"promote");
+    let mut encrypted = client_next.encrypt(&payload, 0).unwrap();
+    let prep = s.prepare_incoming(c_addr, &encrypted).unwrap();
+    let len = prep.decrypt(25, &mut encrypted).unwrap();
+    let delivery = s
+        .finish_incoming(prep, 25, Ok(len), &mut encrypted, &mut sout)
+        .unwrap()
+        .expect("promoted session packet must deliver");
+    assert_eq!(
+        &delivery.packet[delivery.start..delivery.start + delivery.len],
+        payload.as_slice()
+    );
+    assert_eq!(s.peers[0].current.as_ref().unwrap().local_index, 3);
+    assert_eq!(s.peers[0].previous.as_ref().unwrap().local_index, 2);
+    assert_eq!(s.stats().handshakes, 1);
+}

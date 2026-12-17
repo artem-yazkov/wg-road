@@ -1013,4 +1013,394 @@ mod tests {
         assert!(first < 8);
         assert_eq!(flow_writer_index(&pkt, 1), 0);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp4_packet(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 40 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = IPPROTO_TCP;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..28].copy_from_slice(&seq.to_be_bytes());
+        p[28..32].copy_from_slice(&ack.to_be_bytes());
+        p[32] = 0x50;
+        p[33] = flags;
+        p[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        p[40..].copy_from_slice(payload);
+        p
+    }
+
+    fn udp4_packet(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let total = 28 + payload.len();
+        let mut p = vec![0u8; total];
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        p[8] = 64;
+        p[9] = IPPROTO_UDP;
+        p[12..16].copy_from_slice(&src);
+        p[16..20].copy_from_slice(&dst);
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        p[28..].copy_from_slice(payload);
+        p
+    }
+
+    fn ipv6_packet(proto: u8, sport: u16, dport: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let transport_len = match proto {
+            IPPROTO_TCP => 20 + payload.len(),
+            IPPROTO_UDP => 8 + payload.len(),
+            _ => payload.len(),
+        };
+        let mut p = vec![0u8; 40 + transport_len];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&(transport_len as u16).to_be_bytes());
+        p[6] = proto;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        p[24..40].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        if matches!(proto, IPPROTO_TCP | IPPROTO_UDP) {
+            p[40..42].copy_from_slice(&sport.to_be_bytes());
+            p[42..44].copy_from_slice(&dport.to_be_bytes());
+            if proto == IPPROTO_TCP {
+                p[52] = 0x50;
+                p[53] = flags;
+            } else {
+                p[44..46].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+            }
+        }
+        let start = if proto == IPPROTO_TCP {
+            60
+        } else if proto == IPPROTO_UDP {
+            48
+        } else {
+            40
+        };
+        p[start..].copy_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn parse_tcp_and_udp_cover_ipv4_ipv6_and_reject_malformed() {
+        let tcp = tcp4_packet(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40000,
+            443,
+            100,
+            7,
+            0x18,
+            b"abc",
+        );
+        let meta = parse_tcp(&tcp).unwrap();
+        assert!(!meta.is_v6);
+        assert_eq!(meta.iph_len, 20);
+        assert_eq!(meta.hdr_len, 40);
+        assert_eq!(meta.key.sport, 40000);
+        assert_eq!(meta.key.dport, 443);
+        assert_eq!(meta.seq, 100);
+        assert_eq!(meta.key.ack, 7);
+        assert_eq!(meta.payload_len, 3);
+        assert!(meta.psh);
+        assert!(meta.candidate);
+
+        let syn = tcp4_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 443, 1, 0, 0x02, b"");
+        let syn_meta = parse_tcp(&syn).unwrap();
+        assert!(!syn_meta.psh);
+        assert!(!syn_meta.candidate);
+
+        let v6tcp = ipv6_packet(IPPROTO_TCP, 1234, 80, 0x10, b"hello");
+        let v6meta = parse_tcp(&v6tcp).unwrap();
+        assert!(v6meta.is_v6);
+        assert_eq!(v6meta.iph_len, 40);
+        assert_eq!(v6meta.payload_len, 5);
+        assert!(v6meta.candidate);
+
+        assert!(parse_tcp(&[]).is_none());
+        assert!(parse_tcp(&[0x30; 40]).is_none());
+        assert!(parse_tcp(&[0x45; 19]).is_none());
+        let mut bad_ihl = tcp.clone();
+        bad_ihl[0] = 0x44;
+        assert!(parse_tcp(&bad_ihl).is_none());
+        let mut not_tcp = tcp.clone();
+        not_tcp[9] = IPPROTO_UDP;
+        assert!(parse_tcp(&not_tcp).is_none());
+        let mut fragment = tcp.clone();
+        fragment[6] = 0x20;
+        assert!(parse_tcp(&fragment).is_none());
+        let mut bad_hlen = tcp.clone();
+        bad_hlen[32] = 0x40;
+        assert!(parse_tcp(&bad_hlen).is_none());
+        let mut too_long_hlen = tcp.clone();
+        too_long_hlen[32] = 0xf0;
+        assert!(parse_tcp(&too_long_hlen).is_none());
+        let mut v6short = v6tcp.clone();
+        v6short.truncate(39);
+        assert!(parse_tcp(&v6short).is_none());
+        let mut v6not_tcp = v6tcp.clone();
+        v6not_tcp[6] = IPPROTO_UDP;
+        assert!(parse_tcp(&v6not_tcp).is_none());
+
+        let udp = udp4_packet([10, 0, 0, 1], [10, 0, 0, 2], 5000, 6000, b"payload");
+        let umeta = parse_udp(&udp).unwrap();
+        assert!(!umeta.is_v6);
+        assert_eq!(umeta.iph_len, 20);
+        assert_eq!(umeta.hdr_len, 28);
+        assert_eq!(umeta.payload_len, 7);
+        assert!(umeta.candidate);
+        let empty_udp = udp4_packet([10, 0, 0, 1], [10, 0, 0, 2], 5000, 6000, b"");
+        assert!(!parse_udp(&empty_udp).unwrap().candidate);
+        let v6udp = ipv6_packet(IPPROTO_UDP, 5000, 6000, 0, b"v6");
+        let v6umeta = parse_udp(&v6udp).unwrap();
+        assert!(v6umeta.is_v6);
+        assert_eq!(v6umeta.iph_len, 40);
+        assert_eq!(v6umeta.hdr_len, 48);
+        assert_eq!(v6umeta.payload_len, 2);
+
+        assert!(parse_udp(&[]).is_none());
+        assert!(parse_udp(&[0x45; 27]).is_none());
+        let mut bad_len = udp.clone();
+        bad_len[0] = 0x44;
+        assert!(parse_udp(&bad_len).is_none());
+        let mut bad_proto = udp.clone();
+        bad_proto[9] = IPPROTO_TCP;
+        assert!(parse_udp(&bad_proto).is_none());
+        let mut frag = udp.clone();
+        frag[6] = 0x20;
+        assert!(parse_udp(&frag).is_none());
+        let mut too_short_udp = udp.clone();
+        too_short_udp.truncate(27);
+        assert!(parse_udp(&too_short_udp).is_none());
+        let mut v6short = v6udp.clone();
+        v6short.truncate(47);
+        assert!(parse_udp(&v6short).is_none());
+        let mut v6bad = v6udp.clone();
+        v6bad[6] = IPPROTO_TCP;
+        assert!(parse_udp(&v6bad).is_none());
+    }
+
+    #[test]
+    fn header_coalescing_checks_fixed_fields_and_options() {
+        let a = tcp4_packet(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40000,
+            80,
+            100,
+            7,
+            0x10,
+            b"abcd",
+        );
+        let meta = parse_tcp(&a).unwrap();
+        let mut b = a.clone();
+        b[24..28].copy_from_slice(&104u32.to_be_bytes());
+        b[36..38].copy_from_slice(&[1, 2]);
+        let bmeta = parse_tcp(&b).unwrap();
+        assert!(headers_can_coalesce(&a, &b, &bmeta));
+        assert!(headers_can_coalesce(&a, &b, &meta));
+        let mut ttl = b.clone();
+        ttl[8] = 63;
+        assert!(!headers_can_coalesce(&a, &ttl, &meta));
+        let mut tos = b.clone();
+        tos[1] = 1;
+        assert!(!headers_can_coalesce(&a, &tos, &meta));
+        let mut ack = b.clone();
+        ack[28] = 1;
+        assert!(!headers_can_coalesce(&a, &ack, &meta));
+        let mut win = b.clone();
+        win[34] = 1;
+        assert!(!headers_can_coalesce(&a, &win, &meta));
+        assert!(!headers_can_coalesce(&a[..39], &b, &meta));
+
+        // TCP options must match; differing options prevent coalescing.
+        let mut opt_a = tcp4_packet(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            40000,
+            80,
+            100,
+            7,
+            0x10,
+            b"abcd",
+        );
+        opt_a.resize(opt_a.len() + 4, 0);
+        let opt_total = opt_a.len() as u16;
+        opt_a[2..4].copy_from_slice(&opt_total.to_be_bytes());
+        opt_a[32] = 0x60;
+        opt_a[40..44].copy_from_slice(&[1, 1, 1, 1]);
+        let mut opt_b = opt_a.clone();
+        opt_b[43] = 2;
+        let opt_meta = parse_tcp(&opt_a).unwrap();
+        assert!(!headers_can_coalesce(&opt_a, &opt_b, &opt_meta));
+        assert!(headers_can_coalesce(&opt_a, &opt_a, &opt_meta));
+
+        let v6 = ipv6_packet(IPPROTO_TCP, 1234, 80, 0x10, b"abcd");
+        let mut v6b = v6.clone();
+        v6b[44..48].copy_from_slice(&104u32.to_be_bytes());
+        assert!(headers_can_coalesce(&v6, &v6b, &parse_tcp(&v6).unwrap()));
+        let mut v6ttl = v6b.clone();
+        v6ttl[7] = 63;
+        assert!(!headers_can_coalesce(&v6, &v6ttl, &parse_tcp(&v6).unwrap()));
+        let mut v6tc = v6b.clone();
+        v6tc[1] = 0x10;
+        assert!(!headers_can_coalesce(&v6, &v6tc, &parse_tcp(&v6).unwrap()));
+
+        assert!(!ip_headers_can_coalesce(&a[..19], &b, 20, false));
+        assert!(ip_headers_can_coalesce(&a, &b, 20, false));
+        let mut ipdiff = b.clone();
+        ipdiff[8] = 32;
+        assert!(!ip_headers_can_coalesce(&a, &ipdiff, 20, false));
+        assert!(ip_headers_can_coalesce(&v6, &v6b, 40, true));
+        assert!(!ip_headers_can_coalesce(&v6, &v6ttl, 40, true));
+        assert!(!ip_headers_can_coalesce(&v6[..39], &v6, 40, true));
+    }
+
+    #[test]
+    #[allow(clippy::vec_init_then_push)]
+    fn write_batch_gro_coalesces_tcp_udp_and_records_analytics() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let a = [10, 0, 0, 1];
+        let b = [10, 0, 0, 2];
+        let mut packets = Vec::new();
+        // Candidate TCP group that is flushed by a non-candidate FIN+ACK on
+        // the same flow key.
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40000, 80, 100, 1, 0x10, &[1u8; 100]),
+            0,
+            140,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40000, 80, 200, 1, 0x11, b"fin"),
+            0,
+            43,
+            0,
+        ));
+        // Merged TCP group: two full-size sequential segments then a short
+        // PSH-terminated segment, followed by a new segment that must flush it.
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40001, 443, 200, 1, 0x10, &[2u8; 100]),
+            0,
+            140,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40001, 443, 300, 1, 0x10, &[3u8; 100]),
+            0,
+            140,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40001, 443, 400, 1, 0x18, &[4u8; 50]),
+            0,
+            90,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40001, 443, 450, 1, 0x10, &[5u8; 50]),
+            0,
+            90,
+            1,
+        ));
+        // A standalone candidate TCP packet (finalized with no merges).
+        packets.push(TunPacket::new_with_peer(
+            tcp4_packet(a, b, 40002, 22, 1, 1, 0x10, b"solo"),
+            0,
+            44,
+            1,
+        ));
+        // Candidate UDP packets coalesce; a zero-payload datagram flushes the
+        // active group, and a closed group is flushed on a subsequent packet.
+        packets.push(TunPacket::new_with_peer(
+            udp4_packet(a, b, 5000, 6000, &[7u8; 100]),
+            0,
+            128,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            udp4_packet(a, b, 5000, 6000, &[8u8; 100]),
+            0,
+            128,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            udp4_packet(a, b, 5000, 6000, &[9u8; 50]),
+            0,
+            78,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            udp4_packet(a, b, 5000, 6000, &[10u8; 50]),
+            0,
+            78,
+            1,
+        ));
+        packets.push(TunPacket::new_with_peer(
+            udp4_packet(a, b, 5001, 6000, &[]),
+            0,
+            28,
+            1,
+        ));
+        // Non-TCP/UDP IPv6 protocol is reported as a raw analytics packet.
+        packets.push(TunPacket::new_with_peer(
+            ipv6_packet(47, 0, 0, 0, b"gre"),
+            0,
+            43,
+            1,
+        ));
+        // Non-TCP/UDP IPv4 packet is written without GRO.
+        let mut other = udp4_packet(a, b, 1, 2, b"x");
+        other[9] = 132;
+        packets.push(TunPacket::new_with_peer(other, 0, 29, 1));
+
+        let mut groups = FastMap::default();
+        let mut udp_groups = FastMap::default();
+        let mut buf_pool = Vec::new();
+        let drops = AtomicU64::new(0);
+        let mut parsed_events = vec![Vec::new(), Vec::new()];
+        let mut raw_indices = Vec::new();
+        write_batch_gro(
+            fds[1],
+            &packets,
+            true,
+            &mut groups,
+            &mut udp_groups,
+            &mut buf_pool,
+            &drops,
+            2,
+            &mut parsed_events,
+            &mut raw_indices,
+        );
+        assert!(groups.is_empty());
+        assert!(udp_groups.is_empty());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert_eq!(raw_indices, vec![12]);
+        assert!(!parsed_events[0].is_empty());
+        assert!(!parsed_events[1].is_empty());
+        assert!(!buf_pool.is_empty());
+        unsafe {
+            libc::close(fds[1]);
+        }
+        let mut out = vec![0u8; 65536];
+        let n = unsafe { libc::read(fds[0], out.as_mut_ptr() as *mut _, out.len()) };
+        unsafe {
+            libc::close(fds[0]);
+        }
+        assert!(n > 0);
+    }
 }
