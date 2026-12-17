@@ -4,6 +4,7 @@ pub(crate) use batch::{IncomingDelivery, IncomingPrep, OutgoingPrep};
 mod cookie;
 mod peer;
 mod protocol;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 mod types;
