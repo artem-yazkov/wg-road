@@ -992,10 +992,13 @@ sudo bash harness/scripts/test-conformance.sh
 docker compose -f harness/docker-compose.yml run --rm conformance
 ```
 
-The conformance binary creates two netns + veth, starts any client binary
-(Rust/C) against any server binary, configures overlay TUN routes and runs 8
-scenarios × 4 combinations = 32 cases: `basic`, `psk`, `cookie`, `flood`,
-`ipv6`, `mtu`, `impairment` (netem loss/reordering/delay), `combined`.
+The conformance binary creates either two netns + veth (single client) or a
+Linux bridge with one server + three client netns for `multi-client`, starts
+any client binary (Rust/C) against any server binary, configures overlay TUN
+routes and runs 9 scenarios × 4 combinations = 36 cases: `basic`, `psk`,
+`cookie`, `flood`, `ipv6`, `mtu`, `impairment` (netem loss/reordering/delay),
+`combined`, `multi-client` (three clients with distinct underlay/overlay IPs,
+parallel bidirectional traffic and per-peer UAPI stats verification).
 Stats JSON is collected from `--stats` and validated.
 
 ### wg-quick lifecycle tests

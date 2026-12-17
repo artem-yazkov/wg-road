@@ -11,6 +11,6 @@ if [ -e /dev/net/tun ]; then
 fi
 
 # Run all four client/server combinations (C+C, C+Rust, Rust+C, Rust+Rust)
-# and all 8 scenarios (basic, psk, cookie, flood, ipv6, mtu, impairment, combined)
+# and all 9 scenarios (basic, psk, cookie, flood, ipv6, mtu, impairment, combined, multi-client)
 # unless arguments override.
 exec ./build/test-conformance "$@"

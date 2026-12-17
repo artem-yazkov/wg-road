@@ -8,8 +8,10 @@
 use core_rs::engine::Stats;
 use core_rs::{encode_key_base64, generate_private_key, public_key};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -25,6 +27,8 @@ const OVERLAY_CLIENT_V6: &str = "fd00:99::1";
 const OVERLAY_SERVER_V6: &str = "fd00:99::2";
 const ALLOWED: &str = "10.99.0.0/24,fd00:99::/64";
 const LOG_DIR: &str = "/tmp/wgconf";
+const MULTI_CLIENT_COUNT: usize = 3;
+const MULTI_SERVER_OVERLAY: &str = "10.99.0.254";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Impl {
@@ -70,6 +74,7 @@ enum ScenarioKind {
     Mtu,
     Impairment,
     Combined,
+    MultiClient,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +84,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    const ALL: [Scenario; 8] = [
+    const ALL: [Scenario; 9] = [
         Scenario {
             kind: ScenarioKind::Basic,
             name: "basic",
@@ -111,6 +116,10 @@ impl Scenario {
         Scenario {
             kind: ScenarioKind::Combined,
             name: "combined",
+        },
+        Scenario {
+            kind: ScenarioKind::MultiClient,
+            name: "multi-client",
         },
     ];
 }
@@ -355,6 +364,322 @@ fn setup_namespaces() -> Result<NetnsGuard, String> {
     Ok(guard)
 }
 
+struct MultiNetnsGuard {
+    nets: Vec<String>,
+    bridge: String,
+    host_links: Vec<String>,
+}
+
+impl Drop for MultiNetnsGuard {
+    fn drop(&mut self) {
+        for ns in &self.nets {
+            let _ = Command::new("ip")
+                .args(["netns", "del", ns.as_str()])
+                .output();
+        }
+        for link in &self.host_links {
+            let _ = Command::new("ip")
+                .args(["link", "del", link.as_str()])
+                .output();
+        }
+        let _ = Command::new("ip")
+            .args(["link", "del", self.bridge.as_str()])
+            .output();
+    }
+}
+
+fn setup_multi_namespaces() -> Result<MultiNetnsGuard, String> {
+    let client_ns: Vec<String> = (1..=MULTI_CLIENT_COUNT)
+        .map(|i| format!("wgconf_c{i}"))
+        .collect();
+    let host_links: Vec<String> = (1..=MULTI_CLIENT_COUNT)
+        .map(|i| format!("wgconf_c{i}b"))
+        .collect();
+    let mut nets = vec![NS_SERVER.to_string()];
+    nets.extend(client_ns.iter().cloned());
+    let guard = MultiNetnsGuard {
+        nets: nets.clone(),
+        bridge: "wgconf_br".to_string(),
+        host_links: host_links
+            .iter()
+            .cloned()
+            .chain(std::iter::once("wgconf_sb".to_string()))
+            .collect(),
+    };
+    // Best-effort cleanup from a previous unclean run before re-creating links.
+    for ns in &nets {
+        let _ = Command::new("ip")
+            .args(["netns", "del", ns.as_str()])
+            .output();
+    }
+    for link in guard.host_links.iter() {
+        let _ = Command::new("ip")
+            .args(["link", "del", link.as_str()])
+            .output();
+    }
+    let _ = Command::new("ip")
+        .args(["link", "del", "wgconf_br"])
+        .output();
+    for ns in &nets {
+        ip_cmd(&["netns", "add", ns.as_str()])?;
+    }
+
+    ip_cmd(&["link", "add", "wgconf_br", "type", "bridge"])?;
+    ip_cmd(&["link", "set", "wgconf_br", "up"])?;
+
+    ip_cmd(&[
+        "link",
+        "add",
+        "wgconf_sb",
+        "type",
+        "veth",
+        "peer",
+        "name",
+        "wgconf_vs",
+    ])?;
+    ip_cmd(&["link", "set", "wgconf_sb", "master", "wgconf_br"])?;
+    ip_cmd(&["link", "set", "wgconf_sb", "up"])?;
+    ip_cmd(&["link", "set", "wgconf_vs", "netns", NS_SERVER])?;
+
+    for (i, ns) in client_ns.iter().enumerate() {
+        let host = format!("wgconf_c{}b", i + 1);
+        let peer = format!("wgconf_vc{}", i + 1);
+        ip_cmd(&["link", "add", &host, "type", "veth", "peer", "name", &peer])?;
+        ip_cmd(&["link", "set", &host, "master", "wgconf_br"])?;
+        ip_cmd(&["link", "set", &host, "up"])?;
+        ip_cmd(&["link", "set", &peer, "netns", ns])?;
+        ip_ns(ns, &["link", "set", "lo", "up"])?;
+        let cidr = format!("172.31.70.{}/24", 11 + i);
+        ip_ns(ns, &["addr", "add", &cidr, "dev", &peer])?;
+        ip_ns(ns, &["link", "set", &peer, "up"])?;
+    }
+    ip_ns(NS_SERVER, &["link", "set", "lo", "up"])?;
+    ip_ns(
+        NS_SERVER,
+        &["addr", "add", "172.31.70.2/24", "dev", "wgconf_vs"],
+    )?;
+    ip_ns(NS_SERVER, &["link", "set", "wgconf_vs", "up"])?;
+    Ok(guard)
+}
+
+fn configure_overlay_v4(ns: &str, addr: &str) -> Result<(), String> {
+    let cidr = format!("{addr}/24");
+    ip_ns(ns, &["addr", "add", &cidr, "dev", "wg0"])?;
+    ip_ns(ns, &["link", "set", "dev", "wg0", "mtu", "1420"])?;
+    ip_ns(ns, &["link", "set", "dev", "wg0", "up"])?;
+    Ok(())
+}
+
+fn parallel_pings(pairs: &[(String, String)]) -> Result<(), String> {
+    let handles: Vec<_> = pairs
+        .iter()
+        .cloned()
+        .map(|(ns, target)| {
+            thread::spawn(move || ping(&ns, &target, &["-c", "3", "-W", "4", "-i", "0.2"]))
+        })
+        .collect();
+    let mut first_err: Option<String> = None;
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(_) => {
+                if first_err.is_none() {
+                    first_err = Some("ping worker thread panicked".to_string());
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn run_multi_client(
+    paths: &Paths,
+    client_imp: Impl,
+    server_imp: Impl,
+    scenario: Scenario,
+) -> Result<(LogStats, LogStats), String> {
+    fs::create_dir_all(LOG_DIR).map_err(|e| format!("create {LOG_DIR}: {e}"))?;
+    fs::create_dir_all("/var/run/wireguard")
+        .map_err(|e| format!("create /var/run/wireguard: {e}"))?;
+    let _ = fs::remove_file("/var/run/wireguard/wg0.sock");
+    let combo = format!("{}-{}", client_imp.label(), server_imp.label());
+    let server_log = PathBuf::from(format!("{LOG_DIR}/{combo}-{}-server.log", scenario.name));
+    let client_logs: Vec<PathBuf> = (1..=MULTI_CLIENT_COUNT)
+        .map(|i| PathBuf::from(format!("{LOG_DIR}/{combo}-{}-client{i}.log", scenario.name)))
+        .collect();
+    let _guard = setup_multi_namespaces()?;
+
+    let s_priv = generate_private_key().unwrap();
+    let s_priv_b64 = encode_key_base64(&s_priv);
+    let s_pub_b64 = encode_key_base64(&public_key(&s_priv));
+    let clients: Vec<(String, String)> = (1..=MULTI_CLIENT_COUNT)
+        .map(|_| {
+            let priv_key = generate_private_key().unwrap();
+            (
+                encode_key_base64(&priv_key),
+                encode_key_base64(&public_key(&priv_key)),
+            )
+        })
+        .collect();
+
+    let config_dir = PathBuf::from(LOG_DIR);
+    let server_conf_path = config_dir.join(format!("{combo}-{}-server.conf", scenario.name));
+    let mut server_conf = String::new();
+    server_conf.push_str("[Interface]\n");
+    server_conf.push_str(&format!("PrivateKey = {s_priv_b64}\n"));
+    server_conf.push_str(&format!("Listen = {UNDERLAY_SERVER}:{SERVER_PORT}\n"));
+    server_conf.push_str("Tun = wg0\n");
+    server_conf.push_str("UAPI = /var/run/wireguard/wg0.sock\n");
+    for (i, (_, client_pub)) in clients.iter().enumerate() {
+        server_conf.push_str("[Peer]\n");
+        server_conf.push_str(&format!("PublicKey = {client_pub}\n"));
+        server_conf.push_str(&format!("AllowedIPs = 10.99.0.{}/32\n", i + 1));
+    }
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&server_conf_path)
+            .map_err(|e| format!("create server config {}: {e}", server_conf_path.display()))?;
+        f.write_all(server_conf.as_bytes())
+            .map_err(|e| format!("write server config: {e}"))?;
+        fs::set_permissions(&server_conf_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod server config: {e}"))?;
+    }
+
+    let server_args = vec![
+        "--config".to_string(),
+        server_conf_path.to_string_lossy().to_string(),
+        "--stats".to_string(),
+    ];
+    let server_bin = paths.binary(server_imp, false);
+    let client_bin = paths.binary(client_imp, true);
+    let mut server = spawn_tunnel(NS_SERVER, &server_bin, &server_args, &server_log)?;
+
+    let mut client_children: Vec<(String, Child, PathBuf)> = Vec::new();
+    let result: Result<(), String> = (|| {
+        wait_for_tun(NS_SERVER, &mut server, &server_log)?;
+        configure_overlay_v4(NS_SERVER, MULTI_SERVER_OVERLAY)?;
+        for (i, (client_priv, _)) in clients.iter().enumerate() {
+            let idx = i + 1;
+            let ns = format!("wgconf_c{idx}");
+            let client_args = vec![
+                "--private-key".to_string(),
+                client_priv.clone(),
+                "--listen".to_string(),
+                "0.0.0.0:0".to_string(),
+                "--peer-public-key".to_string(),
+                s_pub_b64.clone(),
+                "--endpoint".to_string(),
+                format!("{UNDERLAY_SERVER}:{SERVER_PORT}"),
+                "--allowed-ips".to_string(),
+                format!("{MULTI_SERVER_OVERLAY}/32"),
+                "--tun".to_string(),
+                "wg0".to_string(),
+                "--stats".to_string(),
+            ];
+            let mut child = spawn_tunnel(&ns, &client_bin, &client_args, &client_logs[i])?;
+            wait_for_tun(&ns, &mut child, &client_logs[i])?;
+            configure_overlay_v4(&ns, &format!("10.99.0.{idx}"))?;
+            client_children.push((ns, child, client_logs[i].clone()));
+        }
+
+        let to_server: Vec<(String, String)> = client_children
+            .iter()
+            .map(|(ns, _, _)| (ns.clone(), MULTI_SERVER_OVERLAY.to_string()))
+            .collect();
+        parallel_pings(&to_server)?;
+        let from_server: Vec<(String, String)> = client_children
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (NS_SERVER.to_string(), format!("10.99.0.{}", i + 1)))
+            .collect();
+        parallel_pings(&from_server)?;
+
+        // Allow shard statistics to flush into the UAPI view before checking
+        // per-peer counters.
+        thread::sleep(Duration::from_millis(400));
+        let dump = ns_cmd(NS_SERVER, "wg", &["show", "wg0", "dump"])?;
+        let mut peers = BTreeMap::new();
+        for line in dump.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() >= 8 {
+                let hs = fields[4].parse::<u64>().unwrap_or(0);
+                let rx = fields[5].parse::<u64>().unwrap_or(0);
+                let tx = fields[6].parse::<u64>().unwrap_or(0);
+                peers.insert(fields[0].to_string(), (hs, rx, tx));
+            }
+        }
+        for (_, client_pub) in &clients {
+            let Some(&(hs, rx, tx)) = peers.get(client_pub) else {
+                return Err(format!(
+                    "server UAPI does not list client peer {client_pub}\n--- wg dump ---\n{dump}"
+                ));
+            };
+            if hs == 0 || rx == 0 || tx == 0 {
+                return Err(format!(
+                    "client peer {client_pub} has missing per-peer stats: handshake={hs} rx={rx} tx={tx}\n--- wg dump ---\n{dump}"
+                ));
+            }
+        }
+        Ok(())
+    })();
+
+    let mut client_stats = Vec::new();
+    for (ns, mut child, log_path) in client_children.drain(..) {
+        let stats = stop_child(&mut child, &log_path);
+        client_stats.push((ns, log_path, stats));
+    }
+    let server_stats = stop_child(&mut server, &server_log);
+
+    if let Err(e) = result {
+        let mut detail = format!("{e}\n--- server log ---\n{}", read_log(&server_log));
+        for (ns, log_path, _) in &client_stats {
+            detail.push_str(&format!("\n--- {ns} log ---\n{}", read_log(log_path)));
+        }
+        return Err(detail);
+    }
+
+    if server_stats.get("handshakes") < MULTI_CLIENT_COUNT as u64 {
+        return Err(format!(
+            "expected at least {} server handshakes, got {:?}",
+            MULTI_CLIENT_COUNT, server_stats
+        ));
+    }
+    if server_stats.get("rx_packets") == 0 || server_stats.get("tx_packets") == 0 {
+        return Err(format!(
+            "expected server traffic in both directions, got {:?}",
+            server_stats
+        ));
+    }
+    let mut combined = LogStats::default();
+    for (ns, log_path, stats) in &client_stats {
+        if stats.get("handshakes") == 0
+            || stats.get("rx_packets") == 0
+            || stats.get("tx_packets") == 0
+        {
+            return Err(format!(
+                "client {ns} missing handshake or bidirectional traffic: {:?}\n--- log ---\n{}",
+                stats,
+                read_log(log_path)
+            ));
+        }
+        for (key, value) in &stats.values {
+            *combined.values.entry(key.clone()).or_default() += *value;
+        }
+    }
+    Ok((server_stats, combined))
+}
+
 fn run_one(
     paths: &Paths,
     client_imp: Impl,
@@ -365,6 +690,10 @@ fn run_one(
     let combo = format!("{}-{}", client_imp.label(), server_imp.label());
     let client_log = PathBuf::from(format!("{LOG_DIR}/{combo}-{}-client.log", scenario.name));
     let server_log = PathBuf::from(format!("{LOG_DIR}/{combo}-{}-server.log", scenario.name));
+
+    if matches!(scenario.kind, ScenarioKind::MultiClient) {
+        return run_multi_client(paths, client_imp, server_imp, scenario);
+    }
 
     let _guard = setup_namespaces()?;
 
@@ -578,6 +907,9 @@ fn run_one(
                     &["-c", "2", "-W", "4", "-i", "0.2"],
                 )?;
             }
+            ScenarioKind::MultiClient => {
+                unreachable!("multi-client handled before setup_namespaces")
+            }
         }
         Ok(())
     })();
@@ -666,6 +998,10 @@ fn parse_scenario(s: &str) -> Result<Scenario, String> {
             kind: ScenarioKind::Combined,
             name: "combined",
         }),
+        "multi-client" | "multi" | "multiclient" => Ok(Scenario {
+            kind: ScenarioKind::MultiClient,
+            name: "multi-client",
+        }),
         other => Err(format!("unknown scenario {other:?}")),
     }
 }
@@ -679,7 +1015,7 @@ fn usage(prog: &str) {
          \x20 --client-c PATH      (default build/wg-client-c)\n\
          \x20 --server-c PATH      (default build/wg-server-c)\n\
          \x20 --combos LIST        comma-separated client-server pairs, e.g. c-rust,rust-rust (default all 4)\n\
-         \x20 --scenarios LIST     comma-separated: basic,psk,cookie,flood,ipv6,mtu,impairment,combined (default all)\n\
+         \x20 --scenarios LIST     comma-separated: basic,psk,cookie,flood,ipv6,mtu,impairment,combined,multi-client (default all)\n\
          \x20 --list               list combinations/scenarios and exit\n"
     );
 }
