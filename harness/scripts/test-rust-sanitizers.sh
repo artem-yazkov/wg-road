@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-if ! cargo +nightly --version >/dev/null 2>&1; then
+# Do not invoke `cargo +nightly` here: rustup auto-installs a missing nightly
+# toolchain, which turns this optional check in the unit image into a large
+# network download and can stall CI. The dedicated sanitizer job installs
+# nightly explicitly before calling this script.
+if ! command -v rustup >/dev/null 2>&1 \
+    || ! rustup toolchain list 2>/dev/null | grep -qE '^nightly([- ]|$)'; then
     echo "nightly toolchain not installed; skipping Rust ASan check" >&2
     exit 0
 fi
