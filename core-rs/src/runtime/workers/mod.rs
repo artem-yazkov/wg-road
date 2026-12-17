@@ -2,6 +2,7 @@
 
 mod control;
 mod crypto;
+mod pool;
 mod readers;
 mod shard;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use control::{
     apply_fwmark_to_sockets, bind_udp_set, send_task_with_deadline, sync_shard_barriers,
 };
 use crypto::CryptoPool;
+use pool::PacketPool;
 use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
@@ -370,8 +372,10 @@ fn event_loop(
     let peer_metrics = Arc::new(PeerMetricsStore::new(workers));
     let uapi_stop = Arc::new(AtomicBool::new(false));
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
+    let packet_pool = Arc::new(PacketPool::new());
     let (writer_pool, writer_handles) = TunWriterPool::spawn(
         &tun_fds,
+        packet_pool.clone(),
         tuns[0].vnet_hdr,
         tuns[0].udp_gso,
         workers,
@@ -513,6 +517,7 @@ fn event_loop(
     for udp_socket in &current_udps {
         let (handle, stop_reader) = spawn_udp_reader(
             udp_socket.clone(),
+            packet_pool.clone(),
             gate.clone(),
             prep_queue.clone(),
             threads.shard_senders.clone(),
@@ -652,6 +657,7 @@ fn event_loop(
                     for sock in &new_udps {
                         match spawn_udp_reader(
                             sock.clone(),
+                            packet_pool.clone(),
                             gate.clone(),
                             prep_queue.clone(),
                             threads.shard_senders.clone(),

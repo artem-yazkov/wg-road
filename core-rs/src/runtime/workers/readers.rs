@@ -7,6 +7,7 @@ use super::super::io::{
 };
 use super::super::network::helper_socket_path;
 use super::super::uapi::{DynamicState, ShardTask};
+use super::pool::PacketPool;
 use super::spawn_guarded;
 use crate::engine::{ip_destination, Stats};
 use std::io::{self, Read, Write};
@@ -41,11 +42,13 @@ fn udp_shard_for(data: &[u8], workers: usize) -> Option<usize> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_udp_buf(
     data: &[u8],
     src: SocketAddr,
     workers: usize,
     batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
+    free_bufs: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
     frontend: &HandshakeFrontend,
     start: Instant,
@@ -60,7 +63,10 @@ pub(super) fn dispatch_udp_buf(
     }
     if let Some(shard) = udp_shard_for(data, workers) {
         if shard < batches.len() {
-            batches[shard].push((src, data.to_vec()));
+            let mut buf = free_bufs.pop().unwrap_or_default();
+            buf.clear();
+            buf.extend_from_slice(data);
+            batches[shard].push((src, buf));
         }
     }
 }
@@ -87,8 +93,10 @@ pub(super) fn flush_udp_batches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn udp_reader_loop(
     udp: Arc<UdpSocket>,
+    packet_pool: Arc<PacketPool>,
     shard_senders: Vec<SyncSender<ShardTask>>,
     workers: usize,
     stop: Arc<AtomicBool>,
@@ -106,7 +114,11 @@ pub(super) fn udp_reader_loop(
     let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers)
         .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
         .collect();
+    let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(256);
     while !stop.load(Ordering::Relaxed) {
+        if free_bufs.len() < UDP_RECV_BATCH_SIZE * 2 {
+            free_bufs.extend(packet_pool.take_batch(64));
+        }
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -130,6 +142,7 @@ pub(super) fn udp_reader_loop(
                     src,
                     workers,
                     &mut shard_batches,
+                    &mut free_bufs,
                     &queue_drops,
                     &frontend,
                     start,
@@ -146,6 +159,7 @@ pub(super) fn udp_reader_loop(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_udp_reader(
     sock: Arc<UdpSocket>,
+    packet_pool: Arc<PacketPool>,
     gate: Arc<HandshakeGate>,
     prep_queue: Arc<HandshakeQueue>,
     senders: Vec<SyncSender<ShardTask>>,
@@ -169,6 +183,7 @@ pub(super) fn spawn_udp_reader(
     let handle = spawn_guarded("wg-udp-reader", global_stop, panicked, ready, move || {
         udp_reader_loop(
             sock_loop,
+            packet_pool,
             senders,
             workers,
             stop_loop,

@@ -6,6 +6,7 @@ use super::super::io::{
     VirtioNetHdr, IPPROTO_TCP, IPPROTO_UDP, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4,
 };
+use super::pool::PacketPool;
 use super::spawn_guarded;
 use std::collections::HashMap;
 use std::io;
@@ -43,6 +44,7 @@ impl TunWriterPool {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         tun_fds: &[RawFd],
+        packet_pool: Arc<PacketPool>,
         vnet_hdr: bool,
         udp_gso: bool,
         workers: usize,
@@ -65,12 +67,13 @@ impl TunWriterPool {
             let (tx, rx) = mpsc::sync_channel::<Vec<TunPacket>>(TUN_WRITER_QUEUE_CAPACITY);
             let stop_w = stop.clone();
             let drops_w = queue_drops.clone();
+            let pool_w = packet_pool.clone();
             let handle = spawn_guarded(
                 &format!("wg-tun-writer-{i}"),
                 stop.clone(),
                 panicked.clone(),
                 ready.clone(),
-                move || tun_writer_loop(fd, vnet_hdr, udp_gso, rx, stop_w, drops_w),
+                move || tun_writer_loop(fd, vnet_hdr, udp_gso, rx, stop_w, drops_w, pool_w),
             )?;
             senders.push(tx);
             handles.push(handle);
@@ -121,6 +124,7 @@ fn tun_writer_loop(
     rx: Receiver<Vec<TunPacket>>,
     stop: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
+    packet_pool: Arc<PacketPool>,
 ) {
     let mut tcp_groups: HashMap<FlowKey, TcpGroup> = HashMap::new();
     let mut udp_groups: HashMap<UdpFlowKey, UdpGroup> = HashMap::new();
@@ -139,7 +143,7 @@ fn tun_writer_loop(
         if vnet_hdr {
             write_batch_gro(
                 fd,
-                packets,
+                &packets,
                 udp_gso,
                 &mut tcp_groups,
                 &mut udp_groups,
@@ -147,10 +151,12 @@ fn tun_writer_loop(
                 &queue_drops,
             );
         } else {
-            for packet in packets {
+            for packet in &packets {
                 write_one(fd, packet.as_slice(), 1, &queue_drops);
             }
         }
+        let recycle: Vec<Vec<u8>> = packets.into_iter().map(|p| p.buf).collect();
+        packet_pool.give_batch(recycle);
     }
 }
 
@@ -514,7 +520,7 @@ fn ip_headers_can_coalesce(old: &[u8], new: &[u8], iph_len: usize, is_v6: bool) 
 
 fn write_batch_gro(
     fd: RawFd,
-    packets: Vec<TunPacket>,
+    packets: &[TunPacket],
     udp_gso: bool,
     groups: &mut HashMap<FlowKey, TcpGroup>,
     udp_groups: &mut HashMap<UdpFlowKey, UdpGroup>,
