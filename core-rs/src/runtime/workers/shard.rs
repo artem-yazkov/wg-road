@@ -308,6 +308,33 @@ fn flush_pending_batches(
     }
 }
 
+fn publish_tx_snapshot(
+    engine: &Engine,
+    local_to_global: &[usize],
+    shared: &WorkerShared,
+    last_tx_version: &mut u64,
+) {
+    if engine.session_version() == *last_tx_version {
+        return;
+    }
+    let version = engine.session_version();
+    let table = engine.build_session_snapshot(version);
+    let mut sessions = HashMap::new();
+    for (local_idx, epoch) in table.by_peer {
+        if let Some(&global) = local_to_global.get(local_idx) {
+            if global != usize::MAX {
+                if let Some(&endpoint) = table.endpoints.get(&local_idx) {
+                    sessions.insert(global, TxSession { epoch, endpoint });
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = shared.tx_snapshot.write() {
+        *guard = Arc::new(TxSnapshot { sessions });
+    }
+    *last_tx_version = version;
+}
+
 pub(super) fn shard_worker(
     shard_id: usize,
     mut engine: Engine,
@@ -407,6 +434,7 @@ pub(super) fn shard_worker(
                     &mut tx_pool,
                     &mut deliveries,
                 );
+                publish_tx_snapshot(&engine, &local_to_global, &shared, &mut last_tx_version);
             }
             match task {
                 ShardTask::Shutdown => {
@@ -557,6 +585,7 @@ pub(super) fn shard_worker(
             );
             inflight = shared.crypto.submit(jobs);
         }
+        publish_tx_snapshot(&engine, &local_to_global, &shared, &mut last_tx_version);
         udp_batch.clear();
         send_meta.clear();
         for action in actions.drain(..) {
@@ -673,24 +702,6 @@ pub(super) fn shard_worker(
                 );
                 prev_dropped = st.dropped;
             }
-        }
-        if engine.session_version() != last_tx_version {
-            let version = engine.session_version();
-            let table = engine.build_session_snapshot(version);
-            let mut sessions = HashMap::new();
-            for (local_idx, epoch) in table.by_peer {
-                if let Some(&global) = local_to_global.get(local_idx) {
-                    if global != usize::MAX {
-                        if let Some(&endpoint) = table.endpoints.get(&local_idx) {
-                            sessions.insert(global, TxSession { epoch, endpoint });
-                        }
-                    }
-                }
-            }
-            if let Ok(mut guard) = shared.tx_snapshot.write() {
-                *guard = Arc::new(TxSnapshot { sessions });
-            }
-            last_tx_version = version;
         }
         if now_ms.saturating_sub(last_stats_pub) >= 100 || shutdown {
             last_stats_pub = now_ms;

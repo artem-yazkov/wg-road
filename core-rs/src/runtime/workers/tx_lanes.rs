@@ -184,9 +184,18 @@ fn udp_tx_batcher(
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
-        if pending.len() < 64 && !stop.load(Ordering::Relaxed) {
-            if let Ok(mut batch) = rx.recv_timeout(Duration::from_micros(200)) {
-                pending.append(&mut batch);
+        if pending.len() < 128 && !stop.load(Ordering::Relaxed) {
+            let deadline = Instant::now() + Duration::from_micros(300);
+            while pending.len() < 128 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(mut batch) => pending.append(&mut batch),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         }
         if pending.is_empty() {
