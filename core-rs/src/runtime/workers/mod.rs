@@ -324,7 +324,7 @@ fn event_loop(
         }
         let mut tuns = vec![open_tun_multi(&config.tun_name)?];
         for _ in 1..workers {
-            match open_tun_extra_queue(&config.tun_name) {
+            match open_tun_extra_queue(&config.tun_name, tuns[0].vnet_hdr) {
                 Ok(t) => tuns.push(t),
                 Err(_) => break,
             }
@@ -350,6 +350,15 @@ fn event_loop(
         .first()
         .and_then(|s| s.local_addr().ok())
         .unwrap_or(config.listen);
+    super::log::event(
+        "info",
+        "tun_offload",
+        &format!(
+            "\"vnet_hdr\":{},\"queues\":{}",
+            tuns.first().map(|t| t.vnet_hdr).unwrap_or(false),
+            tuns.len()
+        ),
+    );
     let tun_fds: Vec<std::os::fd::RawFd> = tuns.iter().map(|t| t.fd).collect();
     let send_udp_socket = Arc::new(RwLock::new(current_udps[0].clone()));
 
@@ -358,6 +367,7 @@ fn event_loop(
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
     let (writer_pool, writer_handles) = TunWriterPool::spawn(
         &tun_fds,
+        tuns[0].vnet_hdr,
         workers,
         stop.clone(),
         panicked.clone(),
@@ -485,13 +495,24 @@ fn event_loop(
         let state = dynamic_state.clone();
         let stop_reader = stop.clone();
         let fd = tun_dev.fd;
+        let vnet_hdr = tun_dev.vnet_hdr;
         let queue_drops_reader = queue_drops.clone();
         let handle = spawn_guarded(
             "wg-tun-reader",
             stop_reader.clone(),
             panicked.clone(),
             Some(ready_flag.clone()),
-            move || tun_reader_loop(fd, senders, state, workers, stop_reader, queue_drops_reader),
+            move || {
+                tun_reader_loop(
+                    fd,
+                    vnet_hdr,
+                    senders,
+                    state,
+                    workers,
+                    stop_reader,
+                    queue_drops_reader,
+                )
+            },
         )
         .map_err(|e| format!("spawn TUN reader: {e}"))?;
         threads.tun_reader_handles.push(handle);

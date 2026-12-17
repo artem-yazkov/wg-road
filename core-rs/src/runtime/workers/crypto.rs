@@ -26,7 +26,7 @@ pub(super) enum CryptoResult {
     Decrypt {
         prep: IncomingPrep,
         packet: Vec<u8>,
-        result: Result<(), TransportError>,
+        result: Result<usize, TransportError>,
     },
     Encrypt {
         prep: OutgoingPrep,

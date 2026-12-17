@@ -127,35 +127,56 @@ step.
 
 Implemented:
 
+- full TUN `IFF_VNET_HDR` + `TUNSETOFFLOAD` (`CSUM|TSO4|TSO6`):
+  virtio GSO read splitting with per-segment IPv4/TCP checksum recalculation
+  and inbound TCP GRO coalescing on TUN writes (multi-segment checksum
+  offload); automatic fallback to plain TUN mode if the kernel rejects
+  `TUNSETOFFLOAD`;
 - UDP GSO send coalescing (`UDP_SEGMENT`, automatic fallback when unsupported)
   and UDP GRO receive splitting (`UDP_GRO` cmsg), plus larger `recvmmsg` batches;
 - batched reader-to-shard packets (TUN read batches up to 64, UDP batches) and
-  short batching in the shard loop to form larger crypto batches;
+  shard-side batching/coalescing (64-packet window) that combines RX/TX crypto
+  work into one parallel pool batch;
 - parallel AEAD crypto worker pool: nonce allocation, replay and timer state stay
   on the owning shard, while encrypt/decrypt runs on a shared worker pool across
-  CPUs (single-peer traffic is no longer serialized on one core);
+  CPUs;
 - parallel per-flow TUN writer pool across TUN multiqueue fds with batched
-  writer queues and reusable TX buffers (preserves per-flow packet ordering);
+  writer queues and GRO coalescing (preserves per-flow packet ordering);
+- zero-copy decrypt offset path (WireGuard transport header remains as a prefix;
+  the runtime reads/writes the plaintext slice without `copy_within`), reusable
+  TX buffers and router-state read-lock caching per batch;
 - runtime switch `WG_DISABLE_TCP_ANALYTICS=1` to skip per-packet TCP flow
-  parsing when only traffic/handshake counters are needed.
+  parsing when only traffic/handshake counters are needed;
+- structured `tun_offload` log event reporting `vnet_hdr` and queue count.
 
 Measurements on the same host (`BENCH_DURATION=3 BENCH_STREAMS=4`, quick
 Criterion settings), with `wireguard-go` and `boringtun` built from `reference/`:
 
 | Implementation / pair | Gbps |
 |---|---:|
-| `wg-road` rust-rust | 1.850 (0.839 before) |
-| `wg-road` rust-kernel | 2.620 |
-| `wg-road` kernel-rust | 1.961 |
-| `wg-road` kernel-kernel | 1.734 |
-| `wireguard-go` | 5.255 |
-| `boringtun` | 0.750 |
+| `wg-road` rust-rust (gateway matrix) | 3.025 (0.839 before) |
+| `wg-road` rust-kernel | 2.940 |
+| `wg-road` kernel-rust | 2.329 |
+| `wg-road` kernel-kernel | 1.959 |
+| `wireguard-go` | 6.175 |
+| `boringtun` | 0.820 |
 
-Longer 8-10 s runs of the same rust-rust matrix measured ~2.4-2.6 Gbps
-(steady state) versus ~1.1-1.3 Gbps before the pass. The remaining gap to
-`wireguard-go` is largely due to full TUN `IFF_VNET_HDR`/GSO/GRO offload and
-further batching; the optimizations above close roughly half of the original
-gap on this host.
+Fair direct-bridge comparison (`bench-reference.sh`, same two-container
+topology, `BENCH_DURATION=5 BENCH_STREAMS=4`):
+
+| Implementation | Gbps |
+|---|---:|
+| `wg-road` (glibc build) | 4.112 |
+| `wireguard-go` | 6.334 |
+| `boringtun` | 0.806 |
+
+The remaining gap to `wireguard-go` in the same topology is ~1.5x (down from
+~7x), while `wg-road` is ~5x faster than `boringtun`. Note: the static musl
+binary measured ~2.3 Gbps in the direct test (musl allocator/threading path),
+so release/benchmark numbers should compare glibc builds or optimize the musl
+allocator path separately. UDP GSO/GRO activation was verified by the unit test
+`batch_udp_gso_gro_preserves_all_datagrams` (4 sent packets arrive as 1 GRO
+message and are split back to 4 correct datagrams).
 
 ## Performance budget / acceptance policy
 

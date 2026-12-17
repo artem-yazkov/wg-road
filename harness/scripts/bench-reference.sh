@@ -69,6 +69,8 @@ chmod +x /bench/impl
 } > /tmp/wg.conf
 if [ "${NAME}" = "wireguard-go" ]; then
     /bench/impl -f wg0 >/tmp/impl.log 2>&1 &
+elif [ "${NAME}" = "wg-road" ]; then
+    /bench/impl wg0 --foreground --uapi /var/run/wireguard/wg0.sock >/tmp/impl.log 2>&1 &
 else
     # Containers have no login name, so boringtun-cli cannot drop privileges
     # and exits unless this is disabled.

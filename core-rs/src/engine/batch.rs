@@ -31,7 +31,11 @@ impl IncomingPrep {
     /// Authenticate and decrypt the packet payload in place, stripping the
     /// WireGuard transport header and padding. Replay/session state updates
     /// are performed later by `Engine::finish_incoming` on the shard thread.
-    pub(crate) fn decrypt(&self, now_ms: u64, packet: &mut Vec<u8>) -> Result<(), TransportError> {
+    pub(crate) fn decrypt(
+        &self,
+        now_ms: u64,
+        packet: &mut Vec<u8>,
+    ) -> Result<usize, TransportError> {
         if now_ms.saturating_sub(self.created_ms) >= REJECT_AFTER_TIME_MS {
             return Err(TransportError::TooOld);
         }
@@ -53,10 +57,19 @@ impl IncomingPrep {
         )
         .map_err(|_| TransportError::Decrypt)?;
         let packet_len = strip_padding_len(&packet[16..tag_start]);
-        packet.copy_within(16..16 + packet_len, 0);
-        packet.truncate(packet_len);
-        Ok(())
+        // Keep the 16-byte WireGuard header prefix in front of the plaintext
+        // and let the runtime write from an offset instead of memmoving the
+        // packet to the start of the allocation.
+        packet.truncate(16 + packet_len);
+        Ok(packet_len)
     }
+}
+
+pub(crate) struct IncomingDelivery {
+    pub(crate) peer: usize,
+    pub(crate) packet: Vec<u8>,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
 }
 
 /// Pre-validated outgoing packet with an assigned nonce and prepared buffer
@@ -127,14 +140,17 @@ impl Engine {
         &mut self,
         prep: IncomingPrep,
         now_ms: u64,
-        result: Result<(), TransportError>,
+        result: Result<usize, TransportError>,
         data: &mut Vec<u8>,
         out: &mut Vec<Action>,
-    ) -> Result<(), EngineError> {
-        if let Err(e) = result {
-            self.stats.dropped += 1;
-            return Err(EngineError::Transport(e));
-        }
+    ) -> Result<Option<IncomingDelivery>, EngineError> {
+        let plain_len = match result {
+            Ok(len) => len,
+            Err(e) => {
+                self.stats.dropped += 1;
+                return Err(EngineError::Transport(e));
+            }
+        };
         let sref = *self
             .session_map
             .get(&prep.ridx)
@@ -154,7 +170,7 @@ impl Engine {
             }
             session.replay.mark(prep.counter);
             session.recv_packets += 1;
-            session.recv_bytes += data.len() as u64;
+            session.recv_bytes += plain_len as u64;
             if slot == SessionSlot::Next {
                 session.confirmed = true;
             }
@@ -192,10 +208,10 @@ impl Engine {
             peer.handshakes += 1;
             self.stats.handshakes += 1;
         }
-        let source_allowed = if data.is_empty() {
+        let source_allowed = if plain_len == 0 {
             true
         } else {
-            ip_source(data)
+            ip_source(&data[16..16 + plain_len])
                 .map(|src_ip| self.routes.lookup(src_ip) == Some(peer_idx))
                 .unwrap_or(false)
         };
@@ -203,27 +219,25 @@ impl Engine {
             let peer = &mut self.peers[peer_idx];
             peer.endpoint = Some(prep.src);
             peer.last_recv_ms = Some(now_ms);
-            if data.is_empty() {
-                None
-            } else if source_allowed {
-                Some(std::mem::take(data))
-            } else {
-                None
-            }
+            plain_len > 0 && source_allowed
         };
-        if deliver.is_none() && !data.is_empty() {
+        if plain_len > 0 && !source_allowed {
             self.stats.dropped += 1;
         }
-        if let Some(packet) = deliver {
+        let delivery = if deliver {
             self.stats.rx_packets += 1;
-            self.stats.rx_bytes += packet.len() as u64;
+            self.stats.rx_bytes += plain_len as u64;
             self.peers[peer_idx].rx_packets += 1;
-            self.peers[peer_idx].rx_bytes += packet.len() as u64;
-            out.push(Action::DeliverPacket {
+            self.peers[peer_idx].rx_bytes += plain_len as u64;
+            Some(IncomingDelivery {
                 peer: peer_idx,
-                packet,
-            });
-        }
+                packet: std::mem::take(data),
+                start: 16,
+                len: plain_len,
+            })
+        } else {
+            None
+        };
         if promoted {
             let peer = &mut self.peers[peer_idx];
             flush_peer_queue(
@@ -243,7 +257,7 @@ impl Engine {
             self.trigger_handshake(peer_idx, now_ms, out, false);
         }
         self.schedule_peer(peer_idx, now_ms);
-        Ok(())
+        Ok(delivery)
     }
 
     /// Prepare an outbound transport packet. Returns `None` when the packet

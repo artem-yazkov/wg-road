@@ -1,7 +1,10 @@
 //! UDP/TUN reader threads, helper socket server and secondary TUN-queue loop.
 
 use super::super::handshake::{HandshakeFrontend, HandshakeGate, HandshakeQueue};
-use super::super::io::{open_tun_multi, recv_batch_into, RecvBatchScratch, TunDevice};
+use super::super::io::{
+    open_tun_multi, read_tun_packets, recv_batch_into, RecvBatchScratch, TunDevice,
+    VIRTIO_NET_HDR_LEN,
+};
 use super::super::network::helper_socket_path;
 use super::super::uapi::{DynamicState, ShardTask};
 use super::spawn_guarded;
@@ -205,13 +208,15 @@ pub(super) fn dispatch_tun_packet(
 
 pub(super) fn tun_reader_loop(
     tun_fd: RawFd,
+    vnet_hdr: bool,
     shard_senders: Vec<SyncSender<ShardTask>>,
     dynamic_state: Arc<RwLock<DynamicState>>,
     workers: usize,
     stop: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
 ) {
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
+    let mut read_packets: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
     let mut shard_batches: Vec<Vec<Vec<u8>>> = (0..workers)
         .map(|_| Vec::with_capacity(TUN_READ_BATCH_SIZE))
         .collect();
@@ -238,45 +243,48 @@ pub(super) fn tun_reader_loop(
                 break;
             }
             let mut read_any = false;
+            let mut fatal = false;
             for _ in 0..TUN_READ_BATCH_SIZE {
-                let n =
-                    unsafe { libc::read(tun_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                match n {
-                    1.. => {
+                read_packets.clear();
+                match read_tun_packets(tun_fd, vnet_hdr, &mut buf, &mut read_packets) {
+                    Ok(0) => {
+                        stop.store(true, Ordering::SeqCst);
+                        fatal = true;
+                        break;
+                    }
+                    Ok(_) => {
                         read_any = true;
-                        let pkt = &buf[..n as usize];
-                        if let Some(dst) = ip_destination(pkt) {
-                            let global_peer = dynamic_state
-                                .read()
-                                .ok()
-                                .and_then(|st| st.route_table.lookup(dst));
-                            if let Some(global_peer) = global_peer {
-                                let shard = global_peer % workers;
-                                if let Some(items) = shard_batches.get_mut(shard) {
-                                    items.push(pkt.to_vec());
+                        let state_guard = dynamic_state.read().ok();
+                        let state_ref = state_guard.as_deref();
+                        for pkt in read_packets.drain(..) {
+                            if let Some(dst) = ip_destination(&pkt) {
+                                let global_peer =
+                                    state_ref.and_then(|st| st.route_table.lookup(dst));
+                                if let Some(global_peer) = global_peer {
+                                    let shard = global_peer % workers;
+                                    if let Some(items) = shard_batches.get_mut(shard) {
+                                        items.push(pkt);
+                                    }
                                 }
                             }
                         }
                     }
-                    0 => {
-                        stop.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    _ => {
-                        let err = io::Error::last_os_error();
-                        match err.kind() {
-                            io::ErrorKind::WouldBlock => break,
-                            io::ErrorKind::Interrupted => {
-                                read_any = true;
-                                continue;
-                            }
-                            _ => {
-                                stop.store(true, Ordering::SeqCst);
-                                break;
-                            }
+                    Err(err) => match err.kind() {
+                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::Interrupted => {
+                            read_any = true;
+                            continue;
                         }
-                    }
+                        _ => {
+                            stop.store(true, Ordering::SeqCst);
+                            fatal = true;
+                            break;
+                        }
+                    },
                 }
+            }
+            if fatal {
+                break;
             }
             for (shard, packets) in shard_batches.iter_mut().enumerate() {
                 if packets.is_empty() {
@@ -490,7 +498,9 @@ pub(super) fn run_secondary_loop(
     stop: Arc<AtomicBool>,
 ) -> Result<Stats, String> {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let mut buf = vec![0u8; 65536];
+    let vnet_hdr = tun.vnet_hdr;
+    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
+    let mut packets: Vec<Vec<u8>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
             libc::pollfd {
@@ -538,23 +548,26 @@ pub(super) fn run_secondary_loop(
             if stop.load(Ordering::Relaxed) {
                 return Ok(Stats::default());
             }
-            let n = unsafe { libc::read(tun.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            match n {
-                1.. => {
-                    let len = (n as u16).to_be_bytes();
-                    if stream.write_all(&len).is_err()
-                        || stream.write_all(&buf[..n as usize]).is_err()
-                    {
-                        super::super::log::event(
-                            "warn",
-                            "primary_disconnected",
-                            "\"role\":\"secondary\"",
-                        );
-                        return Ok(Stats::default());
+            packets.clear();
+            match read_tun_packets(tun.fd, vnet_hdr, &mut buf, &mut packets) {
+                Ok(0) => return Ok(Stats::default()),
+                Ok(_) => {
+                    for pkt in packets.drain(..) {
+                        if pkt.len() > u16::MAX as usize {
+                            continue;
+                        }
+                        let len = (pkt.len() as u16).to_be_bytes();
+                        if stream.write_all(&len).is_err() || stream.write_all(&pkt).is_err() {
+                            super::super::log::event(
+                                "warn",
+                                "primary_disconnected",
+                                "\"role\":\"secondary\"",
+                            );
+                            return Ok(Stats::default());
+                        }
                     }
                 }
-                0 => return Ok(Stats::default()),
-                _ => match io::Error::last_os_error().kind() {
+                Err(err) => match err.kind() {
                     io::ErrorKind::WouldBlock => break,
                     io::ErrorKind::Interrupted => continue,
                     _ => return Ok(Stats::default()),

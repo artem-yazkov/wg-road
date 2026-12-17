@@ -8,6 +8,21 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+const TUN_F_CSUM: libc::c_int = 0x01;
+const TUN_F_TSO4: libc::c_int = 0x02;
+const TUN_F_TSO6: libc::c_int = 0x04;
+
+pub(super) const VIRTIO_NET_HDR_LEN: usize = 10;
+pub(super) const TUN_OFFLOAD_FLAGS: libc::c_int = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
+pub(super) const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
+pub(super) const VIRTIO_NET_HDR_GSO_NONE: u8 = 0;
+pub(super) const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 1;
+pub(super) const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
+pub(super) const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 3;
+pub(super) const IPPROTO_TCP: u8 = 6;
+pub(super) const IPPROTO_UDP: u8 = 17;
 
 const SOL_UDP: libc::c_int = 17;
 const UDP_SEGMENT: libc::c_int = 103;
@@ -33,6 +48,7 @@ struct IfReq {
 
 pub(super) struct TunDevice {
     pub(super) fd: RawFd,
+    pub(super) vnet_hdr: bool,
 }
 
 impl Drop for TunDevice {
@@ -46,15 +62,50 @@ impl Drop for TunDevice {
 }
 
 pub(super) fn open_tun_multi(name: &str) -> Result<TunDevice, String> {
-    // First queue / single queue creation with IFF_MULTI_QUEUE enabled.
-    open_tun_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE)
+    // First queue / single queue creation with IFF_MULTI_QUEUE enabled. Try
+    // vnet_hdr + TCP offloads first; if the kernel rejects TUNSETOFFLOAD,
+    // recreate the interface without vnet headers so callers can fall back to
+    // plain packet reads/writes.
+    match open_tun_vnet(name) {
+        Ok(dev) => Ok(dev),
+        Err(_) => open_tun_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE, false),
+    }
 }
 
-pub(super) fn open_tun_extra_queue(name: &str) -> Result<TunDevice, String> {
-    open_tun_with_flags(name, IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE)
+pub(super) fn open_tun_extra_queue(name: &str, vnet_hdr: bool) -> Result<TunDevice, String> {
+    let mut flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE;
+    if vnet_hdr {
+        flags |= IFF_VNET_HDR;
+    }
+    open_tun_with_flags(name, flags, vnet_hdr)
 }
 
-fn open_tun_with_flags(name: &str, flags: libc::c_short) -> Result<TunDevice, String> {
+fn open_tun_vnet(name: &str) -> Result<TunDevice, String> {
+    let dev = open_tun_with_flags(
+        name,
+        IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE | IFF_VNET_HDR,
+        true,
+    )?;
+    let rc = unsafe {
+        libc::ioctl(
+            dev.fd,
+            TUNSETOFFLOAD as _,
+            TUN_OFFLOAD_FLAGS as libc::c_ulong,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        drop(dev);
+        return Err(format!("TUNSETOFFLOAD({name}): {err}"));
+    }
+    Ok(dev)
+}
+
+fn open_tun_with_flags(
+    name: &str,
+    flags: libc::c_short,
+    vnet_hdr: bool,
+) -> Result<TunDevice, String> {
     let cpath = std::ffi::CString::new("/dev/net/tun").unwrap();
     let fd = unsafe {
         libc::open(
@@ -85,7 +136,7 @@ fn open_tun_with_flags(name: &str, flags: libc::c_short) -> Result<TunDevice, St
         unsafe { libc::close(fd) };
         return Err(format!("TUNSETIFF({name}): {err}"));
     }
-    Ok(TunDevice { fd })
+    Ok(TunDevice { fd, vnet_hdr })
 }
 
 pub(super) fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
@@ -101,6 +152,280 @@ pub(super) fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
         }
         return Ok(n as usize == data.len());
     }
+}
+
+#[inline]
+fn sum16(data: &[u8], mut sum: u32) -> u32 {
+    let mut chunks = data.chunks_exact(2);
+    for c in chunks.by_ref() {
+        sum = sum.wrapping_add(u16::from_be_bytes([c[0], c[1]]) as u32);
+    }
+    if let Some(&b) = chunks.remainder().first() {
+        sum = sum.wrapping_add((b as u32) << 8);
+    }
+    sum
+}
+
+#[inline]
+fn fold16(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+pub(super) fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    checksum_invert(header, 0)
+}
+
+pub(super) fn tcp_pseudo_folded_sum(
+    packet: &[u8],
+    iph_len: usize,
+    is_v6: bool,
+    transport_len: u16,
+) -> Option<u16> {
+    let (addr_offset, addr_len) = if is_v6 {
+        (8usize, 16usize)
+    } else {
+        (12usize, 4usize)
+    };
+    if packet.len() < addr_offset + addr_len * 2 || iph_len > packet.len() {
+        return None;
+    }
+    let src = &packet[addr_offset..addr_offset + addr_len];
+    let dst = &packet[addr_offset + addr_len..addr_offset + addr_len * 2];
+    Some(fold16(pseudo_sum(IPPROTO_TCP, src, dst, transport_len)))
+}
+
+fn checksum_invert(data: &[u8], initial: u32) -> u16 {
+    !fold16(sum16(data, initial))
+}
+
+#[inline]
+fn pseudo_sum(proto: u8, src: &[u8], dst: &[u8], len: u16) -> u32 {
+    let mut sum = sum16(src, 0);
+    sum = sum16(dst, sum);
+    sum = sum.wrapping_add(proto as u32);
+    sum = sum.wrapping_add(len as u32);
+    sum
+}
+
+pub(super) fn ip_packet_checksum_valid(
+    packet: &[u8],
+    iph_len: usize,
+    proto: u8,
+    is_v6: bool,
+) -> bool {
+    if packet.len() < iph_len {
+        return false;
+    }
+    let addr_offset = if is_v6 { 8 } else { 12 };
+    let addr_len = if is_v6 { 16 } else { 4 };
+    if packet.len() < addr_offset + addr_len * 2 {
+        return false;
+    }
+    let src = &packet[addr_offset..addr_offset + addr_len];
+    let dst = &packet[addr_offset + addr_len..addr_offset + addr_len * 2];
+    let len = (packet.len() - iph_len) as u16;
+    let psum = pseudo_sum(proto, src, dst, len);
+    fold16(sum16(&packet[iph_len..], psum)) == 0xffff
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct VirtioNetHdr {
+    pub(super) flags: u8,
+    pub(super) gso_type: u8,
+    pub(super) hdr_len: u16,
+    pub(super) gso_size: u16,
+    pub(super) csum_start: u16,
+    pub(super) csum_offset: u16,
+}
+
+impl VirtioNetHdr {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < VIRTIO_NET_HDR_LEN {
+            return None;
+        }
+        Some(Self {
+            flags: bytes[0],
+            gso_type: bytes[1],
+            hdr_len: u16::from_le_bytes([bytes[2], bytes[3]]),
+            gso_size: u16::from_le_bytes([bytes[4], bytes[5]]),
+            csum_start: u16::from_le_bytes([bytes[6], bytes[7]]),
+            csum_offset: u16::from_le_bytes([bytes[8], bytes[9]]),
+        })
+    }
+
+    pub(super) fn encode(&self, out: &mut [u8]) {
+        out[0] = self.flags;
+        out[1] = self.gso_type;
+        out[2..4].copy_from_slice(&self.hdr_len.to_le_bytes());
+        out[4..6].copy_from_slice(&self.gso_size.to_le_bytes());
+        out[6..8].copy_from_slice(&self.csum_start.to_le_bytes());
+        out[8..10].copy_from_slice(&self.csum_offset.to_le_bytes());
+    }
+}
+
+fn gso_none_checksum(packet: &mut [u8], csum_start: u16, csum_offset: u16) -> bool {
+    let start = csum_start as usize;
+    let at = start + csum_offset as usize;
+    if at + 2 > packet.len() {
+        return false;
+    }
+    let initial = u16::from_be_bytes([packet[at], packet[at + 1]]) as u32;
+    packet[at] = 0;
+    packet[at + 1] = 0;
+    let csum = checksum_invert(&packet[start..], initial);
+    packet[at..at + 2].copy_from_slice(&csum.to_be_bytes());
+    true
+}
+
+fn split_gso_packet(packet: &[u8], hdr: VirtioNetHdr, out: &mut Vec<Vec<u8>>) -> bool {
+    if packet.is_empty() {
+        return false;
+    }
+    let is_v6 = match packet[0] >> 4 {
+        4 => false,
+        6 => true,
+        _ => return false,
+    };
+    let iph_len = hdr.csum_start as usize;
+    let hdr_len = hdr.hdr_len as usize;
+    let gso_size = hdr.gso_size as usize;
+    let csum_at = iph_len + hdr.csum_offset as usize;
+    if gso_size == 0
+        || iph_len < 20
+        || hdr_len < iph_len
+        || hdr_len > packet.len()
+        || csum_at + 2 > packet.len()
+    {
+        return false;
+    }
+    let (proto, is_tcp) = match hdr.gso_type {
+        VIRTIO_NET_HDR_GSO_TCPV4 if !is_v6 => (IPPROTO_TCP, true),
+        VIRTIO_NET_HDR_GSO_TCPV6 if is_v6 => (IPPROTO_TCP, true),
+        VIRTIO_NET_HDR_GSO_UDP_L4 => (IPPROTO_UDP, false),
+        _ => return false,
+    };
+    let (addr_offset, addr_len) = if is_v6 {
+        (8usize, 16usize)
+    } else {
+        (12usize, 4usize)
+    };
+    if packet.len() < addr_offset + addr_len * 2
+        || (is_tcp && hdr_len < iph_len + 20)
+        || (!is_tcp && hdr_len < iph_len + 8)
+    {
+        return false;
+    }
+    let first_seq = if is_tcp {
+        u32::from_be_bytes([
+            packet[iph_len + 4],
+            packet[iph_len + 5],
+            packet[iph_len + 6],
+            packet[iph_len + 7],
+        ])
+    } else {
+        0
+    };
+    let mut next_data = hdr_len;
+    let mut index = 0usize;
+    while next_data < packet.len() {
+        let next_end = (next_data + gso_size).min(packet.len());
+        let seg_data_len = next_end - next_data;
+        let total_len = hdr_len + seg_data_len;
+        let mut seg = vec![0u8; total_len];
+        seg[..iph_len].copy_from_slice(&packet[..iph_len]);
+        if !is_v6 {
+            if index > 0 {
+                let id = u16::from_be_bytes([seg[4], seg[5]]).wrapping_add(index as u16);
+                seg[4..6].copy_from_slice(&id.to_be_bytes());
+            }
+            seg[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            seg[10] = 0;
+            seg[11] = 0;
+            let ip_csum = checksum_invert(&seg[..iph_len], 0);
+            seg[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        } else {
+            let payload_len = (total_len - iph_len) as u16;
+            seg[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        }
+        seg[iph_len..hdr_len].copy_from_slice(&packet[iph_len..hdr_len]);
+        if is_tcp {
+            let seq = first_seq.wrapping_add((gso_size as u32).wrapping_mul(index as u32));
+            seg[iph_len + 4..iph_len + 8].copy_from_slice(&seq.to_be_bytes());
+            if next_end != packet.len() {
+                seg[iph_len + 13] &= !0x09; // FIN | PSH
+            }
+        } else {
+            let udp_len = (seg_data_len + hdr_len - iph_len) as u16;
+            seg[iph_len + 4..iph_len + 6].copy_from_slice(&udp_len.to_be_bytes());
+        }
+        seg[hdr_len..].copy_from_slice(&packet[next_data..next_end]);
+        let tlen = (hdr_len - iph_len + seg_data_len) as u16;
+        let psum = {
+            let src = &seg[addr_offset..addr_offset + addr_len];
+            let dst = &seg[addr_offset + addr_len..addr_offset + addr_len * 2];
+            pseudo_sum(proto, src, dst, tlen)
+        };
+        seg[csum_at] = 0;
+        seg[csum_at + 1] = 0;
+        let csum = checksum_invert(&seg[iph_len..], psum);
+        seg[csum_at..csum_at + 2].copy_from_slice(&csum.to_be_bytes());
+        out.push(seg);
+        next_data += gso_size;
+        index += 1;
+    }
+    true
+}
+
+/// Perform one nonblocking TUN read and append one or more plaintext packets
+/// (splitting virtio GSO super-packets when TUN offload is enabled).
+pub(super) fn read_tun_packets(
+    fd: RawFd,
+    vnet_hdr: bool,
+    buf: &mut [u8],
+    out: &mut Vec<Vec<u8>>,
+) -> io::Result<usize> {
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let n = n as usize;
+    if !vnet_hdr {
+        out.push(buf[..n].to_vec());
+        return Ok(n);
+    }
+    if n < VIRTIO_NET_HDR_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short virtio net header",
+        ));
+    }
+    let hdr = VirtioNetHdr::decode(&buf[..VIRTIO_NET_HDR_LEN])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad virtio net header"))?;
+    let packet = &buf[VIRTIO_NET_HDR_LEN..n];
+    if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+        let mut pkt = packet.to_vec();
+        if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
+            && !gso_none_checksum(&mut pkt, hdr.csum_start, hdr.csum_offset)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid virtio checksum metadata",
+            ));
+        }
+        out.push(pkt);
+    } else if !split_gso_packet(packet, hdr, out) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid virtio GSO packet",
+        ));
+    }
+    Ok(n)
 }
 
 pub(super) fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -598,15 +923,23 @@ mod batch_io_tests {
         let sent = send_scratch.send_batch(sender.as_raw_fd(), &batch);
         assert_eq!(sent, expected.len());
         let mut got: Vec<Vec<u8>> = Vec::new();
+        let mut total_msgs = 0usize;
+        let mut bufs: Vec<Vec<u8>> = (0..32).map(|_| vec![0u8; 65535]).collect();
+        let mut scratch = RecvBatchScratch::new(32);
+        let mut out = Vec::new();
         for _ in 0..20 {
-            for (_, data) in recv_batch(&recv_sock, 32) {
-                got.push(data);
+            let n = recv_batch_into(&mut scratch, &recv_sock, &mut bufs, &mut out);
+            total_msgs += n;
+            for &(src, idx, off, len) in &out {
+                let _ = src;
+                got.push(bufs[idx][off..off + len].to_vec());
             }
             if got.len() >= expected.len() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(total_msgs >= 1 && total_msgs <= expected.len());
         assert_eq!(got, expected);
     }
 

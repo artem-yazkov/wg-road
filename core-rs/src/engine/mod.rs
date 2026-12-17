@@ -1,6 +1,6 @@
 //! Protocol engine: peers, handshakes, sessions, queues and timers without any OS I/O.
 mod batch;
-pub(crate) use batch::{IncomingPrep, OutgoingPrep};
+pub(crate) use batch::{IncomingDelivery, IncomingPrep, OutgoingPrep};
 mod cookie;
 mod peer;
 mod protocol;
