@@ -70,7 +70,9 @@ chmod +x /bench/impl
 if [ "${NAME}" = "wireguard-go" ]; then
     /bench/impl -f wg0 >/tmp/impl.log 2>&1 &
 else
-    /bench/impl -f wg0 >/tmp/impl.log 2>&1 &
+    # Containers have no login name, so boringtun-cli cannot drop privileges
+    # and exits unless this is disabled.
+    /bench/impl -f --disable-drop-privileges wg0 >/tmp/impl.log 2>&1 &
 fi
 for _ in \$(seq 1 200); do
     [ -S /var/run/wireguard/wg0.sock ] && break
