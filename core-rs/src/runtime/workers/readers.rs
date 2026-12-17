@@ -9,6 +9,7 @@ use super::super::network::helper_socket_path;
 use super::super::uapi::{DynamicState, ShardTask};
 use super::pool::PacketPool;
 use super::spawn_guarded;
+use super::tx_lanes::{TxBatch, TxItem, TxLanes};
 use crate::engine::{ip_destination, Stats};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -224,9 +225,8 @@ pub(super) fn dispatch_tun_packet(
 pub(super) fn tun_reader_loop(
     tun_fd: RawFd,
     vnet_hdr: bool,
-    shard_senders: Vec<SyncSender<ShardTask>>,
+    tx_lanes: Arc<TxLanes>,
     dynamic_state: Arc<RwLock<DynamicState>>,
-    workers: usize,
     stop: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
 ) {
@@ -234,7 +234,8 @@ pub(super) fn tun_reader_loop(
     let mut read_packets: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
     let mut free_pkts: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE * 2);
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(16);
-    let mut shard_batches: Vec<Vec<Vec<u8>>> = (0..workers)
+    let lane_count = tx_lanes.lane_count();
+    let mut lane_batches: Vec<Vec<TxItem>> = (0..lane_count)
         .map(|_| Vec::with_capacity(TUN_READ_BATCH_SIZE))
         .collect();
     while !stop.load(Ordering::Relaxed) {
@@ -290,9 +291,12 @@ pub(super) fn tun_reader_loop(
                                 let global_peer =
                                     state_ref.and_then(|st| st.route_table.lookup(dst));
                                 if let Some(global_peer) = global_peer {
-                                    let shard = global_peer % workers;
-                                    if let Some(items) = shard_batches.get_mut(shard) {
-                                        items.push(pkt);
+                                    let lane = tx_lanes.lane_for(&pkt);
+                                    if let Some(items) = lane_batches.get_mut(lane) {
+                                        items.push(TxItem {
+                                            peer_global: global_peer,
+                                            packet: pkt,
+                                        });
                                     }
                                 }
                             }
@@ -315,26 +319,20 @@ pub(super) fn tun_reader_loop(
             if fatal {
                 break;
             }
-            for (shard, packets) in shard_batches.iter_mut().enumerate() {
-                if packets.is_empty() {
+            for (lane, items) in lane_batches.iter_mut().enumerate() {
+                if items.is_empty() {
                     continue;
                 }
-                let batch = std::mem::take(packets);
-                let dropped = batch.len() as u64;
-                if let Some(tx) = shard_senders.get(shard) {
-                    if tx
-                        .try_send(ShardTask::TunBatch {
-                            packets: batch,
-                            recycle: Some(recycle_tx.clone()),
-                        })
-                        .is_err()
-                    {
-                        queue_drops.fetch_add(dropped, Ordering::Relaxed);
-                    }
-                } else {
-                    queue_drops.fetch_add(dropped, Ordering::Relaxed);
-                }
-                *packets = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+                let batch_items = std::mem::take(items);
+                tx_lanes.send_batch(
+                    lane,
+                    TxBatch {
+                        items: batch_items,
+                        recycle: Some(recycle_tx.clone()),
+                    },
+                    &queue_drops,
+                );
+                *items = Vec::with_capacity(TUN_READ_BATCH_SIZE);
             }
             if !read_any {
                 break;

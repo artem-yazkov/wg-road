@@ -88,6 +88,39 @@ impl OutgoingPrep {
 }
 
 impl Engine {
+    pub(crate) fn record_offloaded_tx(
+        &mut self,
+        peer_idx: usize,
+        now_ms: u64,
+        packets: u64,
+        bytes: u64,
+        out: &mut Vec<Action>,
+    ) -> Result<(), EngineError> {
+        let Some(peer) = self.peers.get_mut(peer_idx) else {
+            return Ok(());
+        };
+        peer.last_sent_ms = Some(now_ms);
+        peer.tx_packets += packets;
+        peer.tx_bytes += bytes;
+        self.stats.tx_packets += packets;
+        self.stats.tx_bytes += bytes;
+        let needs_rekey = self
+            .peers
+            .get(peer_idx)
+            .and_then(|p| p.current.as_ref())
+            .map(|s| {
+                s.is_initiator
+                    && (s.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
+                        || s.current_send_counter() > REKEY_AFTER_MESSAGES)
+            })
+            .unwrap_or(false);
+        if needs_rekey {
+            self.trigger_handshake(peer_idx, now_ms, out, false);
+        }
+        self.mark_schedule_dirty(peer_idx);
+        Ok(())
+    }
+
     pub(crate) fn prepare_incoming(
         &self,
         src: SocketAddr,
@@ -163,6 +196,7 @@ impl Engine {
                 Self::cache_remove_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_prev.local_index,
                 );
             }
@@ -170,6 +204,7 @@ impl Engine {
                 Self::cache_insert_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -182,6 +217,7 @@ impl Engine {
             Self::cache_insert_session(
                 &mut self.session_map,
                 &mut self.session_cache,
+                &mut self.session_version,
                 prep.ridx,
                 SessionRef {
                     peer: peer_idx,
@@ -286,13 +322,11 @@ impl Engine {
                 .current
                 .as_mut()
                 .ok_or(EngineError::Transport(TransportError::InvalidPacket))?;
-            if session.send_counter >= REJECT_AFTER_MESSAGES {
-                return Err(EngineError::Transport(TransportError::TooManyMessages));
-            }
-            counter = session.send_counter;
+            counter = session
+                .reserve_send_counter()
+                .map_err(EngineError::Transport)?;
             remote_index = session.remote_index;
             key = session.send_key_shared();
-            session.send_counter = session.send_counter.saturating_add(1);
             session.send_packets += 1;
             session.send_bytes += packet.len() as u64;
         }
@@ -358,7 +392,7 @@ impl Engine {
             .map(|s| {
                 s.is_initiator
                     && (s.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
-                        || s.send_counter > REKEY_AFTER_MESSAGES)
+                        || s.current_send_counter() > REKEY_AFTER_MESSAGES)
             })
             .unwrap_or(false);
         if needs_rekey {

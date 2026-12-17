@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use super::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -16,6 +16,7 @@ pub(crate) struct SessionEpoch {
     pub(crate) is_initiator: bool,
     pub(crate) generation: u64,
     pub(crate) confirmed: AtomicBool,
+    pub(crate) send_counter: Arc<AtomicU64>,
 }
 
 /// Immutable snapshot of the current session table and peer endpoints.
@@ -50,6 +51,7 @@ impl Engine {
                 is_initiator: session.is_initiator,
                 generation,
                 confirmed: AtomicBool::new(session.confirmed),
+                send_counter: session.send_counter_shared(),
             });
             by_index.insert(epoch.local_index, epoch.clone());
             by_peer.insert(peer_idx, epoch);

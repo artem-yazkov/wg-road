@@ -5,6 +5,7 @@ mod cookie;
 mod peer;
 mod protocol;
 mod snapshot;
+pub(crate) use snapshot::SessionEpoch;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -54,6 +55,7 @@ pub struct Engine {
     peer_by_pub: HashMap<Key32, usize>,
     session_map: HashMap<u32, SessionRef>,
     session_cache: Vec<Option<(u32, SessionRef)>>,
+    session_version: u64,
     initiator_map: HashMap<u32, usize>,
     routes: RouteTable,
     timer_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
@@ -245,6 +247,7 @@ impl Engine {
             peer_by_pub: HashMap::new(),
             session_map: HashMap::new(),
             session_cache: vec![None; 64],
+            session_version: 0,
             initiator_map: HashMap::new(),
             routes: RouteTable::new(),
             timer_heap: BinaryHeap::new(),
@@ -312,6 +315,7 @@ impl Engine {
         self.initiator_map.clear();
         self.session_map.clear();
         self.session_cache.fill(None);
+        self.session_version = self.session_version.wrapping_add(1);
         self.timer_heap.clear();
         self.tcp_fragments.clear();
         for deadline in &mut self.peer_deadlines {
@@ -444,6 +448,7 @@ impl Engine {
                 Self::cache_remove_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     sess.local_index,
                 );
             }
@@ -531,6 +536,7 @@ impl Engine {
                         Self::cache_remove_session(
                             &mut self.session_map,
                             &mut self.session_cache,
+                            &mut self.session_version,
                             sess.local_index,
                         );
                     }
@@ -672,20 +678,27 @@ impl Engine {
         (idx as usize) & 63
     }
 
+    pub(crate) fn session_version(&self) -> u64 {
+        self.session_version
+    }
+
     fn cache_insert_session(
         map: &mut HashMap<u32, SessionRef>,
         cache: &mut [Option<(u32, SessionRef)>],
+        version: &mut u64,
         idx: u32,
         sref: SessionRef,
     ) {
         map.insert(idx, sref);
         let slot = Self::session_cache_slot(idx);
         cache[slot] = Some((idx, sref));
+        *version = version.wrapping_add(1);
     }
 
     fn cache_remove_session(
         map: &mut HashMap<u32, SessionRef>,
         cache: &mut [Option<(u32, SessionRef)>],
+        version: &mut u64,
         idx: u32,
     ) {
         map.remove(&idx);
@@ -693,6 +706,7 @@ impl Engine {
         if matches!(cache[slot], Some((k, _)) if k == idx) {
             cache[slot] = None;
         }
+        *version = version.wrapping_add(1);
     }
 
     fn lookup_session(&self, idx: u32) -> Option<SessionRef> {

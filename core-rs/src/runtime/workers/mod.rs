@@ -7,6 +7,7 @@ mod readers;
 mod shard;
 #[cfg(test)]
 mod tests;
+mod tx_lanes;
 mod writer;
 
 use control::{
@@ -18,6 +19,7 @@ use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
 use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, WorkerShared};
+use tx_lanes::TxSnapshot;
 use writer::TunWriterPool;
 
 use super::handshake::{HandshakeGate, HandshakeQueue};
@@ -92,6 +94,7 @@ struct RuntimeThreads {
     tun_writer_handles: Vec<JoinHandle<()>>,
     crypto_handles: Vec<JoinHandle<()>>,
     analytics_handles: Vec<JoinHandle<()>>,
+    tx_lane_handles: Vec<JoinHandle<()>>,
     uapi_handle: Option<JoinHandle<()>>,
     helper_handle: Option<JoinHandle<()>>,
     joined: bool,
@@ -112,6 +115,7 @@ impl RuntimeThreads {
             tun_writer_handles: Vec::new(),
             crypto_handles: Vec::new(),
             analytics_handles: Vec::new(),
+            tx_lane_handles: Vec::new(),
             uapi_handle: None,
             helper_handle: None,
             joined: false,
@@ -160,6 +164,9 @@ impl RuntimeThreads {
             let _ = h.join();
         }
         for h in self.analytics_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.tx_lane_handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -370,6 +377,9 @@ fn event_loop(
     let send_udp_socket = Arc::new(RwLock::new(current_udps[0].clone()));
 
     let peer_metrics = Arc::new(PeerMetricsStore::new(workers));
+    let tx_snapshot: Arc<RwLock<Arc<TxSnapshot>>> = Arc::new(RwLock::new(Arc::new(TxSnapshot {
+        sessions: HashMap::new(),
+    })));
     let uapi_stop = Arc::new(AtomicBool::new(false));
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
     let packet_pool = Arc::new(PacketPool::new());
@@ -456,6 +466,7 @@ fn event_loop(
             crypto: crypto_pool.clone(),
             analytics: analytics_shards[shard].clone(),
             analytics_tx,
+            tx_snapshot: tx_snapshot.clone(),
             stats_slots: stats_shared.clone(),
             peer_metrics: peer_metrics.clone(),
             queue_drops: queue_drops.clone(),
@@ -479,6 +490,21 @@ fn event_loop(
         threads.shard_senders.push(tx);
         threads.shard_handles.push(handle);
     }
+
+    let (tx_lanes, tx_lane_handles) = tx_lanes::spawn(
+        workers,
+        tx_snapshot.clone(),
+        packet_pool.clone(),
+        send_udp_socket.clone(),
+        threads.shard_senders.clone(),
+        queue_drops.clone(),
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+        start,
+    )
+    .map_err(|e| format!("spawn TX lanes: {e}"))?;
+    threads.tx_lane_handles = tx_lane_handles;
 
     // Spawn handshake preprocessing workers.
     let gate = match HandshakeGate::new(
@@ -534,28 +560,18 @@ fn event_loop(
         threads.udp_reader_stops.push(stop_reader);
     }
     for tun_dev in &tuns {
-        let senders: Vec<SyncSender<ShardTask>> = threads.shard_senders.clone();
         let state = dynamic_state.clone();
         let stop_reader = stop.clone();
         let fd = tun_dev.fd;
         let vnet_hdr = tun_dev.vnet_hdr;
         let queue_drops_reader = queue_drops.clone();
+        let lanes = tx_lanes.clone();
         let handle = spawn_guarded(
             "wg-tun-reader",
             stop_reader.clone(),
             panicked.clone(),
             Some(ready_flag.clone()),
-            move || {
-                tun_reader_loop(
-                    fd,
-                    vnet_hdr,
-                    senders,
-                    state,
-                    workers,
-                    stop_reader,
-                    queue_drops_reader,
-                )
-            },
+            move || tun_reader_loop(fd, vnet_hdr, lanes, state, stop_reader, queue_drops_reader),
         )
         .map_err(|e| format!("spawn TUN reader: {e}"))?;
         threads.tun_reader_handles.push(handle);

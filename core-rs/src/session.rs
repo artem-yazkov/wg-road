@@ -3,6 +3,7 @@
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
 use crate::crypto::{aead_decrypt_in_place_combined, aead_encrypt_in_place, Key32};
 use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -145,6 +146,7 @@ pub struct Session {
     pub recv_key: Key32,
     send_key_shared: Arc<Zeroizing<Key32>>,
     recv_key_shared: Arc<Zeroizing<Key32>>,
+    send_counter_shared: Arc<AtomicU64>,
     /// Next transport send counter.
     pub send_counter: u64,
     /// Receive anti-replay window.
@@ -187,6 +189,7 @@ impl Session {
             remote_index,
             send_key_shared: Arc::new(Zeroizing::new(send_key)),
             recv_key_shared: Arc::new(Zeroizing::new(recv_key)),
+            send_counter_shared: Arc::new(AtomicU64::new(0)),
             send_key,
             recv_key,
             send_counter: 0,
@@ -207,6 +210,31 @@ impl Session {
 
     pub(crate) fn recv_key_shared(&self) -> Arc<Zeroizing<Key32>> {
         self.recv_key_shared.clone()
+    }
+
+    pub(crate) fn send_counter_shared(&self) -> Arc<AtomicU64> {
+        self.send_counter_shared.clone()
+    }
+
+    pub(crate) fn current_send_counter(&self) -> u64 {
+        self.send_counter
+            .max(self.send_counter_shared.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn reserve_send_counter(&mut self) -> Result<u64, TransportError> {
+        let shared = self.send_counter_shared.load(Ordering::Relaxed);
+        if self.send_counter > shared {
+            self.send_counter_shared
+                .store(self.send_counter, Ordering::Relaxed);
+        }
+        let cur = self.send_counter_shared.load(Ordering::Relaxed);
+        if cur >= REJECT_AFTER_MESSAGES {
+            self.send_counter = cur;
+            return Err(TransportError::TooManyMessages);
+        }
+        let counter = self.send_counter_shared.fetch_add(1, Ordering::Relaxed);
+        self.send_counter = counter.saturating_add(1);
+        Ok(counter)
     }
 
     /// Return session age at the given time.
@@ -238,9 +266,6 @@ impl Session {
         if self.is_expired(now_ms) {
             return Err(TransportError::TooOld);
         }
-        if self.send_counter >= REJECT_AFTER_MESSAGES {
-            return Err(TransportError::TooManyMessages);
-        }
         if plaintext.len() > 65535 - 32 {
             return Err(TransportError::TooLarge);
         }
@@ -250,7 +275,7 @@ impl Session {
         if ciphertext_len + 16 > 65535 {
             return Err(TransportError::TooLarge);
         }
-        let counter = self.send_counter;
+        let counter = self.reserve_send_counter()?;
         out.clear();
         out.reserve(16 + padded_len + 16);
         out.resize(16 + padded_len, 0);
@@ -263,7 +288,6 @@ impl Session {
         out[1..4].fill(0);
         out[4..8].copy_from_slice(&self.remote_index.to_le_bytes());
         out[8..16].copy_from_slice(&counter.to_le_bytes());
-        self.send_counter = self.send_counter.saturating_add(1);
         self.send_packets += 1;
         self.send_bytes += plaintext.len() as u64;
         Ok(())

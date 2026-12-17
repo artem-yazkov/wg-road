@@ -6,6 +6,7 @@ use super::super::uapi::{DynamicState, PeerMetricsStore, ShardTask, UapiPeerMetr
 use super::super::SharedIdentity;
 use super::crypto::{CryptoJob, CryptoPool, CryptoResult};
 use super::spawn_guarded;
+use super::tx_lanes::{TxSession, TxSnapshot};
 use super::writer::{TunPacket, TunWriterPool};
 use crate::engine::{ip_source, Action, Engine, IncomingDelivery, PeerConfig, Stats};
 use crate::handshake::process_initiation;
@@ -89,6 +90,7 @@ pub(super) struct WorkerShared {
     pub(super) engine_drops: Arc<AtomicU64>,
     pub(super) state: Arc<RwLock<DynamicState>>,
     pub(super) analytics_tx: SyncSender<(u64, Vec<AnalyticsEvent>)>,
+    pub(super) tx_snapshot: Arc<RwLock<Arc<TxSnapshot>>>,
 }
 
 fn prepare_udp_jobs(
@@ -337,6 +339,7 @@ pub(super) fn shard_worker(
     let mut pending_tx_recycle: Option<SyncSender<Vec<Vec<u8>>>> = None;
     let mut deliveries: Vec<IncomingDelivery> = Vec::new();
     let mut inflight: Option<super::crypto::CryptoBatch> = None;
+    let mut last_tx_version = u64::MAX;
     let mut tun_out_batches: Vec<Vec<TunPacket>> = (0..shared.tun_writers.writer_count())
         .map(|_| Vec::new())
         .collect();
@@ -465,6 +468,32 @@ pub(super) fn shard_worker(
                         );
                     }
                 }
+                ShardTask::TxOffloaded {
+                    global_id,
+                    packets,
+                    bytes,
+                    tcp,
+                } => {
+                    if let Some(&local_idx) = global_to_local.get(&global_id) {
+                        let now = start.elapsed().as_millis() as u64;
+                        let traffic = peer_traffic.entry(local_idx).or_default();
+                        traffic.tx_packets += packets;
+                        traffic.tx_bytes += bytes;
+                        for pkt in tcp {
+                            analytics_events.push(AnalyticsEvent::Parsed {
+                                peer: global_id,
+                                tcp: pkt,
+                            });
+                        }
+                        let _ = engine.record_offloaded_tx(
+                            local_idx,
+                            now,
+                            packets,
+                            bytes,
+                            &mut actions,
+                        );
+                    }
+                }
                 ShardTask::RemovePeer { global_id } => {
                     if let Some(local_idx) = global_to_local.remove(&global_id) {
                         let _ = engine.remove_peer(local_idx);
@@ -530,7 +559,6 @@ pub(super) fn shard_worker(
         }
         udp_batch.clear();
         send_meta.clear();
-        analytics_events.clear();
         for action in actions.drain(..) {
             match action {
                 Action::SendDatagram {
@@ -645,6 +673,24 @@ pub(super) fn shard_worker(
                 );
                 prev_dropped = st.dropped;
             }
+        }
+        if engine.session_version() != last_tx_version {
+            let version = engine.session_version();
+            let table = engine.build_session_snapshot(version);
+            let mut sessions = HashMap::new();
+            for (local_idx, epoch) in table.by_peer {
+                if let Some(&global) = local_to_global.get(local_idx) {
+                    if global != usize::MAX {
+                        if let Some(&endpoint) = table.endpoints.get(&local_idx) {
+                            sessions.insert(global, TxSession { epoch, endpoint });
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shared.tx_snapshot.write() {
+                *guard = Arc::new(TxSnapshot { sessions });
+            }
+            last_tx_version = version;
         }
         if now_ms.saturating_sub(last_stats_pub) >= 100 || shutdown {
             last_stats_pub = now_ms;

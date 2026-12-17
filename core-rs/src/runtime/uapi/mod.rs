@@ -888,6 +888,12 @@ pub(super) enum ShardTask {
         packets: Vec<Vec<u8>>,
         recycle: Option<SyncSender<Vec<Vec<u8>>>>,
     },
+    TxOffloaded {
+        global_id: usize,
+        packets: u64,
+        bytes: u64,
+        tcp: Vec<crate::tcp::TcpPacket>,
+    },
     AddPeer {
         global_id: usize,
         peer: RuntimePeer,

@@ -175,7 +175,7 @@ impl Engine {
                         .map(|s| {
                             s.is_initiator
                                 && (s.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
-                                    || s.send_counter > REKEY_AFTER_MESSAGES)
+                                    || s.current_send_counter() > REKEY_AFTER_MESSAGES)
                         })
                         .unwrap_or(false);
                     if needs_rekey {
@@ -356,6 +356,7 @@ impl Engine {
                 Self::cache_remove_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old.local_index,
                 );
             }
@@ -364,6 +365,7 @@ impl Engine {
         Self::cache_insert_session(
             &mut self.session_map,
             &mut self.session_cache,
+            &mut self.session_version,
             new_next_idx,
             SessionRef {
                 peer: peer_idx,
@@ -428,6 +430,7 @@ impl Engine {
                 Self::cache_remove_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_prev.local_index,
                 );
             }
@@ -435,6 +438,7 @@ impl Engine {
                 Self::cache_insert_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -454,6 +458,7 @@ impl Engine {
         Self::cache_insert_session(
             &mut self.session_map,
             &mut self.session_cache,
+            &mut self.session_version,
             new_idx,
             SessionRef {
                 peer: peer_idx,
@@ -560,6 +565,7 @@ impl Engine {
                 Self::cache_remove_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_prev.local_index,
                 );
             }
@@ -567,6 +573,7 @@ impl Engine {
                 Self::cache_insert_session(
                     &mut self.session_map,
                     &mut self.session_cache,
+                    &mut self.session_version,
                     old_cur.local_index,
                     SessionRef {
                         peer: peer_idx,
@@ -579,6 +586,7 @@ impl Engine {
             Self::cache_insert_session(
                 &mut self.session_map,
                 &mut self.session_cache,
+                &mut self.session_version,
                 ridx,
                 SessionRef {
                     peer: peer_idx,
@@ -683,6 +691,7 @@ impl Engine {
                         Self::cache_remove_session(
                             &mut self.session_map,
                             &mut self.session_cache,
+                            &mut self.session_version,
                             s.local_index,
                         );
                     }
