@@ -30,6 +30,12 @@ pub(super) enum AnalyticsEvent {
     Reassemble { peer: usize, packet: Vec<u8> },
 }
 
+pub(super) enum AnalyticsInput {
+    Events(Vec<AnalyticsEvent>),
+    Parsed(Vec<(usize, TcpPacket)>),
+    Raw(Vec<(usize, TunPacket)>),
+}
+
 type SendMeta = Option<(usize, usize, usize, Option<TcpPacket>)>;
 
 const UDP_SEND_FLUSH_BATCH: usize = 128;
@@ -90,7 +96,7 @@ pub(super) struct WorkerShared {
     pub(super) queue_drops: Arc<AtomicU64>,
     pub(super) engine_drops: Arc<AtomicU64>,
     pub(super) state: Arc<RwLock<DynamicState>>,
-    pub(super) analytics_tx: SyncSender<(u64, Vec<AnalyticsEvent>)>,
+    pub(super) analytics_tx: SyncSender<(u64, AnalyticsInput)>,
     pub(super) tx_snapshot: Arc<RwLock<Arc<TxSnapshot>>>,
     pub(super) rx_snapshot: Arc<RwLock<Arc<RxSnapshot>>>,
 }
@@ -524,19 +530,12 @@ pub(super) fn shard_worker(
                     global_id,
                     packets,
                     bytes,
-                    tcp,
                 } => {
                     if let Some(&local_idx) = global_to_local.get(&global_id) {
                         let now = start.elapsed().as_millis() as u64;
                         let traffic = peer_traffic.entry(local_idx).or_default();
                         traffic.tx_packets += packets;
                         traffic.tx_bytes += bytes;
-                        for pkt in tcp {
-                            analytics_events.push(AnalyticsEvent::Parsed {
-                                peer: global_id,
-                                tcp: pkt,
-                            });
-                        }
                         let _ = engine.record_offloaded_tx(
                             local_idx,
                             now,
@@ -550,7 +549,6 @@ pub(super) fn shard_worker(
                     global_id,
                     packets,
                     bytes,
-                    tcp,
                     endpoint,
                 } => {
                     if let Some(&local_idx) = global_to_local.get(&global_id) {
@@ -558,12 +556,6 @@ pub(super) fn shard_worker(
                         let traffic = peer_traffic.entry(local_idx).or_default();
                         traffic.rx_packets += packets;
                         traffic.rx_bytes += bytes;
-                        for pkt in tcp {
-                            analytics_events.push(AnalyticsEvent::Parsed {
-                                peer: global_id,
-                                tcp: pkt,
-                            });
-                        }
                         let _ =
                             engine.record_offloaded_rx(local_idx, now, packets, bytes, endpoint);
                     }
@@ -711,10 +703,13 @@ pub(super) fn shard_worker(
         );
         if !analytics_events.is_empty() {
             let batch = std::mem::take(&mut analytics_events);
-            match shared.analytics_tx.try_send((now_ms, batch)) {
+            match shared
+                .analytics_tx
+                .try_send((now_ms, AnalyticsInput::Events(batch)))
+            {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full((_now, batch)))
-                | Err(mpsc::TrySendError::Disconnected((_now, batch))) => {
+                Err(mpsc::TrySendError::Full((_now, AnalyticsInput::Events(batch))))
+                | Err(mpsc::TrySendError::Disconnected((_now, AnalyticsInput::Events(batch)))) => {
                     if let Ok(mut a) = shared.analytics.lock() {
                         for event in &batch {
                             match event {
@@ -728,6 +723,7 @@ pub(super) fn shard_worker(
                         }
                     }
                 }
+                Err(_) => {}
             }
         }
         {

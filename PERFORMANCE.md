@@ -204,3 +204,34 @@ per-packet session/route lookup and crypto-batch channel overhead.
 
 Record for each benchmark release: commit hash, date, kernel, CPU model,
 Rust/Docker versions, MTU, worker/stream counts and raw command output.
+
+## Data-plane fast-path pass (2026-12-17)
+
+- **Zero-copy I/O buffers**: UDP reader receives directly into pooled buffers
+  (with shared backing for GRO segments), TUN reader reads directly into pooled
+  buffers at a headroom offset, and the writer recycles buffers back into the
+  shared pool.
+- **Offloaded analytics**: RX writer threads parse TCP headers while doing GRO
+  and forward parsed `TcpPacket`s directly to analytics workers; TX analytics
+  bypasses the shard event path. Analytics maps use a small fast hasher.
+- **Session-pinned RX lanes** with batched, O(1)-ring replay window updates
+  (no cross-lane replay contention; `WG_RX_LANES` still allows 2-4 lanes).
+- **Inline TX fast path**: TUN reader threads split GSO, encrypt in place and
+  send UDP GSO directly (separate TX lane and UDP batcher threads removed);
+  split GSO checksums are fused with copying.
+- **TUN multiqueue offload fix**: `TUNSETOFFLOAD` is now applied to every extra
+  TUN queue fd, so GSO super-packets are received on all queues.
+- **RX writer**: GRO flow maps switched to a fast hasher; redundant per-packet
+  TCP/UDP checksum validation removed; direct ACK/non-GRO writes skip GRO-table
+  work.
+
+Back-to-back direct-bridge comparison (`BENCH_DURATION=5 BENCH_STREAMS=4`,
+glibc build, 6 reps, host load average ~3.6):
+
+| Implementation | Mean Gbps | Range Gbps |
+|---|---:|---:|
+| `wg-road` | 6.509 | 6.235 - 6.803 |
+| `wireguard-go` | 5.774 | 5.477 - 6.013 |
+
+This puts `wg-road` ahead of `wireguard-go` on the same host (about 1.13x), up
+from ~3.6 Gbps before the RX/TX fast-path work.

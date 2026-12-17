@@ -892,13 +892,11 @@ pub(super) enum ShardTask {
         global_id: usize,
         packets: u64,
         bytes: u64,
-        tcp: Vec<crate::tcp::TcpPacket>,
     },
     RxOffloaded {
         global_id: usize,
         packets: u64,
         bytes: u64,
-        tcp: Vec<crate::tcp::TcpPacket>,
         endpoint: Option<SocketAddr>,
     },
     AddPeer {

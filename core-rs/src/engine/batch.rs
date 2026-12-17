@@ -205,11 +205,10 @@ impl Engine {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
                 };
-                if !replay.would_accept(prep.counter) {
+                if !replay.check_and_mark(prep.counter) {
                     self.stats.dropped += 1;
                     return Err(EngineError::Transport(TransportError::Replay));
                 }
-                replay.mark(prep.counter);
                 session.replay = replay.clone();
             }
             session.recv_packets += 1;

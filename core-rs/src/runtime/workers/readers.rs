@@ -2,15 +2,14 @@
 
 use super::super::handshake::{HandshakeFrontend, HandshakeGate, HandshakeQueue};
 use super::super::io::{
-    open_tun_multi, read_tun_packets, recv_batch_into, RecvBatchScratch, TunDevice,
-    VIRTIO_NET_HDR_LEN,
+    open_tun_multi, read_tun_direct, recv_batch_msgs, RecvBatchScratch, TunDevice,
 };
 use super::super::network::helper_socket_path;
 use super::super::uapi::{DynamicState, ShardTask};
 use super::pool::PacketPool;
-use super::rx_lanes::{RxBatch, RxLanes};
+use super::rx_lanes::{RxBatch, RxDatagram, RxLanes};
 use super::spawn_guarded;
-use super::tx_lanes::{TxBatch, TxItem, TxLanes};
+use super::tx_lanes::{TxContext, TxItem};
 use crate::engine::{ip_destination, Stats};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -19,12 +18,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const UDP_RECV_BATCH_SIZE: usize = 32;
+const UDP_RECV_BATCH_SIZE: usize = 64;
 const TUN_READ_BATCH_SIZE: usize = 64;
 
 fn udp_shard_for(data: &[u8], workers: usize) -> Option<usize> {
@@ -50,8 +49,6 @@ pub(super) fn dispatch_udp_buf(
     src: SocketAddr,
     workers: usize,
     batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
-    rx_lanes: &RxLanes,
-    rx_batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
     free_bufs: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
     frontend: &HandshakeFrontend,
@@ -63,18 +60,6 @@ pub(super) fn dispatch_udp_buf(
     if msg_type == 1 {
         let now_ms = start.elapsed().as_millis() as u64;
         frontend.handle_initiation(src, data, now_ms, queue_drops);
-        return;
-    }
-    if msg_type == 4 && rx_lanes.lane_count() > 0 {
-        let lane = rx_lanes.lane_for(data);
-        if let Some(items) = rx_batches.get_mut(lane) {
-            let mut buf = free_bufs.pop().unwrap_or_default();
-            buf.clear();
-            buf.extend_from_slice(data);
-            items.push((src, buf));
-        } else {
-            queue_drops.fetch_add(1, Ordering::Relaxed);
-        }
         return;
     }
     if let Some(shard) = udp_shard_for(data, workers) {
@@ -122,23 +107,31 @@ pub(super) fn udp_reader_loop(
     start: Instant,
 ) {
     let fd = udp.as_raw_fd();
-    // Reuse large packet buffers across recvmmsg calls instead of allocating
-    // and zeroing them on every receive iteration.
-    let mut recv_bufs: Vec<Vec<u8>> = (0..UDP_RECV_BATCH_SIZE).map(|_| vec![0u8; 65535]).collect();
+    const UDP_DATAGRAM_MAX: usize = 65535;
+    // Buffers whose spare capacity is handed directly to recvmmsg; the
+    // received Vec is then moved into the RX lane without copying.
+    let mut recv_bufs: Vec<Vec<u8>> = (0..UDP_RECV_BATCH_SIZE)
+        .map(|_| Vec::with_capacity(UDP_DATAGRAM_MAX))
+        .collect();
     let mut recv_scratch = RecvBatchScratch::new(UDP_RECV_BATCH_SIZE);
-    let mut recv_out: Vec<(SocketAddr, usize, usize, usize)> =
-        Vec::with_capacity(UDP_RECV_BATCH_SIZE);
+    let mut recv_msgs = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
     let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers)
         .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
         .collect();
     let rx_lane_count = rx_lanes.lane_count();
-    let mut rx_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..rx_lane_count)
+    let mut rx_batches: Vec<Vec<RxDatagram>> = (0..rx_lane_count)
         .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
         .collect();
-    let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(256);
+    let mut free_large: Vec<Vec<u8>> = Vec::with_capacity(256);
+    let mut free_bufs: Vec<Vec<u8>> = Vec::with_capacity(64);
     while !stop.load(Ordering::Relaxed) {
-        if free_bufs.len() < UDP_RECV_BATCH_SIZE * 2 {
-            free_bufs.extend(packet_pool.take_batch(64));
+        if free_large.len() < UDP_RECV_BATCH_SIZE * 2 {
+            for mut buf in packet_pool.take_batch(64) {
+                if buf.capacity() >= UDP_DATAGRAM_MAX {
+                    buf.clear();
+                    free_large.push(buf);
+                }
+            }
         }
         let mut pfd = libc::pollfd {
             fd,
@@ -153,23 +146,57 @@ pub(super) fn udp_reader_loop(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let got = recv_batch_into(&mut recv_scratch, &udp, &mut recv_bufs, &mut recv_out);
+            let got = recv_batch_msgs(&mut recv_scratch, &udp, &mut recv_bufs, &mut recv_msgs);
             if got == 0 {
                 break;
             }
-            for (src, buf_idx, off, len) in recv_out.drain(..) {
-                dispatch_udp_buf(
-                    &recv_bufs[buf_idx][off..off + len],
-                    src,
-                    workers,
-                    &mut shard_batches,
-                    &rx_lanes,
-                    &mut rx_batches,
-                    &mut free_bufs,
-                    &queue_drops,
-                    &frontend,
-                    start,
-                );
+            for msg in recv_msgs.drain(..) {
+                let buf = std::mem::take(&mut recv_bufs[msg.buf_idx]);
+                recv_bufs[msg.buf_idx] = free_large
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(UDP_DATAGRAM_MAX));
+                if msg.len == 0 || msg.len > buf.len() {
+                    free_large.push(buf);
+                    continue;
+                }
+                if buf[0] == 4 && rx_lanes.lane_count() > 0 {
+                    let lane = rx_lanes.lane_for_datagram(&buf[..msg.len]);
+                    if let Some(items) = rx_batches.get_mut(lane) {
+                        items.push(RxDatagram {
+                            src: msg.src,
+                            buf,
+                            len: msg.len,
+                            gso: msg.gso,
+                        });
+                    } else {
+                        queue_drops.fetch_add(1, Ordering::Relaxed);
+                        free_large.push(buf);
+                    }
+                } else {
+                    let mut off = 0usize;
+                    while off < msg.len {
+                        let seg_len = if msg.gso > 0 {
+                            msg.gso.min(msg.len - off)
+                        } else {
+                            msg.len - off
+                        };
+                        dispatch_udp_buf(
+                            &buf[off..off + seg_len],
+                            msg.src,
+                            workers,
+                            &mut shard_batches,
+                            &mut free_bufs,
+                            &queue_drops,
+                            &frontend,
+                            start,
+                        );
+                        off += seg_len;
+                        if msg.gso == 0 {
+                            break;
+                        }
+                    }
+                    free_large.push(buf);
+                }
             }
             flush_udp_batches(&mut shard_batches, &shard_senders, &queue_drops);
             for (lane, items) in rx_batches.iter_mut().enumerate() {
@@ -256,19 +283,15 @@ pub(super) fn dispatch_tun_packet(
 pub(super) fn tun_reader_loop(
     tun_fd: RawFd,
     vnet_hdr: bool,
-    tx_lanes: Arc<TxLanes>,
+    tx: Arc<TxContext>,
     dynamic_state: Arc<RwLock<DynamicState>>,
+    packet_pool: Arc<PacketPool>,
     stop: Arc<AtomicBool>,
-    queue_drops: Arc<AtomicU64>,
 ) {
-    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
-    let mut read_packets: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+    let mut read_packets: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
     let mut free_pkts: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE * 2);
-    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(16);
-    let lane_count = tx_lanes.lane_count();
-    let mut lane_batches: Vec<Vec<TxItem>> = (0..lane_count)
-        .map(|_| Vec::with_capacity(TUN_READ_BATCH_SIZE))
-        .collect();
+    let mut tx_items: Vec<TxItem> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+    let mut tx_scratch = tx.scratch();
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
             fd: tun_fd,
@@ -295,19 +318,10 @@ pub(super) fn tun_reader_loop(
             let mut fatal = false;
             for _ in 0..TUN_READ_BATCH_SIZE {
                 read_packets.clear();
-                while let Ok(mut batch) = recycle_rx.try_recv() {
-                    free_pkts.append(&mut batch);
+                if free_pkts.len() < TUN_READ_BATCH_SIZE * 2 {
+                    free_pkts.extend(packet_pool.take_batch(128));
                 }
-                if free_pkts.len() < TUN_READ_BATCH_SIZE {
-                    free_pkts.resize_with(TUN_READ_BATCH_SIZE * 2, Vec::new);
-                }
-                match read_tun_packets(
-                    tun_fd,
-                    vnet_hdr,
-                    &mut buf,
-                    &mut read_packets,
-                    &mut free_pkts,
-                ) {
+                match read_tun_direct(tun_fd, vnet_hdr, &mut free_pkts, &mut read_packets) {
                     Ok(0) => {
                         stop.store(true, Ordering::SeqCst);
                         fatal = true;
@@ -317,20 +331,34 @@ pub(super) fn tun_reader_loop(
                         read_any = true;
                         let state_guard = dynamic_state.read().ok();
                         let state_ref = state_guard.as_deref();
-                        for pkt in read_packets.drain(..) {
-                            if let Some(dst) = ip_destination(&pkt) {
-                                let global_peer =
-                                    state_ref.and_then(|st| st.route_table.lookup(dst));
-                                if let Some(global_peer) = global_peer {
-                                    let lane = tx_lanes.lane_for(&pkt);
-                                    if let Some(items) = lane_batches.get_mut(lane) {
-                                        items.push(TxItem {
-                                            peer_global: global_peer,
-                                            packet: pkt,
-                                        });
-                                    }
-                                }
+                        let mut cached_dst = None;
+                        let mut cached_peer = None;
+                        for (pkt_buf, start, len) in read_packets.drain(..) {
+                            let slice = &pkt_buf[start..start + len];
+                            let dst = ip_destination(slice);
+                            let global_peer = if dst == cached_dst {
+                                cached_peer
+                            } else {
+                                cached_dst = dst;
+                                cached_peer = dst.and_then(|dst| {
+                                    state_ref.and_then(|st| st.route_table.lookup(dst))
+                                });
+                                cached_peer
+                            };
+                            match global_peer {
+                                Some(global_peer) => tx_items.push(TxItem {
+                                    peer_global: global_peer,
+                                    packet: pkt_buf,
+                                    start,
+                                    len,
+                                }),
+                                None => free_pkts.push(pkt_buf),
                             }
+                        }
+                        if tx_items.len() >= 256 {
+                            let items = std::mem::take(&mut tx_items);
+                            tx.process_batch(items, &mut tx_scratch);
+                            tx_items = Vec::with_capacity(256);
                         }
                     }
                     Err(err) => match err.kind() {
@@ -347,23 +375,13 @@ pub(super) fn tun_reader_loop(
                     },
                 }
             }
+            if !tx_items.is_empty() {
+                let items = std::mem::take(&mut tx_items);
+                tx.process_batch(items, &mut tx_scratch);
+                tx_items = Vec::with_capacity(256);
+            }
             if fatal {
                 break;
-            }
-            for (lane, items) in lane_batches.iter_mut().enumerate() {
-                if items.is_empty() {
-                    continue;
-                }
-                let batch_items = std::mem::take(items);
-                tx_lanes.send_batch(
-                    lane,
-                    TxBatch {
-                        items: batch_items,
-                        recycle: Some(recycle_tx.clone()),
-                    },
-                    &queue_drops,
-                );
-                *items = Vec::with_capacity(TUN_READ_BATCH_SIZE);
             }
             if !read_any {
                 break;
@@ -563,8 +581,7 @@ pub(super) fn run_secondary_loop(
 ) -> Result<Stats, String> {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let vnet_hdr = tun.vnet_hdr;
-    let mut buf = vec![0u8; VIRTIO_NET_HDR_LEN + 65536];
-    let mut packets: Vec<Vec<u8>> = Vec::new();
+    let mut packets: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut free_pkts: Vec<Vec<u8>> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
@@ -614,16 +631,19 @@ pub(super) fn run_secondary_loop(
                 return Ok(Stats::default());
             }
             packets.clear();
-            free_pkts.append(&mut packets);
-            match read_tun_packets(tun.fd, vnet_hdr, &mut buf, &mut packets, &mut free_pkts) {
+            match read_tun_direct(tun.fd, vnet_hdr, &mut free_pkts, &mut packets) {
                 Ok(0) => return Ok(Stats::default()),
                 Ok(_) => {
-                    for pkt in packets.drain(..) {
+                    for (pkt_buf, pkt_start, pkt_len) in packets.drain(..) {
+                        let pkt = &pkt_buf[pkt_start..pkt_start + pkt_len];
                         if pkt.len() > u16::MAX as usize {
+                            free_pkts.push(pkt_buf);
                             continue;
                         }
                         let len = (pkt.len() as u16).to_be_bytes();
-                        if stream.write_all(&len).is_err() || stream.write_all(&pkt).is_err() {
+                        let ok = stream.write_all(&len).is_ok() && stream.write_all(pkt).is_ok();
+                        free_pkts.push(pkt_buf);
+                        if !ok {
                             super::super::log::event(
                                 "warn",
                                 "primary_disconnected",

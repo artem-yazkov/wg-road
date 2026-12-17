@@ -20,7 +20,7 @@ use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
 use rx_lanes::RxSnapshot;
-use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, WorkerShared};
+use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, AnalyticsInput, WorkerShared};
 use tx_lanes::TxSnapshot;
 use writer::TunWriterPool;
 
@@ -343,8 +343,13 @@ fn event_loop(
                 break;
             }
         }
+        let tun_queues = std::env::var("WG_TUN_QUEUES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(workers)
+            .clamp(1, workers);
         let mut tuns = vec![open_tun_multi(&config.tun_name)?];
-        for _ in 1..workers {
+        for _ in 1..tun_queues {
             match open_tun_extra_queue(&config.tun_name, tuns[0].vnet_hdr, tuns[0].udp_gso) {
                 Ok(t) => tuns.push(t),
                 Err(_) => break,
@@ -393,6 +398,79 @@ fn event_loop(
     let uapi_stop = Arc::new(AtomicBool::new(false));
     let mut threads = RuntimeThreads::new(stop.clone(), uapi_stop.clone());
     let packet_pool = Arc::new(PacketPool::new());
+    let mut analytics_txs = Vec::with_capacity(workers);
+    for (shard, analytics_shard) in analytics_shards.iter().take(workers).enumerate() {
+        let (analytics_tx, analytics_rx) = mpsc::sync_channel::<(u64, AnalyticsInput)>(64);
+        let analytics_shard = analytics_shard.clone();
+        let analytics_stop = stop.clone();
+        let analytics_stop_loop = analytics_stop.clone();
+        let analytics_panicked = panicked.clone();
+        let analytics_ready = ready_flag.clone();
+        let analytics_pool = packet_pool.clone();
+        let analytics_handle = spawn_guarded(
+            &format!("wg-analytics-{shard}"),
+            analytics_stop,
+            analytics_panicked,
+            Some(analytics_ready),
+            move || {
+                while !analytics_stop_loop.load(Ordering::Relaxed) {
+                    let Ok((now_ms, input)) = analytics_rx.recv_timeout(Duration::from_millis(100))
+                    else {
+                        continue;
+                    };
+                    match input {
+                        AnalyticsInput::Events(batch) => {
+                            if !batch.is_empty() {
+                                if let Ok(mut a) = analytics_shard.lock() {
+                                    for event in batch {
+                                        match event {
+                                            AnalyticsEvent::Parsed { peer, tcp } => {
+                                                a.observe_parsed(peer, &tcp, now_ms);
+                                            }
+                                            AnalyticsEvent::Reassemble { peer, packet } => {
+                                                a.observe(peer, &packet, now_ms);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AnalyticsInput::Parsed(batch) => {
+                            if !batch.is_empty() {
+                                if let Ok(mut a) = analytics_shard.lock() {
+                                    for (peer, tcp) in batch {
+                                        a.observe_parsed(peer, &tcp, now_ms);
+                                    }
+                                }
+                            }
+                        }
+                        AnalyticsInput::Raw(mut packets) => {
+                            if let Ok(mut a) = analytics_shard.lock() {
+                                for (peer, packet) in packets.drain(..) {
+                                    let slice = packet.as_slice();
+                                    if !slice.is_empty() {
+                                        a.observe(peer, slice, now_ms);
+                                    }
+                                    let mut recycle = Vec::new();
+                                    packet.recycle_into(&mut recycle);
+                                    analytics_pool.give_batch(recycle);
+                                }
+                            } else {
+                                for (_, packet) in packets.drain(..) {
+                                    let mut recycle = Vec::new();
+                                    packet.recycle_into(&mut recycle);
+                                    analytics_pool.give_batch(recycle);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|e| format!("spawn analytics worker: {e}"))?;
+        threads.analytics_handles.push(analytics_handle);
+        analytics_txs.push(analytics_tx);
+    }
     let (writer_pool, writer_handles) = TunWriterPool::spawn(
         &tun_fds,
         packet_pool.clone(),
@@ -403,6 +481,8 @@ fn event_loop(
         panicked.clone(),
         Some(ready_flag.clone()),
         queue_drops.clone(),
+        analytics_txs.clone(),
+        start,
     )
     .map_err(|e| format!("spawn TUN writer pool: {e}"))?;
     threads.tun_writer_handles = writer_handles;
@@ -439,37 +519,7 @@ fn event_loop(
             }
         }
         let (tx, rx) = mpsc::sync_channel(SHARD_TASK_QUEUE_CAPACITY);
-        let (analytics_tx, analytics_rx) = mpsc::sync_channel::<(u64, Vec<AnalyticsEvent>)>(32);
-        let analytics_shard = analytics_shards[shard].clone();
-        let analytics_stop = stop.clone();
-        let analytics_panicked = panicked.clone();
-        let analytics_ready = ready_flag.clone();
-        let analytics_handle = spawn_guarded(
-            &format!("wg-analytics-{shard}"),
-            analytics_stop,
-            analytics_panicked,
-            Some(analytics_ready),
-            move || {
-                while let Ok((now_ms, batch)) = analytics_rx.recv() {
-                    if !batch.is_empty() {
-                        if let Ok(mut a) = analytics_shard.lock() {
-                            for event in batch {
-                                match event {
-                                    AnalyticsEvent::Parsed { peer, tcp } => {
-                                        a.observe_parsed(peer, &tcp, now_ms);
-                                    }
-                                    AnalyticsEvent::Reassemble { peer, packet } => {
-                                        a.observe(peer, &packet, now_ms);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-        )
-        .map_err(|e| format!("spawn analytics worker: {e}"))?;
-        threads.analytics_handles.push(analytics_handle);
+        let analytics_tx = analytics_txs[shard].clone();
         let shared = WorkerShared {
             udp: send_udp_socket.clone(),
             tun_writers: writer_pool.clone(),
@@ -502,16 +552,14 @@ fn event_loop(
         threads.shard_handles.push(handle);
     }
 
-    let (tx_lanes, tx_lane_handles) = tx_lanes::spawn(
+    let (tx_context, tx_lane_handles) = tx_lanes::spawn(
         workers,
         tx_snapshot.clone(),
         packet_pool.clone(),
         send_udp_socket.clone(),
         threads.shard_senders.clone(),
+        analytics_txs.clone(),
         queue_drops.clone(),
-        stop.clone(),
-        panicked.clone(),
-        Some(ready_flag.clone()),
         start,
     )
     .map_err(|e| format!("spawn TX lanes: {e}"))?;
@@ -549,7 +597,12 @@ fn event_loop(
     };
     let prep_queue = Arc::new(HandshakeQueue::new());
     threads.prep_tx = Some(prep_queue.clone());
-    for _ in 0..workers {
+    let handshake_workers = std::env::var("WG_HANDSHAKE_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| workers.min(2))
+        .clamp(1, workers);
+    for _ in 0..handshake_workers {
         let senders: Vec<SyncSender<ShardTask>> = threads.shard_senders.clone();
         let handle = spawn_handshake_worker(
             identity.clone(),
@@ -592,14 +645,14 @@ fn event_loop(
         let stop_reader = stop.clone();
         let fd = tun_dev.fd;
         let vnet_hdr = tun_dev.vnet_hdr;
-        let queue_drops_reader = queue_drops.clone();
-        let lanes = tx_lanes.clone();
+        let tx_reader = tx_context.clone();
+        let pool_reader = packet_pool.clone();
         let handle = spawn_guarded(
             "wg-tun-reader",
             stop_reader.clone(),
             panicked.clone(),
             Some(ready_flag.clone()),
-            move || tun_reader_loop(fd, vnet_hdr, lanes, state, stop_reader, queue_drops_reader),
+            move || tun_reader_loop(fd, vnet_hdr, tx_reader, state, pool_reader, stop_reader),
         )
         .map_err(|e| format!("spawn TUN reader: {e}"))?;
         threads.tun_reader_handles.push(handle);

@@ -6,6 +6,72 @@
 //! per WireGuard peer.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in chunks.by_ref() {
+            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.add(v);
+        }
+        let rem = chunks.remainder();
+        let mut tail = bytes.len() as u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail ^= (b as u64) << (i * 8);
+        }
+        self.add(tail);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.add(i as u64);
+        self.add((i >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Idle timeout before a tracked TCP connection is closed.
@@ -81,6 +147,42 @@ pub struct TcpPacket {
     ack: bool,
     fin: bool,
     rst: bool,
+}
+
+impl TcpPacket {
+    pub(crate) fn from_parts(
+        is_v6: bool,
+        src: &[u8; 16],
+        dst: &[u8; 16],
+        sport: u16,
+        dport: u16,
+        flags: u8,
+    ) -> Self {
+        let src_ip = if is_v6 {
+            IpAddr::V6(Ipv6Addr::from(*src))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(src[0], src[1], src[2], src[3]))
+        };
+        let dst_ip = if is_v6 {
+            IpAddr::V6(Ipv6Addr::from(*dst))
+        } else {
+            IpAddr::V4(Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]))
+        };
+        Self {
+            src: Endpoint {
+                ip: src_ip,
+                port: sport,
+            },
+            dst: Endpoint {
+                ip: dst_ip,
+                port: dport,
+            },
+            fin: flags & 0x01 != 0,
+            syn: flags & 0x02 != 0,
+            rst: flags & 0x04 != 0,
+            ack: flags & 0x10 != 0,
+        }
+    }
 }
 
 /// Cheap pre-check used by the runtime to avoid locking analytics for non-TCP traffic.
@@ -357,7 +459,7 @@ struct FragmentEntry {
 /// invalidate the whole datagram; exact duplicate fragments are ignored and do
 /// not extend the entry lifetime.
 pub(crate) struct Ipv6FragmentReassembler {
-    entries: HashMap<FragmentKey, FragmentEntry>,
+    entries: FastHashMap<FragmentKey, FragmentEntry>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -366,7 +468,7 @@ pub(crate) struct Ipv6FragmentReassembler {
 impl Default for Ipv6FragmentReassembler {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FastHashMap::default(),
             total_bytes: 0,
             max_entries: MAX_REASSEMBLY_ENTRIES,
             max_bytes: MAX_REASSEMBLY_BYTES,
@@ -378,7 +480,7 @@ impl Ipv6FragmentReassembler {
     #[cfg(test)]
     fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FastHashMap::default(),
             total_bytes: 0,
             max_entries,
             max_bytes,
@@ -638,7 +740,7 @@ impl Ipv6FragmentReassembler {
 
 /// TCP connection tracker for one peer.
 pub struct TcpTracker {
-    flows: HashMap<FlowKey, Flow>,
+    flows: FastHashMap<FlowKey, Flow>,
     stats: TcpStats,
     max_flows: usize,
     last_cleanup_ms: Option<u64>,
@@ -648,7 +750,7 @@ pub struct TcpTracker {
 impl Default for TcpTracker {
     fn default() -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: FastHashMap::default(),
             stats: TcpStats::default(),
             max_flows: MAX_TRACKED_FLOWS_PER_PEER,
             last_cleanup_ms: None,
@@ -666,7 +768,7 @@ impl TcpTracker {
     #[cfg(test)]
     fn with_limit(limit: usize) -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: FastHashMap::default(),
             stats: TcpStats::default(),
             max_flows: limit,
             last_cleanup_ms: None,
@@ -848,7 +950,7 @@ pub struct Analytics {
     peer_keys: Vec<String>,
     stats: Vec<TcpStats>,
     traffic: Vec<TrafficStats>,
-    trackers: HashMap<usize, TcpTracker>,
+    trackers: FastHashMap<usize, TcpTracker>,
     fragments: Ipv6FragmentReassembler,
     total: TcpStats,
 }
@@ -875,7 +977,7 @@ impl Analytics {
             peer_keys,
             stats: vec![TcpStats::default(); n],
             traffic: vec![TrafficStats::default(); n],
-            trackers: HashMap::new(),
+            trackers: FastHashMap::default(),
             fragments: Ipv6FragmentReassembler::default(),
             total: TcpStats::default(),
         }
@@ -1049,7 +1151,7 @@ impl Analytics {
 pub struct AnalyticsShard {
     stats: HashMap<usize, TcpStats>,
     traffic: HashMap<usize, TrafficStats>,
-    trackers: HashMap<usize, TcpTracker>,
+    trackers: FastHashMap<usize, TcpTracker>,
     fragments: Ipv6FragmentReassembler,
     total: TcpStats,
     total_flows: usize,
@@ -1061,7 +1163,7 @@ impl Default for AnalyticsShard {
         Self {
             stats: HashMap::new(),
             traffic: HashMap::new(),
-            trackers: HashMap::new(),
+            trackers: FastHashMap::default(),
             fragments: Ipv6FragmentReassembler::default(),
             total: TcpStats::default(),
             total_flows: 0,

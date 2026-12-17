@@ -1,7 +1,10 @@
-//! RX data-plane lanes with snapshot session lookup, batched replay and a
-//! centralized TUN writer batcher (preserving GRO batching across lanes).
+//! RX data-plane lanes with snapshot session lookup, batched replay and
+//! zero-copy receive buffers shared across GRO segments.
+//!
+//! Sessions are pinned to lanes by receiver index, preserving per-session
+//! packet ordering and keeping replay-window updates uncontended across lanes.
 
-use super::pool::PacketPool;
+use super::pool::{PacketPool, SharedPacket};
 use super::spawn_guarded;
 use super::writer::{TunPacket, TunWriterPool};
 use super::ShardTask;
@@ -11,15 +14,14 @@ use crate::engine::{EpochSlot, SessionEpoch};
 use crate::messages::TransportData;
 use crate::runtime::uapi::DynamicState;
 use crate::session::strip_padding_len;
-use crate::tcp::TcpPacket;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const RX_LANE_MAX: usize = 4;
 
@@ -33,14 +35,32 @@ pub(super) struct RxSnapshot {
     pub(super) sessions: HashMap<u32, RxSession>,
 }
 
-pub(super) struct RxBatch {
-    pub(super) items: Vec<(SocketAddr, Vec<u8>)>,
+/// One received UDP datagram; when `gso > 0` it contains several coalesced
+/// WireGuard transport packets of `gso` bytes each at offsets `0, gso, ...`.
+pub(super) struct RxDatagram {
+    pub(super) src: SocketAddr,
+    pub(super) buf: Vec<u8>,
+    pub(super) len: usize,
+    pub(super) gso: usize,
 }
 
-type RxEvent = (u64, u64, Vec<TcpPacket>, Option<SocketAddr>);
+impl RxDatagram {
+    fn segment_count(&self) -> usize {
+        if self.gso > 0 {
+            self.len.div_ceil(self.gso)
+        } else {
+            1
+        }
+    }
+}
+
+pub(super) struct RxBatch {
+    pub(super) items: Vec<RxDatagram>,
+}
 
 pub(super) struct RxLanes {
     senders: Vec<SyncSender<RxBatch>>,
+    pool: Arc<PacketPool>,
 }
 
 impl RxLanes {
@@ -48,16 +68,18 @@ impl RxLanes {
         self.senders.len()
     }
 
-    pub(super) fn lane_for(&self, data: &[u8]) -> usize {
-        if self.senders.len() <= 1 || data.is_empty() {
+    pub(super) fn lane_for_datagram(&self, data: &[u8]) -> usize {
+        if self.senders.len() <= 1 {
             return 0;
         }
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for &b in &data[..data.len().min(32)] {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100_0000_01b3);
+        if data.len() >= 8 && data[0] == 4 {
+            let ridx = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            let mut h = ridx.wrapping_mul(0x9E37_79B1);
+            h ^= h >> 16;
+            (h as usize) % self.senders.len()
+        } else {
+            0
         }
-        (hash as usize) % self.senders.len()
     }
 
     pub(super) fn send_batch(&self, lane: usize, batch: RxBatch, queue_drops: &AtomicU64) {
@@ -66,21 +88,22 @@ impl RxLanes {
         }
         let dropped = batch.items.len() as u64;
         let Some(tx) = self.senders.get(lane) else {
+            self.recycle_batch(batch);
             queue_drops.fetch_add(dropped, Ordering::Relaxed);
             return;
         };
-        if tx.try_send(batch).is_err() {
+        if let Err(mpsc::TrySendError::Full(batch) | mpsc::TrySendError::Disconnected(batch)) =
+            tx.try_send(batch)
+        {
+            self.recycle_batch(batch);
             queue_drops.fetch_add(dropped, Ordering::Relaxed);
         }
     }
-}
 
-enum RxWriterSink {
-    Direct {
-        writers: Arc<TunWriterPool>,
-        batches: Vec<Vec<TunPacket>>,
-    },
-    Channel(SyncSender<Vec<TunPacket>>),
+    fn recycle_batch(&self, batch: RxBatch) {
+        let bufs: Vec<Vec<u8>> = batch.items.into_iter().map(|d| d.buf).collect();
+        self.pool.give_batch(bufs);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,41 +130,19 @@ pub(super) fn spawn(
         return Ok((
             Arc::new(RxLanes {
                 senders: Vec::new(),
+                pool: packet_pool,
             }),
             Vec::new(),
         ));
     }
-    let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<TunPacket>>(64);
-    let writer_handle = if count > 1 {
-        let w_writers = tun_writers.clone();
-        let w_drops = queue_drops.clone();
-        let w_stop = stop.clone();
-        Some(spawn_guarded(
-            "wg-rx-writer-batch",
-            stop.clone(),
-            panicked.clone(),
-            ready.clone(),
-            move || rx_writer_batcher(writer_rx, w_writers, w_drops, w_stop),
-        )?)
-    } else {
-        None
-    };
-    let writer_count = tun_writers.writer_count();
     let mut senders = Vec::with_capacity(count);
-    let mut handles = Vec::with_capacity(count + 1);
+    let mut handles = Vec::with_capacity(count);
     for i in 0..count {
         let (tx, rx) = mpsc::sync_channel::<RxBatch>(16);
         let snap = snapshot.clone();
         let st = state.clone();
         let shards = shard_senders.clone();
-        let sink = if count == 1 {
-            RxWriterSink::Direct {
-                writers: tun_writers.clone(),
-                batches: (0..writer_count).map(|_| Vec::new()).collect(),
-            }
-        } else {
-            RxWriterSink::Channel(writer_tx.clone())
-        };
+        let writers = tun_writers.clone();
         let pool = packet_pool.clone();
         let drops = queue_drops.clone();
         let stop_l = stop.clone();
@@ -153,93 +154,43 @@ pub(super) fn spawn(
             ready.clone(),
             move || {
                 rx_lane_loop(
-                    rx, snap, st, shards, sink, pool, workers_c, drops, stop_l, start,
+                    rx, snap, st, shards, writers, pool, workers_c, drops, stop_l, start,
                 )
             },
         )?;
         senders.push(tx);
         handles.push(handle);
     }
-    if let Some(h) = writer_handle {
-        handles.push(h);
-    }
-    Ok((Arc::new(RxLanes { senders }), handles))
+    Ok((
+        Arc::new(RxLanes {
+            senders,
+            pool: packet_pool,
+        }),
+        handles,
+    ))
 }
 
-fn rx_writer_batcher(
-    rx: Receiver<Vec<TunPacket>>,
-    writers: Arc<TunWriterPool>,
-    queue_drops: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-) {
-    let linger_us = std::env::var("WG_RX_LINGER_US")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(200);
-    let target_batch = std::env::var("WG_RX_BATCH")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
-        .clamp(16, 1024);
-    let writer_count = writers.writer_count();
-    let mut pending: Vec<TunPacket> = Vec::with_capacity(256);
-    let mut per_writer: Vec<Vec<TunPacket>> = (0..writer_count).map(|_| Vec::new()).collect();
-    let flush = |pending: &mut Vec<TunPacket>, per_writer: &mut Vec<Vec<TunPacket>>| {
-        if pending.is_empty() {
-            return;
+struct Decrypted {
+    datagram_idx: usize,
+    off: usize,
+    plain_len: usize,
+    ridx: u32,
+    counter: u64,
+    src: SocketAddr,
+    peer_global: usize,
+}
+
+fn route_fallback_shard(segment: &[u8], workers: usize) -> usize {
+    let shard = match segment.first().copied() {
+        Some(2) if segment.len() >= 12 => {
+            u32::from_le_bytes(segment[8..12].try_into().unwrap()) >> 24
         }
-        for pkt in pending.drain(..) {
-            let idx = writers.writer_index(pkt.as_slice());
-            if let Some(bucket) = per_writer.get_mut(idx) {
-                bucket.push(pkt);
-            } else {
-                queue_drops.fetch_add(1, Ordering::Relaxed);
-            }
+        Some(3) | Some(4) if segment.len() >= 8 => {
+            u32::from_le_bytes(segment[4..8].try_into().unwrap()) >> 24
         }
-        for (idx, bucket) in per_writer.iter_mut().enumerate() {
-            if !bucket.is_empty() {
-                let batch = std::mem::take(bucket);
-                writers.try_send_batch(idx, batch, &queue_drops);
-            }
-        }
+        _ => 0,
     };
-    loop {
-        if pending.is_empty() {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(batch) => pending.extend(batch),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        while pending.len() < target_batch * 2 {
-            match rx.try_recv() {
-                Ok(mut batch) => pending.append(&mut batch),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
-        }
-        if pending.len() < target_batch && !stop.load(Ordering::Relaxed) {
-            let deadline = Instant::now() + Duration::from_micros(linger_us);
-            while pending.len() < target_batch {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                match rx.recv_timeout(deadline - now) {
-                    Ok(mut batch) => pending.append(&mut batch),
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        }
-        flush(&mut pending, &mut per_writer);
-    }
-    flush(&mut pending, &mut per_writer);
+    (shard as usize) % workers.max(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,33 +199,46 @@ fn rx_lane_loop(
     snapshot: Arc<RwLock<Arc<RxSnapshot>>>,
     state: Arc<RwLock<DynamicState>>,
     shard_senders: Vec<SyncSender<ShardTask>>,
-    mut sink: RxWriterSink,
+    tun_writers: Arc<TunWriterPool>,
     packet_pool: Arc<PacketPool>,
     workers: usize,
     queue_drops: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     start: Instant,
 ) {
-    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
-        .map(|v| v != "1")
-        .unwrap_or(true);
     let lane_batch = std::env::var("WG_RX_BATCH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(256)
         .clamp(16, 1024);
+    let writer_count = tun_writers.writer_count();
+    let mut writer_batches: Vec<Vec<TunPacket>> = (0..writer_count).map(|_| Vec::new()).collect();
     let mut fallback: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers).map(|_| Vec::new()).collect();
-    let mut dropped_bufs: Vec<Vec<u8>> = Vec::new();
+    let mut datagrams: Vec<Option<RxDatagram>> = Vec::new();
+    let mut decrypted: Vec<Decrypted> = Vec::new();
+    let mut replay_groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut valid: Vec<bool> = Vec::new();
+    let mut events: Vec<(usize, usize, u64, u64, Option<SocketAddr>)> = Vec::new();
+    let mut ready: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut outgoing: Vec<TunPacket> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let batch = match rx.recv_timeout(Duration::from_millis(100)) {
+        let batch = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(b) => b,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let mut items = batch.items;
-        while items.len() < lane_batch {
+        let mut segments = items.iter().map(RxDatagram::segment_count).sum::<usize>();
+        while segments < lane_batch {
             match rx.try_recv() {
-                Ok(mut more) => items.append(&mut more.items),
+                Ok(mut more) => {
+                    segments += more
+                        .items
+                        .iter()
+                        .map(RxDatagram::segment_count)
+                        .sum::<usize>();
+                    items.append(&mut more.items);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
@@ -286,168 +250,209 @@ fn rx_lane_loop(
         let state_guard = state.read().ok();
         let state_ref = state_guard.as_deref();
         let now_ms = start.elapsed().as_millis() as u64;
-        struct Decrypted {
-            ridx: u32,
-            epoch: Arc<SessionEpoch>,
-            counter: u64,
-            src: SocketAddr,
-            packet: Vec<u8>,
-            plain_len: usize,
-            peer_global: usize,
-        }
-        let mut decrypted: Vec<Decrypted> = Vec::with_capacity(items.len());
-        let mut events: HashMap<(usize, usize), RxEvent> = HashMap::new();
-        for (src, mut packet) in items {
-            let Some(msg) = TransportData::parse(&packet) else {
-                dropped_bufs.push(packet);
-                queue_drops.fetch_add(1, Ordering::Relaxed);
+        datagrams.clear();
+        datagrams.extend(items.into_iter().map(Some));
+        let total_segments = segments;
+        decrypted.clear();
+        decrypted.reserve(total_segments.saturating_sub(decrypted.capacity()));
+        let mut cached_ridx = u32::MAX;
+        let mut cached_session: Option<&RxSession> = None;
+        for (di, dg_opt) in datagrams.iter_mut().enumerate() {
+            let Some(dg) = dg_opt.as_mut() else {
                 continue;
             };
-            let ridx = msg.receiver_index;
-            let counter = msg.counter;
-            let shard = (ridx >> 24) as usize;
-            let Some(entry) = snap.sessions.get(&ridx) else {
-                if let Some(f) = fallback.get_mut(shard % workers) {
-                    f.push((src, packet));
-                } else {
-                    dropped_bufs.push(packet);
-                }
-                continue;
-            };
-            let epoch = &entry.epoch;
-            if epoch.slot == EpochSlot::Next
-                || !epoch.confirmed.load(Ordering::Relaxed)
-                || now_ms.saturating_sub(epoch.created_ms) >= REJECT_AFTER_TIME_MS
-            {
-                if let Some(f) = fallback.get_mut(shard % workers) {
-                    f.push((src, packet));
-                } else {
-                    dropped_bufs.push(packet);
-                }
-                continue;
-            }
-            if counter >= REJECT_AFTER_MESSAGES || packet.len() < 32 {
-                dropped_bufs.push(packet);
-                queue_drops.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if aead_decrypt_in_place_combined(&epoch.recv_key, counter, &mut packet[16..], &[])
-                .is_err()
-            {
-                dropped_bufs.push(packet);
-                queue_drops.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let tag_start = packet.len() - 16;
-            let plain_len = strip_padding_len(&packet[16..tag_start]);
-            packet.truncate(16 + plain_len);
-            decrypted.push(Decrypted {
-                ridx,
-                epoch: entry.epoch.clone(),
-                counter,
-                src,
-                packet,
-                plain_len,
-                peer_global: entry.peer_global,
-            });
-        }
-        let mut replay_groups: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (idx, item) in decrypted.iter().enumerate() {
-            replay_groups.entry(item.ridx).or_default().push(idx);
-        }
-        let mut valid = vec![false; decrypted.len()];
-        for indices in replay_groups.into_values() {
-            if let Some(first) = indices.first() {
-                let epoch = &decrypted[*first].epoch;
-                let shared = epoch.replay_shared.clone();
-                let mut replay = match shared.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
+            let src = dg.src;
+            let len = dg.len.min(dg.buf.len());
+            let gso = dg.gso;
+            let mut off = 0usize;
+            while off < len {
+                let seg_len = if gso > 0 { gso.min(len - off) } else { len };
+                let segment = &mut dg.buf[off..off + seg_len];
+                let Some(msg) = (segment.first() == Some(&4))
+                    .then(|| TransportData::parse(segment))
+                    .flatten()
+                else {
+                    let shard = route_fallback_shard(segment, workers);
+                    fallback[shard].push((src, segment.to_vec()));
+                    off += seg_len;
+                    continue;
                 };
-                for idx in indices {
-                    let counter = decrypted[idx].counter;
-                    if replay.would_accept(counter) {
-                        replay.mark(counter);
-                        valid[idx] = true;
+                let ridx = msg.receiver_index;
+                let counter = msg.counter;
+                if ridx != cached_ridx {
+                    cached_ridx = ridx;
+                    cached_session = snap.sessions.get(&ridx);
+                }
+                let Some(entry) = cached_session else {
+                    let shard = (ridx >> 24) as usize % workers.max(1);
+                    fallback[shard].push((src, segment.to_vec()));
+                    off += seg_len;
+                    continue;
+                };
+                let epoch = &entry.epoch;
+                if epoch.slot == EpochSlot::Next
+                    || !epoch.confirmed.load(Ordering::Relaxed)
+                    || now_ms.saturating_sub(epoch.created_ms) >= REJECT_AFTER_TIME_MS
+                {
+                    let shard = (ridx >> 24) as usize % workers.max(1);
+                    fallback[shard].push((src, segment.to_vec()));
+                    off += seg_len;
+                    continue;
+                }
+                if counter >= REJECT_AFTER_MESSAGES || seg_len < 32 {
+                    queue_drops.fetch_add(1, Ordering::Relaxed);
+                    off += seg_len;
+                    continue;
+                }
+                if aead_decrypt_in_place_combined(&epoch.recv_key, counter, &mut segment[16..], &[])
+                    .is_err()
+                {
+                    queue_drops.fetch_add(1, Ordering::Relaxed);
+                    off += seg_len;
+                    continue;
+                }
+                let tag_start = seg_len - 16;
+                let plain_len = strip_padding_len(&segment[16..tag_start]);
+                decrypted.push(Decrypted {
+                    datagram_idx: di,
+                    off: off + 16,
+                    plain_len,
+                    ridx,
+                    counter,
+                    src,
+                    peer_global: entry.peer_global,
+                });
+                off += seg_len;
+            }
+        }
+        valid.clear();
+        valid.resize(decrypted.len(), false);
+        if !decrypted.is_empty() {
+            let first_ridx = decrypted[0].ridx;
+            let uniform = decrypted.iter().all(|d| d.ridx == first_ridx);
+            if uniform {
+                if let Some(entry) = snap.sessions.get(&decrypted[0].ridx) {
+                    let shared = &entry.epoch.replay_shared;
+                    let mut replay = match shared.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    for (idx, item) in decrypted.iter().enumerate() {
+                        if replay.check_and_mark(item.counter) {
+                            valid[idx] = true;
+                        }
+                    }
+                }
+            } else {
+                replay_groups.clear();
+                for (idx, item) in decrypted.iter().enumerate() {
+                    replay_groups.entry(item.ridx).or_default().push(idx);
+                }
+                for indices in replay_groups.drain().map(|(_, v)| v) {
+                    if let Some(first) = indices.first() {
+                        let Some(entry) = snap.sessions.get(&decrypted[*first].ridx) else {
+                            continue;
+                        };
+                        let shared = &entry.epoch.replay_shared;
+                        let mut replay = match shared.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        for idx in indices {
+                            let counter = decrypted[idx].counter;
+                            if replay.check_and_mark(counter) {
+                                valid[idx] = true;
+                            }
+                        }
                     }
                 }
             }
         }
-        let mut outgoing: Vec<TunPacket> = Vec::with_capacity(decrypted.len());
-        for (idx, item) in decrypted.into_iter().enumerate() {
+        events.clear();
+        ready.clear();
+        let mut cached_src_ip: Option<std::net::IpAddr> = None;
+        let mut cached_src_route: Option<usize> = None;
+        for (idx, item) in decrypted.drain(..).enumerate() {
             if !valid[idx] {
-                dropped_bufs.push(item.packet);
                 queue_drops.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let plain_len = item.plain_len;
             let peer = item.peer_global;
-            let packet = item.packet;
-            if plain_len > 0 {
-                let slice = &packet[16..16 + plain_len];
-                let source_ok = state_ref
-                    .and_then(|st| {
-                        crate::engine::ip_source(slice)
-                            .map(|ip| st.route_table.lookup(ip) == Some(peer))
-                    })
-                    .unwrap_or(false);
-                if !source_ok {
-                    dropped_bufs.push(packet);
+            if item.plain_len > 0 {
+                let src_ip = datagrams[item.datagram_idx].as_ref().and_then(|dg| {
+                    crate::engine::ip_source(&dg.buf[item.off..item.off + item.plain_len])
+                });
+                let routed = if src_ip == cached_src_ip {
+                    cached_src_route
+                } else {
+                    cached_src_ip = src_ip;
+                    cached_src_route =
+                        state_ref.and_then(|st| src_ip.and_then(|ip| st.route_table.lookup(ip)));
+                    cached_src_route
+                };
+                if routed != Some(peer) {
                     queue_drops.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
-            let tcp = if tcp_analytics && plain_len > 0 {
-                crate::tcp::parse_tcp(&packet[16..16 + plain_len])
+            let shard_target = peer % workers.max(1);
+            let ev = if let Some(ev) = events
+                .iter_mut()
+                .find(|e| e.0 == peer && e.1 == shard_target)
+            {
+                ev
             } else {
-                None
+                events.push((peer, shard_target, 0, 0, None));
+                events.last_mut().unwrap()
             };
-            let shard_target = peer % workers;
-            let ev = events
-                .entry((peer, shard_target))
-                .or_insert_with(|| (0, 0, Vec::new(), None));
-            ev.0 += 1;
-            ev.1 += plain_len as u64;
-            if let Some(t) = tcp {
-                ev.2.push(t);
-            }
-            ev.3 = Some(item.src);
-            if plain_len > 0 {
-                outgoing.push(TunPacket::new(packet, 16, plain_len));
-            } else {
-                dropped_bufs.push(packet);
+            ev.2 += 1;
+            ev.3 += item.plain_len as u64;
+            ev.4 = Some(item.src);
+            if item.plain_len > 0 {
+                ready.push((
+                    item.datagram_idx,
+                    item.off,
+                    item.plain_len,
+                    item.peer_global,
+                ));
             }
         }
-        if !outgoing.is_empty() {
-            match &mut sink {
-                RxWriterSink::Direct { writers, batches } => {
-                    for pkt in outgoing {
-                        let idx = writers.writer_index(pkt.as_slice());
-                        if let Some(bucket) = batches.get_mut(idx) {
-                            bucket.push(pkt);
-                        } else {
-                            queue_drops.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    for (idx, bucket) in batches.iter_mut().enumerate() {
-                        if !bucket.is_empty() {
-                            let batch = std::mem::take(bucket);
-                            writers.try_send_batch(idx, batch, &queue_drops);
-                        }
-                    }
+        outgoing.clear();
+        let mut r = 0usize;
+        while r < ready.len() {
+            let first = r;
+            let di = ready[r].0;
+            while r < ready.len() && ready[r].0 == di {
+                r += 1;
+            }
+            let Some(dg) = datagrams[di].take() else {
+                continue;
+            };
+            if r - first == 1 {
+                let (_, off, plain_len, peer) = ready[first];
+                outgoing.push(TunPacket::new_with_peer(dg.buf, off, plain_len, peer));
+            } else {
+                let shared = Arc::new(SharedPacket::new(dg.buf, packet_pool.clone()));
+                for &(_, off, plain_len, peer) in &ready[first..r] {
+                    outgoing.push(TunPacket::shared(shared.clone(), off, plain_len, peer));
                 }
-                RxWriterSink::Channel(writer_tx) => {
-                    let dropped = outgoing.len() as u64;
-                    match writer_tx.try_send(outgoing) {
-                        Ok(()) => {}
-                        Err(mpsc::TrySendError::Full(outgoing))
-                        | Err(mpsc::TrySendError::Disconnected(outgoing)) => {
-                            queue_drops.fetch_add(dropped, Ordering::Relaxed);
-                            let bufs: Vec<Vec<u8>> = outgoing.into_iter().map(|p| p.buf).collect();
-                            packet_pool.give_batch(bufs);
-                        }
-                    }
-                }
+            }
+        }
+        for dg in datagrams.drain(..).flatten() {
+            packet_pool.give_batch(vec![dg.buf]);
+        }
+        for pkt in outgoing.drain(..) {
+            let idx = tun_writers.writer_index(pkt.as_slice());
+            if let Some(bucket) = writer_batches.get_mut(idx) {
+                bucket.push(pkt);
+            } else {
+                queue_drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        for (idx, bucket) in writer_batches.iter_mut().enumerate() {
+            if !bucket.is_empty() {
+                let batch = std::mem::take(bucket);
+                tun_writers.try_send_batch(idx, batch, &queue_drops);
             }
         }
         for (shard, packets) in fallback.iter_mut().enumerate() {
@@ -464,19 +469,15 @@ fn rx_lane_loop(
                 queue_drops.fetch_add(dropped, Ordering::Relaxed);
             }
         }
-        for ((peer, shard), (packets, bytes, tcp, endpoint)) in events {
+        for (peer, shard, packets, bytes, endpoint) in events.drain(..) {
             if let Some(tx) = shard_senders.get(shard) {
                 let _ = tx.try_send(ShardTask::RxOffloaded {
                     global_id: peer,
                     packets,
                     bytes,
-                    tcp,
                     endpoint,
                 });
             }
-        }
-        if !dropped_bufs.is_empty() {
-            packet_pool.give_batch(std::mem::take(&mut dropped_bufs));
         }
     }
 }

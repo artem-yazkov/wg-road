@@ -17,6 +17,8 @@ const TUN_F_USO4: libc::c_int = 0x20;
 const TUN_F_USO6: libc::c_int = 0x40;
 
 pub(super) const VIRTIO_NET_HDR_LEN: usize = 10;
+pub(super) const TX_HEADROOM: usize = 16;
+pub(super) const TX_TAIL: usize = 32;
 pub(super) const TUN_OFFLOAD_FLAGS: libc::c_int = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6;
 const TUN_OFFLOAD_FLAGS_UDP: libc::c_int = TUN_OFFLOAD_FLAGS | TUN_F_USO4 | TUN_F_USO6;
 pub(super) const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 1;
@@ -85,7 +87,21 @@ pub(super) fn open_tun_extra_queue(
     if vnet_hdr {
         flags |= IFF_VNET_HDR;
     }
-    open_tun_with_flags(name, flags, vnet_hdr, udp_gso)
+    let dev = open_tun_with_flags(name, flags, vnet_hdr, udp_gso)?;
+    if vnet_hdr {
+        let offload = if udp_gso {
+            TUN_OFFLOAD_FLAGS_UDP
+        } else {
+            TUN_OFFLOAD_FLAGS
+        };
+        let rc = unsafe { libc::ioctl(dev.fd, TUNSETOFFLOAD as _, offload as libc::c_ulong) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            drop(dev);
+            return Err(format!("TUNSETOFFLOAD({name}): {err}"));
+        }
+    }
+    Ok(dev)
 }
 
 fn open_tun_vnet(name: &str) -> Result<TunDevice, String> {
@@ -184,12 +200,23 @@ pub(super) fn write_tun(fd: RawFd, data: &[u8]) -> io::Result<bool> {
 
 #[inline]
 fn sum16(data: &[u8], mut sum: u32) -> u32 {
-    let mut chunks = data.chunks_exact(2);
+    let mut chunks = data.chunks_exact(8);
     for c in chunks.by_ref() {
-        sum = sum.wrapping_add(u16::from_be_bytes([c[0], c[1]]) as u32);
+        let v = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        sum = sum
+            .wrapping_add((v >> 48) as u32)
+            .wrapping_add(((v >> 32) & 0xffff) as u32)
+            .wrapping_add(((v >> 16) & 0xffff) as u32)
+            .wrapping_add((v & 0xffff) as u32);
     }
-    if let Some(&b) = chunks.remainder().first() {
-        sum = sum.wrapping_add((b as u32) << 8);
+    let rem = chunks.remainder();
+    let mut i = 0usize;
+    while i + 1 < rem.len() {
+        sum = sum.wrapping_add(u16::from_be_bytes([rem[i], rem[i + 1]]) as u32);
+        i += 2;
+    }
+    if i < rem.len() {
+        sum = sum.wrapping_add((rem[i] as u32) << 8);
     }
     sum
 }
@@ -200,6 +227,47 @@ fn fold16(mut sum: u32) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     sum as u16
+}
+
+/// Append `src` to `dst` while accumulating the ones-complement sum of its
+/// big-endian 16-bit words (returned un-folded).
+#[inline]
+fn append_and_sum(src: &[u8], dst: &mut Vec<u8>) -> u32 {
+    let len = src.len();
+    let start = dst.len();
+    if dst.capacity() < start + len {
+        dst.reserve(start + len - dst.len());
+    }
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr().add(start);
+        while i + 8 <= len {
+            let v = (sp.add(i) as *const u64).read_unaligned();
+            (dp.add(i) as *mut u64).write_unaligned(v);
+            let be = u64::from_be(v);
+            sum = sum
+                .wrapping_add((be >> 48) as u32)
+                .wrapping_add(((be >> 32) & 0xffff) as u32)
+                .wrapping_add(((be >> 16) & 0xffff) as u32)
+                .wrapping_add((be & 0xffff) as u32);
+            i += 8;
+        }
+        while i + 2 <= len {
+            let w = (sp.add(i) as *const u16).read_unaligned();
+            (dp.add(i) as *mut u16).write_unaligned(w);
+            sum = sum.wrapping_add(u16::from_be(w) as u32);
+            i += 2;
+        }
+        if i < len {
+            let b = *sp.add(i);
+            *dp.add(i) = b;
+            sum = sum.wrapping_add((b as u32) << 8);
+        }
+        dst.set_len(start + len);
+    }
+    sum
 }
 
 pub(super) fn ipv4_header_checksum(header: &[u8]) -> u16 {
@@ -237,27 +305,6 @@ fn pseudo_sum(proto: u8, src: &[u8], dst: &[u8], len: u16) -> u32 {
     sum = sum.wrapping_add(proto as u32);
     sum = sum.wrapping_add(len as u32);
     sum
-}
-
-pub(super) fn ip_packet_checksum_valid(
-    packet: &[u8],
-    iph_len: usize,
-    proto: u8,
-    is_v6: bool,
-) -> bool {
-    if packet.len() < iph_len {
-        return false;
-    }
-    let addr_offset = if is_v6 { 8 } else { 12 };
-    let addr_len = if is_v6 { 16 } else { 4 };
-    if packet.len() < addr_offset + addr_len * 2 {
-        return false;
-    }
-    let src = &packet[addr_offset..addr_offset + addr_len];
-    let dst = &packet[addr_offset + addr_len..addr_offset + addr_len * 2];
-    let len = (packet.len() - iph_len) as u16;
-    let psum = pseudo_sum(proto, src, dst, len);
-    fold16(sum16(&packet[iph_len..], psum)) == 0xffff
 }
 
 #[derive(Clone, Copy)]
@@ -312,7 +359,7 @@ fn gso_none_checksum(packet: &mut [u8], csum_start: u16, csum_offset: u16) -> bo
 fn split_gso_packet(
     packet: &[u8],
     hdr: VirtioNetHdr,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<(Vec<u8>, usize, usize)>,
     free: &mut Vec<Vec<u8>>,
 ) -> bool {
     if packet.is_empty() {
@@ -368,104 +415,143 @@ fn split_gso_packet(
         let next_end = (next_data + gso_size).min(packet.len());
         let seg_data_len = next_end - next_data;
         let total_len = hdr_len + seg_data_len;
+        let need = TX_HEADROOM + total_len + TX_TAIL;
         let mut seg = free.pop().unwrap_or_default();
         seg.clear();
-        seg.resize(total_len, 0);
-        seg[..iph_len].copy_from_slice(&packet[..iph_len]);
+        if seg.capacity() < need {
+            seg.reserve(need);
+        }
+        seg.resize(TX_HEADROOM + hdr_len, 0);
+        let base = TX_HEADROOM;
+        seg[base..base + iph_len].copy_from_slice(&packet[..iph_len]);
         if !is_v6 {
             if index > 0 {
-                let id = u16::from_be_bytes([seg[4], seg[5]]).wrapping_add(index as u16);
-                seg[4..6].copy_from_slice(&id.to_be_bytes());
+                let id =
+                    u16::from_be_bytes([seg[base + 4], seg[base + 5]]).wrapping_add(index as u16);
+                seg[base + 4..base + 6].copy_from_slice(&id.to_be_bytes());
             }
-            seg[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-            seg[10] = 0;
-            seg[11] = 0;
-            let ip_csum = checksum_invert(&seg[..iph_len], 0);
-            seg[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            seg[base + 2..base + 4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            seg[base + 10] = 0;
+            seg[base + 11] = 0;
+            let ip_csum = checksum_invert(&seg[base..base + iph_len], 0);
+            seg[base + 10..base + 12].copy_from_slice(&ip_csum.to_be_bytes());
         } else {
             let payload_len = (total_len - iph_len) as u16;
-            seg[4..6].copy_from_slice(&payload_len.to_be_bytes());
+            seg[base + 4..base + 6].copy_from_slice(&payload_len.to_be_bytes());
         }
-        seg[iph_len..hdr_len].copy_from_slice(&packet[iph_len..hdr_len]);
+        seg[base + iph_len..base + hdr_len].copy_from_slice(&packet[iph_len..hdr_len]);
         if is_tcp {
             let seq = first_seq.wrapping_add((gso_size as u32).wrapping_mul(index as u32));
-            seg[iph_len + 4..iph_len + 8].copy_from_slice(&seq.to_be_bytes());
+            seg[base + iph_len + 4..base + iph_len + 8].copy_from_slice(&seq.to_be_bytes());
             if next_end != packet.len() {
-                seg[iph_len + 13] &= !0x09; // FIN | PSH
+                seg[base + iph_len + 13] &= !0x09; // FIN | PSH
             }
         } else {
             let udp_len = (seg_data_len + hdr_len - iph_len) as u16;
-            seg[iph_len + 4..iph_len + 6].copy_from_slice(&udp_len.to_be_bytes());
+            seg[base + iph_len + 4..base + iph_len + 6].copy_from_slice(&udp_len.to_be_bytes());
         }
-        seg[hdr_len..].copy_from_slice(&packet[next_data..next_end]);
+        let payload_sum = append_and_sum(&packet[next_data..next_end], &mut seg);
+        seg.resize(need, 0);
         let tlen = (hdr_len - iph_len + seg_data_len) as u16;
         let psum = {
-            let src = &seg[addr_offset..addr_offset + addr_len];
-            let dst = &seg[addr_offset + addr_len..addr_offset + addr_len * 2];
+            let src = &seg[base + addr_offset..base + addr_offset + addr_len];
+            let dst = &seg[base + addr_offset + addr_len..base + addr_offset + addr_len * 2];
             pseudo_sum(proto, src, dst, tlen)
         };
-        seg[csum_at] = 0;
-        seg[csum_at + 1] = 0;
-        let csum = checksum_invert(&seg[iph_len..], psum);
-        seg[csum_at..csum_at + 2].copy_from_slice(&csum.to_be_bytes());
-        out.push(seg);
+        seg[base + csum_at] = 0;
+        seg[base + csum_at + 1] = 0;
+        let hdr_sum = sum16(&seg[base + iph_len..base + hdr_len], psum);
+        let sum = hdr_sum.wrapping_add(payload_sum);
+        let csum = !fold16(sum);
+        seg[base + csum_at..base + csum_at + 2].copy_from_slice(&csum.to_be_bytes());
+        out.push((seg, TX_HEADROOM, total_len));
         next_data += gso_size;
         index += 1;
     }
     true
 }
 
-/// Perform one nonblocking TUN read and append one or more plaintext packets
-/// (splitting virtio GSO super-packets when TUN offload is enabled).
-pub(super) fn read_tun_packets(
+/// Perform one nonblocking TUN read directly into a pooled buffer with enough
+/// headroom for the WireGuard header and trailing slack for padding/tag.
+/// Returns plaintext packet descriptors as `(buffer, plaintext_start, len)`.
+pub(super) fn read_tun_direct(
     fd: RawFd,
     vnet_hdr: bool,
-    buf: &mut [u8],
-    out: &mut Vec<Vec<u8>>,
     free: &mut Vec<Vec<u8>>,
+    out: &mut Vec<(Vec<u8>, usize, usize)>,
 ) -> io::Result<usize> {
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    let max_read = 65535 + VIRTIO_NET_HDR_LEN;
+    let want_cap = TX_HEADROOM + max_read + TX_TAIL;
+    let mut pkt = free.pop().unwrap_or_default();
+    pkt.clear();
+    if pkt.capacity() < want_cap {
+        pkt.reserve(want_cap);
+    }
+    pkt.resize(TX_HEADROOM, 0);
+    let max_len = pkt.capacity() - TX_HEADROOM - TX_TAIL;
+    let ptr = unsafe { pkt.as_mut_ptr().add(TX_HEADROOM) };
+    let n = unsafe { libc::read(fd, ptr as *mut libc::c_void, max_len) };
     if n < 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        free.push(pkt);
+        return Err(err);
     }
     if n == 0 {
+        free.push(pkt);
         return Ok(0);
     }
     let n = n as usize;
+    unsafe {
+        pkt.set_len(TX_HEADROOM + n);
+    }
     if !vnet_hdr {
-        let mut pkt = free.pop().unwrap_or_default();
-        pkt.clear();
-        pkt.extend_from_slice(&buf[..n]);
-        out.push(pkt);
+        out.push((pkt, TX_HEADROOM, n));
         return Ok(n);
     }
     if n < VIRTIO_NET_HDR_LEN {
+        free.push(pkt);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "short virtio net header",
         ));
     }
-    let hdr = VirtioNetHdr::decode(&buf[..VIRTIO_NET_HDR_LEN])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad virtio net header"))?;
-    let packet = &buf[VIRTIO_NET_HDR_LEN..n];
+    let plain_start = TX_HEADROOM + VIRTIO_NET_HDR_LEN;
+    let plain_len = n - VIRTIO_NET_HDR_LEN;
+    let hdr = match VirtioNetHdr::decode(&pkt[TX_HEADROOM..plain_start]) {
+        Some(h) => h,
+        None => {
+            free.push(pkt);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad virtio net header",
+            ));
+        }
+    };
     if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
-        let mut pkt = free.pop().unwrap_or_default();
-        pkt.clear();
-        pkt.extend_from_slice(packet);
         if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0
-            && !gso_none_checksum(&mut pkt, hdr.csum_start, hdr.csum_offset)
+            && !gso_none_checksum(
+                &mut pkt[plain_start..plain_start + plain_len],
+                hdr.csum_start,
+                hdr.csum_offset,
+            )
         {
+            free.push(pkt);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid virtio checksum metadata",
             ));
         }
-        out.push(pkt);
-    } else if !split_gso_packet(packet, hdr, out, free) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid virtio GSO packet",
-        ));
+        out.push((pkt, plain_start, plain_len));
+    } else {
+        let ok = split_gso_packet(&pkt[plain_start..plain_start + plain_len], hdr, out, free);
+        if !ok {
+            free.push(pkt);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid virtio GSO packet",
+            ));
+        }
+        free.push(pkt);
     }
     Ok(n)
 }
@@ -667,6 +753,7 @@ fn cmsg_gro_size(control: &CmsgControl, controllen: usize) -> Option<usize> {
 /// offset, length)` (UDP GRO coalesced datagrams are split into their
 /// individual WireGuard datagrams) and reused by the caller across calls.
 /// Returns the number of received messages (not split segments).
+#[cfg(test)]
 #[allow(clippy::useless_conversion)]
 pub(super) fn recv_batch_into(
     scratch: &mut RecvBatchScratch,
@@ -736,8 +823,132 @@ pub(super) fn recv_batch_into(
     n as usize
 }
 
+pub(super) struct RecvMsg {
+    pub(super) src: SocketAddr,
+    pub(super) buf_idx: usize,
+    pub(super) len: usize,
+    pub(super) gso: usize,
+}
+
+/// Receive a batch of UDP datagrams into caller-owned buffers (using their
+/// spare capacity directly, so buffers can be moved out without an extra
+/// copy). Returns one entry per received datagram with `gso` set to the
+/// segment size when UDP GRO coalesced several WireGuard datagrams.
+#[allow(clippy::useless_conversion, clippy::needless_range_loop)]
+pub(super) fn recv_batch_msgs(
+    scratch: &mut RecvBatchScratch,
+    udp: &UdpSocket,
+    bufs: &mut [Vec<u8>],
+    out: &mut Vec<RecvMsg>,
+) -> usize {
+    out.clear();
+    let batch = bufs.len().min(scratch.capacity);
+    if batch == 0 {
+        return 0;
+    }
+    scratch.addrs.clear();
+    scratch.iovs.clear();
+    scratch.msgs.clear();
+    scratch.controls.clear();
+    for buf in bufs.iter_mut().take(batch) {
+        scratch.addrs.push(unsafe { std::mem::zeroed() });
+        scratch.iovs.push(libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.capacity(),
+        });
+        scratch.controls.push(CmsgControl::default());
+        scratch.msgs.push(unsafe { std::mem::zeroed() });
+    }
+    for i in 0..batch {
+        let m = &mut scratch.msgs[i];
+        m.msg_hdr.msg_name = &mut scratch.addrs[i] as *mut _ as *mut libc::c_void;
+        m.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        m.msg_hdr.msg_iov = &mut scratch.iovs[i] as *mut libc::iovec;
+        m.msg_hdr.msg_iovlen = 1;
+        m.msg_hdr.msg_control = scratch.controls[i].0.as_mut_ptr() as *mut libc::c_void;
+        m.msg_hdr.msg_controllen = GRO_CONTROL_LEN as _;
+    }
+    let n = unsafe {
+        libc::recvmmsg(
+            udp.as_raw_fd(),
+            scratch.msgs.as_mut_ptr(),
+            batch as u32,
+            libc::MSG_DONTWAIT as _,
+            std::ptr::null_mut(),
+        )
+    };
+    if n <= 0 {
+        return 0;
+    }
+    for i in 0..n as usize {
+        let len = scratch.msgs[i].msg_len as usize;
+        let src = libc_to_sockaddr(&scratch.addrs[i], scratch.msgs[i].msg_hdr.msg_namelen);
+        if let Some(src) = src {
+            let cap = bufs[i].capacity();
+            if len > 0 && len <= cap {
+                unsafe {
+                    bufs[i].set_len(len);
+                }
+            } else {
+                unsafe {
+                    bufs[i].set_len(0);
+                }
+            }
+            let gso = cmsg_gro_size(
+                &scratch.controls[i],
+                usize::try_from(scratch.msgs[i].msg_hdr.msg_controllen).unwrap_or(usize::MAX),
+            );
+            let gso = match gso {
+                Some(g) if g > 0 && g < len => g,
+                _ => 0,
+            };
+            out.push(RecvMsg {
+                src,
+                buf_idx: i,
+                len,
+                gso,
+            });
+        } else {
+            unsafe {
+                bufs[i].set_len(0);
+            }
+        }
+    }
+    n as usize
+}
+
 const MAX_GSO_SEGMENTS: usize = 64;
 const MAX_GSO_BYTES: usize = 60_000;
+
+pub(super) trait UdpPacketData {
+    fn data(&self) -> &[u8];
+}
+
+impl UdpPacketData for Vec<u8> {
+    fn data(&self) -> &[u8] {
+        self
+    }
+}
+
+/// UDP packet stored as a slice of a pooled buffer (allows zero-copy TUN
+/// reads where the WireGuard header is written before the plaintext).
+pub(super) struct OutPacket {
+    pub(super) buf: Vec<u8>,
+    pub(super) start: usize,
+    pub(super) len: usize,
+}
+
+impl OutPacket {
+    pub(super) fn new(buf: Vec<u8>, start: usize, len: usize) -> Self {
+        Self { buf, start, len }
+    }
+}
+
+impl UdpPacketData for OutPacket {
+    fn data(&self) -> &[u8] {
+        &self.buf[self.start..self.start + self.len]
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SendBatchScratch {
@@ -764,7 +975,7 @@ unsafe fn write_gso_cmsg(buf: &mut CmsgControl, gso_size: u16) -> usize {
 }
 
 impl SendBatchScratch {
-    fn send_plain(&mut self, fd: RawFd, batch: &[(SocketAddr, Vec<u8>)]) -> usize {
+    fn send_plain<T: UdpPacketData>(&mut self, fd: RawFd, batch: &[(SocketAddr, T)]) -> usize {
         let n = batch.len();
         if n == 0 {
             return 0;
@@ -785,10 +996,11 @@ impl SendBatchScratch {
         );
         self.msgs.resize_with(n, || unsafe { std::mem::zeroed() });
         for (i, (dest, data)) in batch.iter().enumerate() {
+            let bytes = data.data();
             self.lens[i] = sockaddr_to_libc(*dest, &mut self.addrs[i]);
             self.iovs[i] = libc::iovec {
-                iov_base: data.as_ptr() as *mut libc::c_void,
-                iov_len: data.len(),
+                iov_base: bytes.as_ptr() as *mut libc::c_void,
+                iov_len: bytes.len(),
             };
         }
         for i in 0..n {
@@ -817,7 +1029,11 @@ impl SendBatchScratch {
         }
     }
 
-    pub(super) fn send_batch(&mut self, fd: RawFd, batch: &[(SocketAddr, Vec<u8>)]) -> usize {
+    pub(super) fn send_batch<T: UdpPacketData>(
+        &mut self,
+        fd: RawFd,
+        batch: &[(SocketAddr, T)],
+    ) -> usize {
         let total = batch.len();
         if total == 0 {
             return 0;
@@ -829,12 +1045,12 @@ impl SendBatchScratch {
         let mut i = 0usize;
         while i < total {
             let (dest, data) = &batch[i];
-            let len = data.len();
+            let len = data.data().len();
             let mut count = 1usize;
             if len > 0 && len <= u16::MAX as usize && len <= MAX_GSO_BYTES {
                 while i + count < total && count < MAX_GSO_SEGMENTS {
                     let (next_dest, next_data) = &batch[i + count];
-                    if next_dest != dest || next_data.len() != len {
+                    if next_dest != dest || next_data.data().len() != len {
                         break;
                     }
                     if (count + 1).saturating_mul(len) > MAX_GSO_BYTES {
@@ -883,10 +1099,10 @@ impl SendBatchScratch {
             // iovec payloads and segments by gso_size, so no contiguous copy
             // of the packet bytes is needed here.
             for k in 0..count {
-                let data = &batch[start + k].1;
+                let bytes = batch[start + k].1.data();
                 self.iovs[iov_cursor] = libc::iovec {
-                    iov_base: data.as_ptr() as *mut libc::c_void,
-                    iov_len: data.len(),
+                    iov_base: bytes.as_ptr() as *mut libc::c_void,
+                    iov_len: bytes.len(),
                 };
                 iov_cursor += 1;
             }

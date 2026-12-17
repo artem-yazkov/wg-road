@@ -2,37 +2,137 @@
 //! GRO coalescing when the TUN device supports virtio net headers.
 
 use super::super::io::{
-    ip_packet_checksum_valid, ipv4_header_checksum, transport_pseudo_folded_sum, write_tun,
-    VirtioNetHdr, IPPROTO_TCP, IPPROTO_UDP, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4,
-    VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4,
+    ipv4_header_checksum, transport_pseudo_folded_sum, write_tun, VirtioNetHdr, IPPROTO_TCP,
+    IPPROTO_UDP, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6,
+    VIRTIO_NET_HDR_GSO_UDP_L4,
 };
-use super::pool::PacketPool;
+use super::pool::{PacketPool, SharedPacket};
+use super::shard::AnalyticsInput;
 use super::spawn_guarded;
+use crate::tcp::TcpPacket;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TUN_WRITER_QUEUE_CAPACITY: usize = 4096;
 const MAX_GRO_PACKET: usize = 65535;
 
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in chunks.by_ref() {
+            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.add(v);
+        }
+        let rem = chunks.remainder();
+        let mut tail = bytes.len() as u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail ^= (b as u64) << (i * 8);
+        }
+        self.add(tail);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+pub(super) enum TunBuf {
+    Owned(Vec<u8>),
+    Shared(Arc<SharedPacket>),
+}
+
 pub(super) struct TunPacket {
-    pub(super) buf: Vec<u8>,
+    pub(super) buf: TunBuf,
     pub(super) start: usize,
     pub(super) len: usize,
+    pub(super) peer: Option<usize>,
 }
 
 impl TunPacket {
     pub(super) fn new(buf: Vec<u8>, start: usize, len: usize) -> Self {
-        Self { buf, start, len }
+        Self {
+            buf: TunBuf::Owned(buf),
+            start,
+            len,
+            peer: None,
+        }
+    }
+
+    pub(super) fn new_with_peer(buf: Vec<u8>, start: usize, len: usize, peer: usize) -> Self {
+        Self {
+            buf: TunBuf::Owned(buf),
+            start,
+            len,
+            peer: Some(peer),
+        }
+    }
+
+    pub(super) fn shared(buf: Arc<SharedPacket>, start: usize, len: usize, peer: usize) -> Self {
+        Self {
+            buf: TunBuf::Shared(buf),
+            start,
+            len,
+            peer: Some(peer),
+        }
     }
 
     pub(super) fn as_slice(&self) -> &[u8] {
-        &self.buf[self.start..self.start + self.len]
+        match &self.buf {
+            TunBuf::Owned(v) => &v[self.start..self.start + self.len],
+            TunBuf::Shared(s) => &s.as_slice()[self.start..self.start + self.len],
+        }
+    }
+
+    pub(super) fn recycle_into(self, recycle: &mut Vec<Vec<u8>>) {
+        if let TunBuf::Owned(v) = self.buf {
+            recycle.push(v);
+        }
     }
 }
 
@@ -52,8 +152,14 @@ impl TunWriterPool {
         panicked: Arc<AtomicBool>,
         ready: Option<Arc<AtomicBool>>,
         queue_drops: Arc<AtomicU64>,
+        analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+        start: Instant,
     ) -> io::Result<(Self, Vec<JoinHandle<()>>)> {
-        let count = workers.max(1);
+        let count = std::env::var("WG_WRITER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(workers)
+            .clamp(1, workers.max(1));
         if tun_fds.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -68,12 +174,17 @@ impl TunWriterPool {
             let stop_w = stop.clone();
             let drops_w = queue_drops.clone();
             let pool_w = packet_pool.clone();
+            let analytics = analytics_txs.clone();
             let handle = spawn_guarded(
                 &format!("wg-tun-writer-{i}"),
                 stop.clone(),
                 panicked.clone(),
                 ready.clone(),
-                move || tun_writer_loop(fd, vnet_hdr, udp_gso, rx, stop_w, drops_w, pool_w),
+                move || {
+                    tun_writer_loop(
+                        fd, vnet_hdr, udp_gso, rx, stop_w, drops_w, pool_w, analytics, start,
+                    )
+                },
             )?;
             senders.push(tx);
             handles.push(handle);
@@ -117,6 +228,7 @@ impl TunWriterPool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tun_writer_loop(
     fd: RawFd,
     vnet_hdr: bool,
@@ -125,9 +237,15 @@ fn tun_writer_loop(
     stop: Arc<AtomicBool>,
     queue_drops: Arc<AtomicU64>,
     packet_pool: Arc<PacketPool>,
+    analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
+    start: Instant,
 ) {
-    let mut tcp_groups: HashMap<FlowKey, TcpGroup> = HashMap::new();
-    let mut udp_groups: HashMap<UdpFlowKey, UdpGroup> = HashMap::new();
+    let tcp_analytics = std::env::var("WG_DISABLE_TCP_ANALYTICS")
+        .map(|v| v != "1")
+        .unwrap_or(true);
+    let shards = analytics_txs.len();
+    let mut tcp_groups: FastMap<FlowKey, TcpGroup> = FastMap::default();
+    let mut udp_groups: FastMap<UdpFlowKey, UdpGroup> = FastMap::default();
     let mut buf_pool: Vec<Vec<u8>> = Vec::new();
     loop {
         let packets = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -140,6 +258,10 @@ fn tun_writer_loop(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let analytics_shards = if tcp_analytics { shards } else { 0 };
+        let mut parsed_events: Vec<Vec<(usize, TcpPacket)>> =
+            (0..shards).map(|_| Vec::new()).collect();
+        let mut raw_indices: Vec<usize> = Vec::new();
         if vnet_hdr {
             write_batch_gro(
                 fd,
@@ -149,13 +271,84 @@ fn tun_writer_loop(
                 &mut udp_groups,
                 &mut buf_pool,
                 &queue_drops,
+                analytics_shards,
+                &mut parsed_events,
+                &mut raw_indices,
             );
         } else {
             for packet in &packets {
                 write_one(fd, packet.as_slice(), 1, &queue_drops);
             }
         }
-        let recycle: Vec<Vec<u8>> = packets.into_iter().map(|p| p.buf).collect();
+        let mut recycle: Vec<Vec<u8>> = Vec::with_capacity(packets.len());
+        let now_ms = start.elapsed().as_millis() as u64;
+        if vnet_hdr {
+            let mut raw: Vec<Vec<(usize, TunPacket)>> = (0..shards).map(|_| Vec::new()).collect();
+            let mut raw_pos = 0usize;
+            for (idx, packet) in packets.into_iter().enumerate() {
+                if raw_pos < raw_indices.len() && raw_indices[raw_pos] == idx {
+                    raw_pos += 1;
+                    if let Some(peer) = packet.peer {
+                        if let Some(bucket) = raw.get_mut(peer % shards) {
+                            bucket.push((peer, packet));
+                            continue;
+                        }
+                    }
+                }
+                packet.recycle_into(&mut recycle);
+            }
+            for (shard, batch) in raw.into_iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                match analytics_txs[shard].try_send((now_ms, AnalyticsInput::Raw(batch))) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full((_, AnalyticsInput::Raw(batch))))
+                    | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Raw(batch)))) => {
+                        for (_, packet) in batch {
+                            packet.recycle_into(&mut recycle);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else {
+            let mut raw: Vec<Vec<(usize, TunPacket)>> = (0..shards).map(|_| Vec::new()).collect();
+            for packet in packets {
+                if analytics_shards > 0 {
+                    if let Some(peer) = packet.peer {
+                        if let Some(bucket) = raw.get_mut(peer % shards) {
+                            bucket.push((peer, packet));
+                            continue;
+                        }
+                    }
+                }
+                packet.recycle_into(&mut recycle);
+            }
+            for (shard, batch) in raw.into_iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                match analytics_txs[shard].try_send((now_ms, AnalyticsInput::Raw(batch))) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full((_, AnalyticsInput::Raw(batch))))
+                    | Err(mpsc::TrySendError::Disconnected((_, AnalyticsInput::Raw(batch)))) => {
+                        for (_, packet) in batch {
+                            packet.recycle_into(&mut recycle);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if analytics_shards > 0 {
+            for (shard, batch) in parsed_events.into_iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let _ = analytics_txs[shard].try_send((now_ms, AnalyticsInput::Parsed(batch)));
+            }
+        }
         packet_pool.give_batch(recycle);
     }
 }
@@ -214,6 +407,7 @@ struct TcpMeta {
     iph_len: usize,
     hdr_len: usize,
     seq: u32,
+    flags: u8,
     psh: bool,
     payload_len: usize,
     candidate: bool,
@@ -269,10 +463,8 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpMeta> {
     let flags = tcp[13];
     let payload_len = packet.len() - hdr_len;
     let psh = flags & 0x08 != 0;
-    let candidate = payload_len > 0
-        && payload_len <= u16::MAX as usize
-        && (flags == 0x10 || flags == 0x18)
-        && ip_packet_checksum_valid(packet, iph_len, IPPROTO_TCP, is_v6);
+    let candidate =
+        payload_len > 0 && payload_len <= u16::MAX as usize && (flags == 0x10 || flags == 0x18);
     Some(TcpMeta {
         key: FlowKey {
             is_v6,
@@ -286,6 +478,7 @@ fn parse_tcp(packet: &[u8]) -> Option<TcpMeta> {
         iph_len,
         hdr_len,
         seq,
+        flags,
         psh,
         payload_len,
         candidate,
@@ -435,10 +628,7 @@ fn parse_udp(packet: &[u8]) -> Option<UdpMeta> {
     let sport = u16::from_be_bytes([udp[0], udp[1]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
     let payload_len = packet.len() - iph_len - 8;
-    let udp_csum = u16::from_be_bytes([udp[6], udp[7]]);
-    let checksum_ok =
-        (!is_v6 && udp_csum == 0) || ip_packet_checksum_valid(packet, iph_len, IPPROTO_UDP, is_v6);
-    let candidate = payload_len > 0 && payload_len <= u16::MAX as usize && checksum_ok;
+    let candidate = payload_len > 0 && payload_len <= u16::MAX as usize;
     Some(UdpMeta {
         key: UdpFlowKey {
             is_v6,
@@ -518,25 +708,43 @@ fn ip_headers_can_coalesce(old: &[u8], new: &[u8], iph_len: usize, is_v6: bool) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_batch_gro(
     fd: RawFd,
     packets: &[TunPacket],
     udp_gso: bool,
-    groups: &mut HashMap<FlowKey, TcpGroup>,
-    udp_groups: &mut HashMap<UdpFlowKey, UdpGroup>,
+    groups: &mut FastMap<FlowKey, TcpGroup>,
+    udp_groups: &mut FastMap<UdpFlowKey, UdpGroup>,
     buf_pool: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
+    analytics_shards: usize,
+    parsed_events: &mut [Vec<(usize, TcpPacket)>],
+    raw_indices: &mut Vec<usize>,
 ) {
-    for packet in packets {
+    for (pkt_index, packet) in packets.iter().enumerate() {
         let pkt = packet.as_slice();
         let Some(meta) = parse_tcp(pkt) else {
+            if analytics_shards > 0 {
+                if let Some(peer) = packet.peer {
+                    if pkt.first().is_some_and(|b| b >> 4 == 6)
+                        && pkt
+                            .get(6)
+                            .is_some_and(|n| !matches!(*n, IPPROTO_TCP | IPPROTO_UDP | 58))
+                    {
+                        raw_indices.push(pkt_index);
+                    }
+                    let _ = peer;
+                }
+            }
             if udp_gso {
                 if let Some(umeta) = parse_udp(pkt) {
                     if !umeta.candidate {
-                        if let Some(mut old) = udp_groups.remove(&umeta.key) {
-                            old.finalize();
-                            write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
-                            put_buf(buf_pool, std::mem::take(&mut old.buf));
+                        if !udp_groups.is_empty() {
+                            if let Some(mut old) = udp_groups.remove(&umeta.key) {
+                                old.finalize();
+                                write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                                put_buf(buf_pool, std::mem::take(&mut old.buf));
+                            }
                         }
                         let mut out = take_buf(buf_pool, 10 + pkt.len());
                         out.resize(10, 0);
@@ -594,11 +802,28 @@ fn write_batch_gro(
             put_buf(buf_pool, out);
             continue;
         };
+        if analytics_shards > 0 {
+            if let Some(peer) = packet.peer {
+                let tcp = TcpPacket::from_parts(
+                    meta.is_v6,
+                    &meta.key.src,
+                    &meta.key.dst,
+                    meta.key.sport,
+                    meta.key.dport,
+                    meta.flags,
+                );
+                if let Some(bucket) = parsed_events.get_mut(peer % analytics_shards) {
+                    bucket.push((peer, tcp));
+                }
+            }
+        }
         if !meta.candidate {
-            if let Some(mut old) = groups.remove(&meta.key) {
-                old.finalize();
-                write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
-                put_buf(buf_pool, std::mem::take(&mut old.buf));
+            if !groups.is_empty() {
+                if let Some(mut old) = groups.remove(&meta.key) {
+                    old.finalize();
+                    write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                    put_buf(buf_pool, std::mem::take(&mut old.buf));
+                }
             }
             let mut out = take_buf(buf_pool, 10 + pkt.len());
             out.resize(10, 0);

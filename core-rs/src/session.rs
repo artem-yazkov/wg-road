@@ -30,6 +30,11 @@ pub enum TransportError {
 
 #[derive(Clone)]
 /// Sliding anti-replay window for transport counters.
+///
+/// Implemented as a ring bitmap indexed by `counter % REPLAY_WINDOW_SIZE`:
+/// advancing the window clears only the slots that enter the window (usually
+/// one per packet), making sequential `mark` O(1) instead of shifting the
+/// whole 2048-bit window.
 pub struct ReplayWindow {
     max: Option<u64>,
     bits: [u64; REPLAY_WORDS],
@@ -55,22 +60,28 @@ impl ReplayWindow {
         self.max
     }
 
+    #[inline]
     fn bit_is_set(&self, counter: u64) -> bool {
-        match self.max {
-            None => false,
-            Some(m) => {
-                if counter > m {
-                    return false;
-                }
-                let offset = m - counter;
-                if offset >= REPLAY_WINDOW_SIZE {
-                    return false;
-                }
-                let idx = (offset / 64) as usize;
-                let bit = (offset % 64) as u32;
-                (self.bits[idx] >> bit) & 1 == 1
-            }
-        }
+        let offset = (counter % REPLAY_WINDOW_SIZE) as usize;
+        let idx = offset / 64;
+        let bit = (offset % 64) as u32;
+        (self.bits[idx] >> bit) & 1 == 1
+    }
+
+    #[inline]
+    fn set_bit(&mut self, counter: u64) {
+        let offset = (counter % REPLAY_WINDOW_SIZE) as usize;
+        let idx = offset / 64;
+        let bit = (offset % 64) as u32;
+        self.bits[idx] |= 1u64 << bit;
+    }
+
+    #[inline]
+    fn clear_bit(&mut self, counter: u64) {
+        let offset = (counter % REPLAY_WINDOW_SIZE) as usize;
+        let idx = offset / 64;
+        let bit = (offset % 64) as u32;
+        self.bits[idx] &= !(1u64 << bit);
     }
 
     /// True if the counter is fresh (not seen before and not older than the window).
@@ -81,8 +92,7 @@ impl ReplayWindow {
                 if counter > m {
                     true
                 } else {
-                    let offset = m - counter;
-                    offset < REPLAY_WINDOW_SIZE && !self.bit_is_set(counter)
+                    m - counter < REPLAY_WINDOW_SIZE && !self.bit_is_set(counter)
                 }
             }
         }
@@ -92,45 +102,38 @@ impl ReplayWindow {
     pub fn mark(&mut self, counter: u64) {
         match self.max {
             None => {
-                self.max = Some(counter);
                 self.bits = [0u64; REPLAY_WORDS];
-                self.bits[0] |= 1;
+                self.max = Some(counter);
+                self.set_bit(counter);
             }
             Some(m) if counter > m => {
                 let diff = counter - m;
                 if diff >= REPLAY_WINDOW_SIZE {
                     self.bits = [0u64; REPLAY_WORDS];
                 } else {
-                    let word_shift = (diff / 64) as usize;
-                    let bit_shift = (diff % 64) as u32;
-                    let old = self.bits;
-                    let mut new = [0u64; REPLAY_WORDS];
-                    for (i, slot) in new.iter_mut().enumerate() {
-                        if i < word_shift {
-                            continue;
-                        }
-                        let src = i - word_shift;
-                        let mut v = old[src] << bit_shift;
-                        if bit_shift > 0 && src > 0 {
-                            v |= old[src - 1] >> (64 - bit_shift);
-                        }
-                        *slot = v;
+                    for c in (m + 1)..=counter {
+                        self.clear_bit(c);
                     }
-                    self.bits = new;
                 }
                 self.max = Some(counter);
-                self.bits[0] |= 1;
+                self.set_bit(counter);
             }
-            Some(_) => {
-                let m = self.max.unwrap();
-                let offset = m - counter;
-                if offset < REPLAY_WINDOW_SIZE {
-                    let idx = (offset / 64) as usize;
-                    let bit = (offset % 64) as u32;
-                    self.bits[idx] |= 1u64 << bit;
+            Some(m) => {
+                if m - counter < REPLAY_WINDOW_SIZE {
+                    self.set_bit(counter);
                 }
             }
         }
+    }
+
+    /// Atomically (under the caller's lock) test and mark a counter.
+    #[inline]
+    pub(crate) fn check_and_mark(&mut self, counter: u64) -> bool {
+        if !self.would_accept(counter) {
+            return false;
+        }
+        self.mark(counter);
+        true
     }
 }
 
@@ -340,10 +343,9 @@ impl Session {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            if !replay.would_accept(counter) {
+            if !replay.check_and_mark(counter) {
                 return Err(TransportError::Replay);
             }
-            replay.mark(counter);
             self.replay = replay.clone();
         }
         let packet_len = strip_padding_len(&packet[16..tag_start]);

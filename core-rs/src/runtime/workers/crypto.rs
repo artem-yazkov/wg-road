@@ -115,7 +115,11 @@ impl CryptoPool {
         panicked: Arc<AtomicBool>,
         ready: Option<Arc<AtomicBool>>,
     ) -> io::Result<(Self, Vec<JoinHandle<()>>)> {
-        let count = count.max(1);
+        let count = std::env::var("WG_CRYPTO_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| count.min(2))
+            .clamp(1, count.max(1));
         let mut senders = Vec::with_capacity(count);
         let mut handles = Vec::with_capacity(count);
         for i in 0..count {
