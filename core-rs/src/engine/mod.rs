@@ -66,6 +66,8 @@ pub struct Engine {
     stats: Stats,
     tcp_fragments: Ipv6FragmentReassembler,
     tcp_analytics: bool,
+    pending_schedule: Vec<usize>,
+    pending_schedule_flag: Vec<bool>,
 }
 
 fn next_timestamp(last: &mut [u8; 12]) -> [u8; 12] {
@@ -254,6 +256,8 @@ impl Engine {
             stats: Stats::default(),
             tcp_fragments: Ipv6FragmentReassembler::default(),
             tcp_analytics: true,
+            pending_schedule: Vec::new(),
+            pending_schedule_flag: Vec::new(),
         })
     }
 
@@ -650,6 +654,28 @@ impl Engine {
             add(now_ms);
         }
         best
+    }
+
+    fn mark_schedule_dirty(&mut self, peer_idx: usize) {
+        if self.pending_schedule_flag.len() <= peer_idx {
+            self.pending_schedule_flag.resize(peer_idx + 1, false);
+        }
+        if !self.pending_schedule_flag[peer_idx] {
+            self.pending_schedule_flag[peer_idx] = true;
+            self.pending_schedule.push(peer_idx);
+        }
+    }
+
+    pub(crate) fn flush_pending_schedule(&mut self, now_ms: u64) {
+        let pending = std::mem::take(&mut self.pending_schedule);
+        for idx in pending {
+            if idx < self.pending_schedule_flag.len() {
+                self.pending_schedule_flag[idx] = false;
+            }
+            if idx < self.peers.len() {
+                self.schedule_peer(idx, now_ms);
+            }
+        }
     }
 
     fn schedule_peer(&mut self, peer_idx: usize, now_ms: u64) {

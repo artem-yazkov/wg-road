@@ -170,6 +170,24 @@ back-to-back gateway pair (~20% under load). The remaining gap is mainly
 shard-side orchestration/allocation overhead and the musl allocator path;
 static musl binaries are still noticeably slower than glibc builds.
 
+## Follow-up allocation and shard offload pass (2026-12-17)
+
+- writer-local reusable buffer pool for TUN plain/GRO writes (no per-packet
+  `Vec` allocation in GRO/plain write path);
+- per-shard analytics worker thread fed by bounded batched channels, so TCP
+  flow tracking/locking no longer runs on the packet shard (inline fallback on
+  queue overflow);
+- deferred timer rescheduling: per-packet `schedule_peer` on the transport fast
+  path replaced by dirty-peer marks flushed once per crypto batch;
+- shared key-epoch (`Arc<Zeroizing<Key32>>`) and zero-copy multi-iovec UDP GSO
+  from the previous pass retained.
+
+Latest clean back-to-back direct-bridge run (`BENCH_DURATION=5
+BENCH_STREAMS=4`, glibc build): `wg-road` 3.561 Gbps, `wireguard-go` 6.349 Gbps,
+`boringtun` 0.746 Gbps; gateway rust-rust 3.007 Gbps. Throughput still varies
+with host load; remaining known hot spots are TUN/UDP reader allocations,
+per-packet session/route lookup and crypto-batch channel overhead.
+
 ## Performance budget / acceptance policy
 
 1. **Allocations:** `allocation_path` test must report 0 allocations per

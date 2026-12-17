@@ -245,7 +245,7 @@ impl Engine {
         {
             self.trigger_handshake(peer_idx, now_ms, out, false);
         }
-        self.schedule_peer(peer_idx, now_ms);
+        self.mark_schedule_dirty(peer_idx);
         Ok(delivery)
     }
 
@@ -369,7 +369,7 @@ impl Engine {
         if needs_rekey {
             self.trigger_handshake(idx, now_ms, out, false);
         }
-        self.schedule_peer(idx, now_ms);
+        self.mark_schedule_dirty(idx);
         Ok(())
     }
 }

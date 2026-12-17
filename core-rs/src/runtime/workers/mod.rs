@@ -15,7 +15,7 @@ use crypto::CryptoPool;
 use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
-use shard::{shard_worker, spawn_handshake_worker, WorkerShared};
+use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, WorkerShared};
 use writer::TunWriterPool;
 
 use super::handshake::{HandshakeGate, HandshakeQueue};
@@ -89,6 +89,7 @@ struct RuntimeThreads {
     tun_reader_handles: Vec<JoinHandle<()>>,
     tun_writer_handles: Vec<JoinHandle<()>>,
     crypto_handles: Vec<JoinHandle<()>>,
+    analytics_handles: Vec<JoinHandle<()>>,
     uapi_handle: Option<JoinHandle<()>>,
     helper_handle: Option<JoinHandle<()>>,
     joined: bool,
@@ -108,6 +109,7 @@ impl RuntimeThreads {
             tun_reader_handles: Vec::new(),
             tun_writer_handles: Vec::new(),
             crypto_handles: Vec::new(),
+            analytics_handles: Vec::new(),
             uapi_handle: None,
             helper_handle: None,
             joined: false,
@@ -153,6 +155,9 @@ impl RuntimeThreads {
             let _ = h.join();
         }
         for h in self.crypto_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.analytics_handles.drain(..) {
             let _ = h.join();
         }
     }
@@ -410,11 +415,43 @@ fn event_loop(
             }
         }
         let (tx, rx) = mpsc::sync_channel(SHARD_TASK_QUEUE_CAPACITY);
+        let (analytics_tx, analytics_rx) = mpsc::sync_channel::<(u64, Vec<AnalyticsEvent>)>(32);
+        let analytics_shard = analytics_shards[shard].clone();
+        let analytics_stop = stop.clone();
+        let analytics_panicked = panicked.clone();
+        let analytics_ready = ready_flag.clone();
+        let analytics_handle = spawn_guarded(
+            &format!("wg-analytics-{shard}"),
+            analytics_stop,
+            analytics_panicked,
+            Some(analytics_ready),
+            move || {
+                while let Ok((now_ms, batch)) = analytics_rx.recv() {
+                    if !batch.is_empty() {
+                        if let Ok(mut a) = analytics_shard.lock() {
+                            for event in batch {
+                                match event {
+                                    AnalyticsEvent::Parsed { peer, tcp } => {
+                                        a.observe_parsed(peer, &tcp, now_ms);
+                                    }
+                                    AnalyticsEvent::Reassemble { peer, packet } => {
+                                        a.observe(peer, &packet, now_ms);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|e| format!("spawn analytics worker: {e}"))?;
+        threads.analytics_handles.push(analytics_handle);
         let shared = WorkerShared {
             udp: send_udp_socket.clone(),
             tun_writers: writer_pool.clone(),
             crypto: crypto_pool.clone(),
             analytics: analytics_shards[shard].clone(),
+            analytics_tx,
             stats_slots: stats_shared.clone(),
             peer_metrics: peer_metrics.clone(),
             queue_drops: queue_drops.clone(),

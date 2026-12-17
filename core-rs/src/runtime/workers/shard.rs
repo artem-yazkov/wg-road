@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 const SHARD_DRAIN_BATCH: usize = 64;
 
-enum AnalyticsEvent {
+pub(super) enum AnalyticsEvent {
     Parsed { peer: usize, tcp: TcpPacket },
     Reassemble { peer: usize, packet: Vec<u8> },
 }
@@ -88,6 +88,7 @@ pub(super) struct WorkerShared {
     pub(super) queue_drops: Arc<AtomicU64>,
     pub(super) engine_drops: Arc<AtomicU64>,
     pub(super) state: Arc<RwLock<DynamicState>>,
+    pub(super) analytics_tx: SyncSender<(u64, Vec<AnalyticsEvent>)>,
 }
 
 fn prepare_udp_jobs(
@@ -262,6 +263,7 @@ fn finish_crypto_results(
             }
         }
     }
+    engine.flush_pending_schedule(now_ms);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,14 +580,21 @@ pub(super) fn shard_worker(
             &mut tx_pool,
         );
         if !analytics_events.is_empty() {
-            if let Ok(mut a) = shared.analytics.lock() {
-                for event in &analytics_events {
-                    match event {
-                        AnalyticsEvent::Parsed { peer, tcp } => {
-                            a.observe_parsed(*peer, tcp, now_ms);
-                        }
-                        AnalyticsEvent::Reassemble { peer, packet } => {
-                            a.observe(*peer, packet, now_ms);
+            let batch = std::mem::take(&mut analytics_events);
+            match shared.analytics_tx.try_send((now_ms, batch)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full((_now, batch)))
+                | Err(mpsc::TrySendError::Disconnected((_now, batch))) => {
+                    if let Ok(mut a) = shared.analytics.lock() {
+                        for event in &batch {
+                            match event {
+                                AnalyticsEvent::Parsed { peer, tcp } => {
+                                    a.observe_parsed(*peer, tcp, now_ms);
+                                }
+                                AnalyticsEvent::Reassemble { peer, packet } => {
+                                    a.observe(*peer, packet, now_ms);
+                                }
+                            }
                         }
                     }
                 }

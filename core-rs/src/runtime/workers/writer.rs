@@ -124,6 +124,7 @@ fn tun_writer_loop(
 ) {
     let mut tcp_groups: HashMap<FlowKey, TcpGroup> = HashMap::new();
     let mut udp_groups: HashMap<UdpFlowKey, UdpGroup> = HashMap::new();
+    let mut buf_pool: Vec<Vec<u8>> = Vec::new();
     loop {
         let packets = match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(p) => p,
@@ -142,6 +143,7 @@ fn tun_writer_loop(
                 udp_gso,
                 &mut tcp_groups,
                 &mut udp_groups,
+                &mut buf_pool,
                 &queue_drops,
             );
         } else {
@@ -149,6 +151,22 @@ fn tun_writer_loop(
                 write_one(fd, packet.as_slice(), 1, &queue_drops);
             }
         }
+    }
+}
+
+fn take_buf(pool: &mut Vec<Vec<u8>>, cap: usize) -> Vec<u8> {
+    let mut buf = pool.pop().unwrap_or_default();
+    buf.clear();
+    if buf.capacity() < cap {
+        buf.reserve(cap - buf.capacity());
+    }
+    buf
+}
+
+fn put_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if pool.len() < 64 {
+        buf.clear();
+        pool.push(buf);
     }
 }
 
@@ -500,6 +518,7 @@ fn write_batch_gro(
     udp_gso: bool,
     groups: &mut HashMap<FlowKey, TcpGroup>,
     udp_groups: &mut HashMap<UdpFlowKey, UdpGroup>,
+    buf_pool: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
 ) {
     for packet in packets {
@@ -511,11 +530,13 @@ fn write_batch_gro(
                         if let Some(mut old) = udp_groups.remove(&umeta.key) {
                             old.finalize();
                             write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                            put_buf(buf_pool, std::mem::take(&mut old.buf));
                         }
-                        let mut out = Vec::with_capacity(10 + pkt.len());
+                        let mut out = take_buf(buf_pool, 10 + pkt.len());
                         out.resize(10, 0);
                         out.extend_from_slice(pkt);
                         write_one(fd, &out, 1, queue_drops);
+                        put_buf(buf_pool, out);
                         continue;
                     }
                     if let Some(group) = udp_groups.get_mut(&umeta.key) {
@@ -540,8 +561,9 @@ fn write_batch_gro(
                     if let Some(mut old) = udp_groups.remove(&umeta.key) {
                         old.finalize();
                         write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                        put_buf(buf_pool, std::mem::take(&mut old.buf));
                     }
-                    let mut buf = Vec::with_capacity(10 + pkt.len());
+                    let mut buf = take_buf(buf_pool, 10 + pkt.len());
                     buf.resize(10, 0);
                     buf.extend_from_slice(pkt);
                     udp_groups.insert(
@@ -559,21 +581,24 @@ fn write_batch_gro(
                     continue;
                 }
             }
-            let mut out = Vec::with_capacity(10 + pkt.len());
+            let mut out = take_buf(buf_pool, 10 + pkt.len());
             out.resize(10, 0);
             out.extend_from_slice(pkt);
             write_one(fd, &out, 1, queue_drops);
+            put_buf(buf_pool, out);
             continue;
         };
         if !meta.candidate {
             if let Some(mut old) = groups.remove(&meta.key) {
                 old.finalize();
                 write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+                put_buf(buf_pool, std::mem::take(&mut old.buf));
             }
-            let mut out = Vec::with_capacity(10 + pkt.len());
+            let mut out = take_buf(buf_pool, 10 + pkt.len());
             out.resize(10, 0);
             out.extend_from_slice(pkt);
             write_one(fd, &out, 1, queue_drops);
+            put_buf(buf_pool, out);
             continue;
         }
         if let Some(group) = groups.get_mut(&meta.key) {
@@ -601,8 +626,9 @@ fn write_batch_gro(
         if let Some(mut old) = groups.remove(&meta.key) {
             old.finalize();
             write_one(fd, &old.buf, (old.num_merged + 1) as u64, queue_drops);
+            put_buf(buf_pool, std::mem::take(&mut old.buf));
         }
-        let mut buf = Vec::with_capacity(10 + pkt.len());
+        let mut buf = take_buf(buf_pool, 10 + pkt.len());
         buf.resize(10, 0);
         buf.extend_from_slice(pkt);
         let group = TcpGroup {
@@ -621,10 +647,12 @@ fn write_batch_gro(
     for mut group in groups.drain().map(|(_, g)| g) {
         group.finalize();
         write_one(fd, &group.buf, (group.num_merged + 1) as u64, queue_drops);
+        put_buf(buf_pool, std::mem::take(&mut group.buf));
     }
     for mut group in udp_groups.drain().map(|(_, g)| g) {
         group.finalize();
         write_one(fd, &group.buf, (group.num_merged + 1) as u64, queue_drops);
+        put_buf(buf_pool, std::mem::take(&mut group.buf));
     }
 }
 
