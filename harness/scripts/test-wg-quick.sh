@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end wg-quick lifecycle test for the `wg-road <interface>` userspace
 # implementation mode. Must run as root in a container with /dev/net/tun and
-# CAP_SYS_ADMIN (CI uses a privileged container); requires ip, iputils-ping,
+# CAP_SYS_ADMIN and /dev/net/tun; requires ip, iputils-ping,
 # nftables and wireguard-tools (wg + wg-quick).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -19,7 +19,7 @@ for tool in ip ping wg wg-quick nft; do
     }
 done
 if [ "$(id -u)" != "0" ]; then
-    echo "test-wg-quick.sh must run as root (inside the privileged test container)" >&2
+    echo "test-wg-quick.sh must run as root (inside the test container)" >&2
     exit 2
 fi
 
@@ -27,6 +27,8 @@ BASE="$(mktemp -d /tmp/wgquick-test.XXXXXX)"
 WRAP="$BASE/bin"
 mkdir -p "$WRAP"
 REAL_IP="$(command -v ip)"
+REAL_WG="$(command -v wg)"
+REAL_SYSCTL="$(command -v sysctl || true)"
 WG_QUICK_REAL="$(command -v wg-quick)"
 
 # wg-quick only falls back to a userspace implementation when `ip link add type
@@ -45,6 +47,40 @@ fi
 exec "$REAL_IP" "\$@"
 EOF
 chmod +x "$WRAP/ip"
+
+if [ -n "$REAL_SYSCTL" ]; then
+cat >"$WRAP/sysctl" <<EOF
+#!/bin/bash
+# Non-privileged CI containers mount /proc/sys read-only. The loopback
+# tunnel test does not require src_valid_mark, so tolerate that write failing.
+"$REAL_SYSCTL" "\$@" 2>/dev/null || true
+EOF
+chmod +x "$WRAP/sysctl"
+fi
+
+cat >"$WRAP/wg" <<EOF
+#!/bin/bash
+"$REAL_WG" "\$@"
+rc=\$?
+if [ \$rc -ne 0 ]; then
+    diag="\$(id; grep -E '^(Uid|Gid|CapEff|Seccomp):' /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /run /run/wireguard /var/run /var/run/wireguard 2>&1; ls -la /run/wireguard 2>&1; python3 -c "
+import glob, socket
+for p in glob.glob('/run/wireguard/*.sock'):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1)
+        s.connect(p)
+        s.sendall(b'get=1\\n\\n')
+        print(p, 'python-ok', len(s.recv(4096)))
+    except Exception as e:
+        print(p, 'python-err', repr(e))
+" 2>&1)"
+    diag="\$(printf '%s' "\$diag" | tr '\n' ' ' | head -c 1200)"
+    echo "::error title=wg-quick::wg \$* failed rc=\$rc: \$diag" >&2
+fi
+exit \$rc
+EOF
+chmod +x "$WRAP/wg"
 
 NS_C="wgq_c_$$"
 NS_S="wgq_s_$$"

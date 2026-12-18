@@ -28,9 +28,14 @@ services:
       context: ..
       dockerfile: harness/Dockerfile
     image: wg-road-local
-    privileged: true
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
     devices:
       - "/dev/net/tun:/dev/net/tun"
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
     entrypoint: ["bash", "harness/scripts/test-wg-quick.sh"]
 
   netlink:
