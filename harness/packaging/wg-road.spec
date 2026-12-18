@@ -44,7 +44,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md SECURITY.md
+%doc README.md ARCHITECTURE.md
 %{_bindir}/wg-client-rust
 %{_bindir}/wg-server-rust
 %{_bindir}/wg-road

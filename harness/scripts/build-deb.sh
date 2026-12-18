@@ -31,9 +31,8 @@ install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-r
 install -m 0644 harness/packaging/wg-road.sysusers.conf \
     "$STAGE/usr/lib/sysusers.d/wg-road.conf"
 install -m 0644 LICENSE "$STAGE/usr/share/doc/wg-road/LICENSE"
-install -m 0644 README.md "$STAGE/usr/share/doc/wg-road/README.md" 2>/dev/null || true
-install -m 0644 CHANGELOG.md "$STAGE/usr/share/doc/wg-road/CHANGELOG.md" 2>/dev/null || true
-install -m 0644 SECURITY.md "$STAGE/usr/share/doc/wg-road/SECURITY.md" 2>/dev/null || true
+install -m 0644 README.md "$STAGE/usr/share/doc/wg-road/README.md"
+install -m 0644 ARCHITECTURE.md "$STAGE/usr/share/doc/wg-road/ARCHITECTURE.md"
 cat > "$STAGE/DEBIAN/control" <<CTRL
 Package: wg-road
 Version: $VERSION
