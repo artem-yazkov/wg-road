@@ -22,8 +22,9 @@ integration, transparent gateway/NAT/DNS management and observability.
   keepalive, IPv4/IPv6 AllowedIPs LPM routing and source validation.
 - Sharded multithreaded Linux runtime: TUN multiqueue + `TUNSETOFFLOAD`,
   UDP `SO_REUSEPORT` with GSO/GRO, `recvmmsg`/`sendmmsg`, pooled zero-copy
-  buffers, flow-sharded TUN queues, batched parallel TX/RX crypto and
-  session-pinned sequential replay/order.
+  buffers, flow-sharded TUN queues, batched parallel TX/RX crypto,
+  session-pinned sequential replay/order, RFC 6040 ECN copying and handshake
+  DSCP AF41 marking.
 - Transparent gateway: IPv4/IPv6 redirect, nftables NAT, DNS via
   systemd-resolved or `/etc/resolv.conf`, transactional rollback and stale
   state reconciliation after `SIGKILL`/crash, safe stacked-instance cleanup.
@@ -46,11 +47,11 @@ direct tunnel without gateway/NAT; results depend on CPU/kernel/host load):
 
 | Implementation | Description | 1 stream | 6 streams |
 |---|---|---:|---:|
-| [**`wg-road`**](https://github.com/wg-road/wg-road) | This project: Rust protocol core with flow-sharded TUN/UDP runtime, parallel TX/RX crypto, gateway/NAT/DNS, UAPI and observability | **6.24 Gbps** | **8.21 Gbps** |
+| **`wg-road`** | This project: Rust protocol core with flow-sharded TUN/UDP runtime, parallel TX/RX crypto, gateway/NAT/DNS, UAPI and observability | **6.24 Gbps** | **8.21 Gbps** |
 | [`wireguard-go`](https://github.com/WireGuard/wireguard-go) | Official WireGuard userspace implementation in Go with TUN and UAPI (v0.0.20250522) | 6.59 Gbps | 6.25 Gbps |
 | [`gotatun`](https://github.com/mullvad/gotatun) | Mullvad's Rust fork of BoringTun with library and CLI (0.11.0) | 1.89 Gbps | 1.84 Gbps |
 | [`neptun`](https://github.com/NordSecurity/neptun) | NordSecurity Rust implementation based on BoringTun, library and `neptun-cli` (0.6.0) | 1.58 Gbps | 1.78 Gbps |
-| [Linux kernel WireGuard](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard) | Upstream in-kernel WireGuard implementation; host module 7.3.7-arch1-1 in the same container pair | 1.98 Gbps | 1.95 Gbps |
+| [`Linux kernel WireGuard`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard) | Upstream in-kernel WireGuard implementation; host module 7.3.7-arch1-1 in the same container pair | 1.98 Gbps | 1.95 Gbps |
 
 The kernel-module result reflects this container/single-peer setup and did not
 scale with iperf streams here; measure on bare metal or a tuned multi-queue
@@ -144,7 +145,7 @@ crashes. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for details.
 ```mermaid
 flowchart TB
     subgraph CoreTests["Deterministic core and unit layer"]
-        Unit["wg-road unit tests<br/>protocol · crypto · config · TCP<br/>runtime helpers · UAPI (163 lib tests)"]
+        Unit["wg-road unit tests<br/>protocol · crypto · config · TCP<br/>runtime helpers · UAPI (172 lib tests)"]
         Integ["Integration suites<br/>engine_tests · edge_cases<br/>properties · stress · allocation_path"]
         CliTests["CLI / C surface<br/>Rust/C argument parity · C API smoke<br/>REST server unit tests"]
         Unit --> Integ
@@ -465,7 +466,7 @@ Runs in order: CMake build; `cargo fmt --check`; `cargo clippy
 --workspace --all-targets -D warnings`; `cargo doc`; Rust/C CLI parity
 (`test-cli.sh`); C ASan/UBSan CLI checks (`test-c-sanitizers.sh`); Rust
 ASan/TSan when nightly is installed (`test-rust-sanitizers.sh`); `wg-road` lib
-tests (163 tests: protocol, crypto, config, TCP analytics, runtime helpers,
+tests (172 tests: protocol, crypto, config, TCP analytics, runtime helpers,
 UAPI); integration/edge-case/property/allocation tests (`engine_tests`,
 `edge_cases`, `properties`, `allocation_path`); `wg-road-cli` tests; `test-c-api`
 C ABI smoke test.
@@ -671,7 +672,7 @@ runs are intentionally not part of hosted CI.
 - Logs go to stderr (`WG_LOG_LEVEL`, `WG_LOG_JSON=1`); let journald/logrotate
   manage files. `--stats` prints JSON counters on exit.
 - Out of scope: non-Linux platforms, kernel module, kernel WireGuard netlink
-  device API, RFC 6040 outer DSCP/ECN marking, multi-hour soak/100k-load
-  verification and full fuzz campaigns in the default hosted CI.
+  device API, multi-hour soak/100k-load verification and full fuzz campaigns
+  in the default hosted CI.
 - License: BSD-3-Clause (`LICENSE`). Vendored
   `cli-c/third_party/microhttpd/microhttpd.h` remains LGPL-2.1-or-later.

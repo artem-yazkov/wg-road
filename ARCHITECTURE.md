@@ -157,8 +157,9 @@ Design principles:
 Parsing never trusts lengths and fails closed on malformed/truncated input.
 `handshake.rs` implements the Noise_IKpsk2 transcript, MAC1/MAC2 validation,
 cookie generation/verification and responder/initiator message construction.
-MAC1 is checked before expensive DH; MAC2/cookies gate responder handshakes
-when under-load is active.
+MAC1 is checked before expensive DH; MAC2/cookies gate handshake messages in
+both directions when under-load is active, and responder responses carry MAC2
+when a valid peer cookie is available.
 
 ### Handshake gate and engine
 
@@ -418,10 +419,11 @@ flowchart TB
 - RX lanes look up the mutable `RxSnapshot` and submit disjoint GSO segment
   slices to the RX crypto pool for batched parallel in-place AEAD decryption
   (header 16 bytes kept as prefix; padding stripped by length). The lane then
-  performs sequential replay checks, source validation against AllowedIPs and
-  ordered dispatch to the TUN writer pool. Missing/`Next`/unconfirmed/expired
-  sessions fall back by copying the transport segment to the owning shard as
-  `ShardTask::UdpBatch`.
+  performs sequential replay checks, copies outer ECN into the inner IP header
+  per RFC 6040 (recomputing the IPv4 header checksum), validates source against
+  AllowedIPs and dispatches in order to the TUN writer pool. Missing/`Next`/
+  unconfirmed/expired sessions fall back by copying the transport segment to
+  the owning shard as `ShardTask::UdpBatch`.
 - Accepted packets report batched `RxOffloaded` metadata to shards (traffic,
   endpoints, timers, rekey scheduling).
 - TUN writers hash inner flows to queues, parse TCP headers for GRO and
@@ -533,7 +535,8 @@ sequenceDiagram
 `get=1` returns private key (hex), actual listen port, fwmark and per-peer
 fields (PSK, endpoint, allowed IPs, keepalive, handshake time, rx/tx bytes).
 Requests are bounded to 128 MiB / 4M lines with a 30 s connection deadline;
-unknown keys, `update_only=true`, `protocol_version` != 1 are rejected. The
+unknown device keys and `protocol_version` != 1 are rejected; per-peer
+`update_only=true` updates existing peers and skips missing peers. The
 socket is mode `0600`; newly created parent directory mode `0700`.
 
 ### Peer persistence
