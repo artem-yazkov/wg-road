@@ -47,11 +47,11 @@ direct tunnel without gateway/NAT; results depend on CPU/kernel/host load):
 
 | Implementation | Description | 1 stream | 6 streams |
 |---|---|---:|---:|
-| **`wg-road`** | This project: Rust protocol core with flow-sharded TUN/UDP runtime, parallel TX/RX crypto, gateway/NAT/DNS, UAPI and observability | **6.24 Gbps** | **8.21 Gbps** |
-| [`wireguard-go`](https://github.com/WireGuard/wireguard-go) | Official WireGuard userspace implementation in Go with TUN and UAPI (v0.0.20250522) | 6.59 Gbps | 6.25 Gbps |
-| [`gotatun`](https://github.com/mullvad/gotatun) | Mullvad's Rust fork of BoringTun with library and CLI (0.11.0) | 1.89 Gbps | 1.84 Gbps |
-| [`neptun`](https://github.com/NordSecurity/neptun) | NordSecurity Rust implementation based on BoringTun, library and `neptun-cli` (0.6.0) | 1.58 Gbps | 1.78 Gbps |
-| [`Linux kernel WireGuard`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard) | Upstream in-kernel WireGuard implementation; host module 7.3.7-arch1-1 in the same container pair | 1.98 Gbps | 1.95 Gbps |
+| **`wg-road`** | This project: Rust protocol core with flow-sharded TUN/UDP runtime, parallel TX/RX crypto, gateway/NAT/DNS, UAPI and observability | **6.67 Gbps** | **8.15 Gbps** |
+| [`wireguard-go`](https://github.com/WireGuard/wireguard-go) | Official WireGuard userspace implementation in Go with TUN and UAPI (v0.0.20250522) | 6.78 Gbps | 6.65 Gbps |
+| [`gotatun`](https://github.com/mullvad/gotatun) | Mullvad's Rust fork of BoringTun with library and CLI (0.11.0) | 1.91 Gbps | 1.87 Gbps |
+| [`neptun`](https://github.com/NordSecurity/neptun) | NordSecurity Rust implementation based on BoringTun, library and `neptun-cli` (0.6.0) | 1.77 Gbps | 1.93 Gbps |
+| [`Linux kernel WireGuard`](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard) | Upstream in-kernel WireGuard implementation; host module 7.3.7-arch1-1 in the same container pair | 2.04 Gbps | 2.05 Gbps |
 
 The kernel-module result reflects this container/single-peer setup and did not
 scale with iperf streams here; measure on bare metal or a tuned multi-queue
