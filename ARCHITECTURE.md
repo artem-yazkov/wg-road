@@ -573,7 +573,7 @@ timeouts, interface name validation before nft interpolation).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Inspect: startup NetworkGuard::apply
+    [*] --> Inspect: startup NetworkGuard.apply
     Inspect --> Reconcile: stale state file exists
     Inspect --> Apply: no stale state
     Reconcile --> Apply: cleanup complete: nft, forwarding, routes, DNS, endpoint routes
