@@ -3,6 +3,7 @@ FROM rust:1.86.0-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \
         iproute2 \
         iputils-ping \
+        strace \
         nftables \
         curl \
         tini \

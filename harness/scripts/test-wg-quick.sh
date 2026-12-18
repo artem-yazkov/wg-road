@@ -58,11 +58,19 @@ EOF
 chmod +x "$WRAP/sysctl"
 fi
 
+cp "$REAL_WG" "$WRAP/wg.copy"
+chmod +x "$WRAP/wg.copy"
 cat >"$WRAP/wg" <<EOF
 #!/bin/bash
-"$REAL_WG" "\$@"
+"$WRAP/wg.copy" "\$@"
 rc=\$?
 if [ \$rc -ne 0 ]; then
+    chmod 0755 /run/wireguard 2>/dev/null || true
+    chmod 0666 /run/wireguard/*.sock 2>/dev/null || true
+    trace=""
+    if command -v strace >/dev/null 2>&1; then
+        trace="\$(strace -f -e trace=connect,socket,stat,newfstatat,openat -s 200 -o /tmp/wg.trace "$WRAP/wg.copy" "\$@" >/dev/null 2>&1 || true; tail -n 20 /tmp/wg.trace 2>/dev/null | tr '\n' ' ' | head -c 1800)"
+    fi
     diag="\$(id; grep -E '^(Uid|Gid|CapEff|Seccomp):' /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /run /run/wireguard /var/run /var/run/wireguard 2>&1; ls -la /run/wireguard 2>&1; python3 -c "
 import glob, socket
 for p in glob.glob('/run/wireguard/*.sock'):
@@ -76,11 +84,12 @@ for p in glob.glob('/run/wireguard/*.sock'):
         print(p, 'python-err', repr(e))
 " 2>&1)"
     diag="\$(printf '%s' "\$diag" | tr '\n' ' ' | head -c 1200)"
-    echo "::error title=wg-quick::wg \$* failed rc=\$rc: \$diag" >&2
+    echo "::error title=wg-quick::wg \$* failed rc=\$rc: \$diag trace: \$trace" >&2
 fi
 exit \$rc
 EOF
 chmod +x "$WRAP/wg"
+export PATH="$WRAP:$PATH"
 
 NS_C="wgq_c_$$"
 NS_S="wgq_s_$$"
