@@ -37,16 +37,16 @@ if(CARGO_EXECUTABLE)
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${WG_ROAD_BUILD_DIR}"
     COMMAND "${CARGO_EXECUTABLE}" build --release --locked
             --target-dir "${WG_ROAD_CARGO_TARGET_DIR}"
-            -p core-rs -p cli-rs -p test-conformance
+            -p wg-road -p wg-road-cli -p test-conformance
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${WG_ROAD_CARGO_RELEASE_DIR}/libcore_rs.so"
-            "${WG_ROAD_BUILD_DIR}/libcore_rs.so"
+            "${WG_ROAD_CARGO_RELEASE_DIR}/libwg_road.so"
+            "${WG_ROAD_BUILD_DIR}/wg-road.so"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${WG_ROAD_CARGO_RELEASE_DIR}/wg-client-rust"
-            "${WG_ROAD_BUILD_DIR}/wg-client-rust"
+            "${WG_ROAD_CARGO_RELEASE_DIR}/wg-road-cli"
+            "${WG_ROAD_BUILD_DIR}/wg-road-cli"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${WG_ROAD_CARGO_RELEASE_DIR}/wg-server-rust"
-            "${WG_ROAD_BUILD_DIR}/wg-server-rust"
+            "${WG_ROAD_CARGO_RELEASE_DIR}/wg-road-srv"
+            "${WG_ROAD_BUILD_DIR}/wg-road-srv"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${WG_ROAD_CARGO_RELEASE_DIR}/wg-road"
             "${WG_ROAD_BUILD_DIR}/wg-road"
@@ -55,19 +55,19 @@ if(CARGO_EXECUTABLE)
             "${WG_ROAD_BUILD_DIR}/test-conformance"
     WORKING_DIRECTORY "${WG_ROAD_ROOT}"
     BYPRODUCTS
-        "${WG_ROAD_BUILD_DIR}/libcore_rs.so"
-        "${WG_ROAD_BUILD_DIR}/wg-client-rust"
-        "${WG_ROAD_BUILD_DIR}/wg-server-rust"
+        "${WG_ROAD_BUILD_DIR}/wg-road.so"
+        "${WG_ROAD_BUILD_DIR}/wg-road-cli"
+        "${WG_ROAD_BUILD_DIR}/wg-road-srv"
         "${WG_ROAD_BUILD_DIR}/wg-road"
         "${WG_ROAD_BUILD_DIR}/test-conformance"
-    COMMENT "Building Rust workspace (core-rs, cli-rs, test-conformance) into ${WG_ROAD_BUILD_DIR}"
+    COMMENT "Building Rust workspace (wg-road, wg-road-cli, test-conformance) into ${WG_ROAD_BUILD_DIR}"
     VERBATIM
   )
   set(WG_ROAD_BUILD_DEP wg_road)
 else()
-  message(STATUS "Cargo not found; Rust targets are skipped (C targets can link ${WG_ROAD_BUILD_DIR}/libcore_rs.so if present)")
+  message(STATUS "Cargo not found; Rust targets are skipped (C targets can link ${WG_ROAD_BUILD_DIR}/wg-road.so if present)")
   add_custom_target(wg_road
-    COMMAND "${CMAKE_COMMAND}" -E echo "cargo not found; cannot build core-rs, cli-rs and test-conformance"
+    COMMAND "${CMAKE_COMMAND}" -E echo "cargo not found; cannot build wg-road, wg-road-cli and test-conformance"
     COMMAND "${CMAKE_COMMAND}" -E false
     COMMENT "Rust build unavailable"
     VERBATIM
@@ -75,11 +75,9 @@ else()
   set(WG_ROAD_BUILD_DEP "")
 endif()
 
-# C CLIs link the Cargo-built shared library.
-add_library(core_rs SHARED IMPORTED GLOBAL)
-set_target_properties(core_rs PROPERTIES
-    IMPORTED_LOCATION "${WG_ROAD_BUILD_DIR}/libcore_rs.so"
-    INTERFACE_INCLUDE_DIRECTORIES "${WG_ROAD_ROOT}/core-rs/include")
+# C CLIs link the Cargo-built shared library `wg-road.so` directly (no SONAME
+# is embedded by rustc, so use the exact filename via -l: to record a relative
+# DT_NEEDED entry resolved through RUNPATH).
 
 # libmicrohttpd is used by the C REST server/client code. Use the vendored
 # public header so IDE/clangd can always resolve <microhttpd.h> (remote build
@@ -100,8 +98,9 @@ function(add_wg_road_c_executable name output_name)
       "${WG_ROAD_ROOT}/cli-c/src"
       "${WG_ROAD_ROOT}/core-rs/include"
   )
+  target_link_directories(${name} PRIVATE "${WG_ROAD_BUILD_DIR}")
   target_link_libraries(${name} PRIVATE
-      core_rs
+      "-l:wg-road.so"
       Threads::Threads
       ${CMAKE_DL_LIBS}
       m
@@ -128,12 +127,12 @@ function(add_wg_road_c_executable name output_name)
   endif()
 endfunction()
 
-add_wg_road_c_executable(wg_client_c wg-client-c
+add_wg_road_c_executable(wg_road_c_cli wg-road-c-cli
     "${WG_ROAD_ROOT}/cli-c/src/client.c"
     "${WG_ROAD_ROOT}/cli-c/src/common.c"
     "${WG_ROAD_ROOT}/cli-c/src/common.h"
 )
-add_wg_road_c_executable(wg_server_c wg-server-c
+add_wg_road_c_executable(wg_road_c_srv wg-road-c-srv
     "${WG_ROAD_ROOT}/cli-c/src/server.c"
     "${WG_ROAD_ROOT}/cli-c/src/common.c"
     "${WG_ROAD_ROOT}/cli-c/src/common.h"
@@ -154,6 +153,6 @@ set_target_properties(wg_loadgen_c PROPERTIES
     C_EXTENSIONS ON
 )
 
-target_sources(wg_client_c PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg.h")
-target_sources(wg_server_c PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg.h")
-target_sources(wg_c_api_test PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg.h")
+target_sources(wg_road_c_cli PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg_road.h")
+target_sources(wg_road_c_srv PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg_road.h")
+target_sources(wg_c_api_test PRIVATE "${WG_ROAD_ROOT}/core-rs/include/wg_road.h")

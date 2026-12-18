@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-BIN="${WG_CLIENT_BIN:-$PWD/build/wg-client-rust}"
+BIN="${WG_CLIENT_BIN:-$PWD/build/wg-road-cli}"
 if [ ! -x "$BIN" ]; then
     echo "missing client binary: $BIN (run cmake build first)" >&2
     exit 2

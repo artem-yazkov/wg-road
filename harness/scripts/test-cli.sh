@@ -4,11 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 bins=(
-    build/wg-client-rust
-    build/wg-server-rust
+    build/wg-road-cli
+    build/wg-road-srv
     build/wg-road
-    build/wg-client-c
-    build/wg-server-c
+    build/wg-road-c-cli
+    build/wg-road-c-srv
 )
 
 for bin in "${bins[@]}"; do
@@ -37,6 +37,19 @@ run_ok_help() {
         return 1
     fi
 }
+
+# Rust and C client/server executables must expose the same CLI interface.
+for role in cli srv; do
+    rust_bin="build/wg-road-$role"
+    c_bin="build/wg-road-c-$role"
+    rust_help="$("$rust_bin" --help 2>&1 | sed '1s/^usage: [^ ]*/usage: PROG/')"
+    c_help="$("$c_bin" --help 2>&1 | sed '1s/^usage: [^ ]*/usage: PROG/')"
+    if [ "$rust_help" != "$c_help" ]; then
+        echo "[FAIL] $role help differs between Rust and C:" >&2
+        diff -u <(printf '%s\n' "$rust_help") <(printf '%s\n' "$c_help") >&2 || true
+        exit 1
+    fi
+done
 
 for bin in "${bins[@]}"; do
     if [ "$bin" = "build/wg-road" ]; then
@@ -146,7 +159,7 @@ for bin in "${bins[@]}"; do
 done
 
 # --network-backend is an operational option and may accompany --config.
-for bin in build/wg-client-rust build/wg-server-rust build/wg-client-c build/wg-server-c; do
+for bin in build/wg-road-cli build/wg-road-srv build/wg-road-c-cli build/wg-road-c-srv; do
     if "$bin" --config "$conf" --network-backend invalid >/dev/null 2>&1; then
         echo "[FAIL] $bin accepted invalid --network-backend" >&2
         exit 1

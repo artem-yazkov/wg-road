@@ -15,6 +15,16 @@ docker_compose_cleanup() {
   "${COMPOSE[@]}" down --remove-orphans >/dev/null 2>&1 || true
 }
 
+service_for() {
+  case "$1:$2" in
+    c:client) echo "wg-road-c-cli" ;;
+    rust:client) echo "wg-road-cli" ;;
+    c:server) echo "wg-road-c-srv" ;;
+    rust:server) echo "wg-road-srv" ;;
+    *) echo "unknown $1/$2" >&2; exit 2 ;;
+  esac
+}
+
 check_rest_basics() {
   local svc="$1"
   local health code post
@@ -85,11 +95,13 @@ echo "== building gateway image =="
 "${COMPOSE[@]}" build >/dev/null
 
 for client in c rust; do
+  client_svc="$(service_for "$client" client)"
   for server in c rust; do
+    server_svc="$(service_for "$server" server)"
     combo="client=$client server=$server"
     echo "== testing $combo =="
     docker_compose_cleanup
-    if ! "${COMPOSE[@]}" up -d "wg-server-$server" "wg-client-$client"; then
+    if ! "${COMPOSE[@]}" up -d "$server_svc" "$client_svc"; then
       echo "[FAIL] $combo: compose up failed"
       FAILED=$((FAILED + 1))
       continue
@@ -100,7 +112,7 @@ for client in c rust; do
     # Wait for server TUN + NAT table.
     server_ready=0
     for _ in $(seq 1 100); do
-      if "${COMPOSE[@]}" exec -T "wg-server-$server" sh -c \
+      if "${COMPOSE[@]}" exec -T "$server_svc" sh -c \
           'test -e /sys/class/net/wg0 && { nft list table ip wg_rs_nat_wg0 >/dev/null 2>&1 || nft list table ip wg_rs_nat >/dev/null 2>&1; }' \
           >/dev/null 2>&1; then
         server_ready=1
@@ -116,7 +128,7 @@ for client in c rust; do
     # Wait for client tunnel and redirect route.
     client_ready=0
     for _ in $(seq 1 100); do
-      if "${COMPOSE[@]}" exec -T "wg-client-$client" test -e /run/wg-client-ready >/dev/null 2>&1; then
+      if "${COMPOSE[@]}" exec -T "$client_svc" test -e /run/wg-client-ready >/dev/null 2>&1; then
         client_ready=1
         break
       fi
@@ -129,19 +141,19 @@ for client in c rust; do
 
     if [ "$ok" = 1 ]; then
       # 1. Server NAT rule must exist.
-      if ! "${COMPOSE[@]}" exec -T "wg-server-$server" sh -c \
+      if ! "${COMPOSE[@]}" exec -T "$server_svc" sh -c \
           '(nft list table ip wg_rs_nat_wg0 2>/dev/null || nft list table ip wg_rs_nat) | grep -q masquerade'; then
         echo "[FAIL] $combo: server NAT rule missing"
         ok=0
       fi
 
       # 2. Client default routes must point to wg0 (IPv4, and IPv6 with --address6).
-      if ! "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+      if ! "${COMPOSE[@]}" exec -T "$client_svc" sh -c \
           'ip -4 route show default | grep -q "dev wg0"'; then
         echo "[FAIL] $combo: client IPv4 default route does not use wg0"
         ok=0
       fi
-      if ! "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+      if ! "${COMPOSE[@]}" exec -T "$client_svc" sh -c \
           'ip -6 route show default | grep -q "dev wg0"'; then
         echo "[FAIL] $combo: client IPv6 default route does not use wg0"
         ok=0
@@ -149,7 +161,7 @@ for client in c rust; do
 
       # 2b. UAPI dynamic peer add/remove via standard wg tool.
       if [ "$server" != "kernel" ]; then
-        srv="wg-server-$server"
+        srv="$server_svc"
         dummy_pub="$("${COMPOSE[@]}" exec -T "$srv" sh -c 'wg genkey | wg pubkey' 2>/dev/null | tr -d '\r\n')"
         if [ -z "$dummy_pub" ]; then
           echo "[FAIL] $combo: failed to generate dummy peer key"
@@ -177,7 +189,7 @@ for client in c rust; do
       # 3. Third-party app inside client container reaches external host target via
       #    tunnel three times sequentially (three distinct TCP connections).
       for n in 1 2 3; do
-        body="$("${COMPOSE[@]}" exec -T "wg-client-$client" \
+        body="$("${COMPOSE[@]}" exec -T "$client_svc" \
             curl -fsS --max-time 5 "$TARGET_URL" 2>/dev/null || true)"
         if [ "$body" != "wg-external-ok" ]; then
           echo "[FAIL] $combo: transparent external request #$n failed (body='$body')"
@@ -187,11 +199,11 @@ for client in c rust; do
       done
 
       # REST health / 404 / 405 behavior on both sides.
-      if ! check_rest_basics "wg-client-$client"; then
+      if ! check_rest_basics "$client_svc"; then
         echo "[FAIL] $combo: client REST endpoint checks failed"
         ok=0
       fi
-      if ! check_rest_basics "wg-server-$server"; then
+      if ! check_rest_basics "$server_svc"; then
         echo "[FAIL] $combo: server REST endpoint checks failed"
         ok=0
       fi
@@ -200,7 +212,7 @@ for client in c rust; do
       client_json=""
       client_analytics_ok=0
       for _ in $(seq 1 50); do
-        client_json="$("${COMPOSE[@]}" exec -T "wg-client-$client" \
+        client_json="$("${COMPOSE[@]}" exec -T "$client_svc" \
             curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
         if python3 - "$client_json" <<'PY' 2>/dev/null
 import json, sys
@@ -224,7 +236,7 @@ PY
       server_json=""
       server_analytics_ok=0
       for _ in $(seq 1 50); do
-        server_json="$("${COMPOSE[@]}" exec -T "wg-server-$server" \
+        server_json="$("${COMPOSE[@]}" exec -T "$server_svc" \
             curl -fsS -H "Authorization: Bearer $REST_TOKEN" --max-time 2 http://127.0.0.1:9090/analytics 2>/dev/null || true)"
         if python3 - "$server_json" <<'PY' 2>/dev/null
 import json, sys
@@ -248,11 +260,11 @@ PY
       fi
 
       # 5. Stop the client process (container stays alive) and wait for cleanup.
-      "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+      "${COMPOSE[@]}" exec -T "$client_svc" sh -c \
         'pid="$(cat /run/wg-client.pid)"; kill -TERM "$pid" 2>/dev/null || true' >/dev/null 2>&1 || true
       cleaned=0
       for _ in $(seq 1 100); do
-        if "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+        if "${COMPOSE[@]}" exec -T "$client_svc" sh -c \
             '! ip link show dev wg0 >/dev/null 2>&1 && ! ip -4 route show default | grep -q "dev wg0" && ! ip -4 route show | grep -q "dev wg0"' \
             >/dev/null 2>&1; then
           cleaned=1
@@ -267,13 +279,13 @@ PY
 
       if [ "$cleaned" = 1 ]; then
         # 5. Routes and rules must be restored to the pre-client baseline.
-        if ! "${COMPOSE[@]}" exec -T "wg-client-$client" sh -c \
+        if ! "${COMPOSE[@]}" exec -T "$client_svc" sh -c \
             'ip -4 route show | diff -u /run/wg-client-baseline-routes - && ip -4 rule show | diff -u /run/wg-client-baseline-rules - && ip -6 route show | diff -u /run/wg-client-baseline-routes6 -'; then
           echo "[FAIL] $combo: client routes/rules differ from baseline after cleanup"
           ok=0
         fi
         # 6. Without the tunnel, the external target must be unreachable again.
-        if "${COMPOSE[@]}" exec -T "wg-client-$client" \
+        if "${COMPOSE[@]}" exec -T "$client_svc" \
             curl -fsS --max-time 2 "$TARGET_URL" >/dev/null 2>&1; then
           echo "[FAIL] $combo: external target still reachable after client cleanup"
           ok=0
@@ -287,9 +299,9 @@ PY
     else
       FAILED=$((FAILED + 1))
       echo "--- server logs ($combo) ---"
-      "${COMPOSE[@]}" logs --no-color "wg-server-$server" 2>&1 | tail -30 || true
+      "${COMPOSE[@]}" logs --no-color "$server_svc" 2>&1 | tail -30 || true
       echo "--- client logs ($combo) ---"
-      "${COMPOSE[@]}" logs --no-color "wg-client-$client" 2>&1 | tail -30 || true
+      "${COMPOSE[@]}" logs --no-color "$client_svc" 2>&1 | tail -30 || true
     fi
     docker_compose_cleanup
   done

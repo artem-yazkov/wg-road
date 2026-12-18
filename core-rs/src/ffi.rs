@@ -1,4 +1,4 @@
-//! C ABI wrapper exported from libcore_rs.so (see include/wg.h).
+//! C ABI wrapper exported from wg-road.so (see include/wg_road.h).
 
 use crate::config::parse_config_file;
 use crate::constants::MAX_WORKERS;
@@ -57,7 +57,7 @@ unsafe fn cstr_optional(p: *const c_char, name: &str) -> Result<Option<String>, 
 }
 
 #[repr(C)]
-/// C ABI single-peer tunnel configuration (see `wg.h`).
+/// C ABI single-peer tunnel configuration (see `wg_road.h`).
 pub struct WgConfig {
     /// Local Curve25519 private key (zeroized on drop).
     pub private_key: *const c_char,
@@ -99,7 +99,7 @@ pub struct WgConfig {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-/// C ABI runtime statistics (see `wg.h`).
+/// C ABI runtime statistics (see `wg_road.h`).
 pub struct WgStats {
     /// Transmitted packets.
     pub tx_packets: u64,
@@ -159,7 +159,7 @@ pub extern "C" fn wg_abi_version() -> u32 {
 /// Return a static library version string.
 pub extern "C" fn wg_version() -> *const c_char {
     // Static NUL-terminated version string derived from Cargo metadata.
-    const VERSION: &[u8] = concat!("core-rs ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+    const VERSION: &[u8] = concat!("wg-road ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
     VERSION.as_ptr() as *const c_char
 }
 

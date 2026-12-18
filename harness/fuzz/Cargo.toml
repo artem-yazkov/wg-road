@@ -1,5 +1,5 @@
 [package]
-name = "core-rs-fuzz"
+name = "wg-road-fuzz"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-core-rs = { path = "../../core-rs" }
-cli-rs = { path = "../../cli-rs" }
+wg-road = { path = "../../core-rs" }
+wg-road-cli = { path = "../../cli-rs" }
 
 [[bin]]
 name = "parse_datagram"

@@ -1,7 +1,7 @@
-use core_rs::crypto::{public_key, random_key};
-use core_rs::engine::{ip_destination, ip_source, Action, Engine, EngineError, PeerConfig};
-use core_rs::ipnet::AllowedIp;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use wg_road::crypto::{public_key, random_key};
+use wg_road::engine::{ip_destination, ip_source, Action, Engine, EngineError, PeerConfig};
+use wg_road::ipnet::AllowedIp;
 
 fn ipv4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = 20 + payload.len();

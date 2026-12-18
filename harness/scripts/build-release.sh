@@ -13,8 +13,8 @@ mkdir -p dist
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build build --parallel >/dev/null
 bash harness/scripts/build-static.sh
-cp build/static/wg-client-rust dist/wg-client-rust-linux-musl
-cp build/static/wg-server-rust dist/wg-server-rust-linux-musl
+cp build/static/wg-road-cli dist/wg-road-cli-linux-musl
+cp build/static/wg-road-srv dist/wg-road-srv-linux-musl
 cp build/static/wg-road dist/wg-road-linux-musl
 bash harness/scripts/build-deb.sh
 if command -v rpmbuild >/dev/null 2>&1; then

@@ -1,5 +1,5 @@
 #include "common.h"
-#include "wg.h"
+#include "wg_road.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -60,17 +60,17 @@ void cli_opts_free(cli_opts *o) {
     *o = (cli_opts){0};
 }
 
-void cli_print_usage(const char *prog, int is_client) {
+void cli_print_usage(const char *prog, int is_client, FILE *out) {
     if (is_client) {
-        fprintf(stderr,
+        fprintf(out,
                 "usage: %s --private-key BASE64 --peer-public-key BASE64 --endpoint IP:PORT [options]\n",
                 prog);
     } else {
-        fprintf(stderr,
+        fprintf(out,
                 "usage: %s --private-key BASE64 --peer-public-key BASE64 [--listen IP:PORT] [options]\n",
                 prog);
     }
-    fprintf(stderr,
+    fprintf(out,
             "options:\n"
             "  --preshared-key BASE64\n"
             "  --listen IP:PORT\n"

@@ -10,7 +10,7 @@ Group=wg-road
 EnvironmentFile=-/etc/wg-road/%i.env
 Environment=WG_RUNTIME_DIR=/run/wg-road
 LoadCredential=%i.conf:/etc/wg-road/%i.conf
-ExecStart=/usr/bin/wg-client-rust --config %d/%i.conf
+ExecStart=/usr/bin/wg-road-cli --config %d/%i.conf
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=10s

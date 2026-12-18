@@ -45,7 +45,7 @@ docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'ip -4 route show default | head -
 # not run and /run/wg-rs-netns-<inode>/wg-rs-net-state-<tun> remains.
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/client.pid
-    exec /app/wg-road/build/wg-client-rust \
+    exec /app/wg-road/build/wg-road-cli \
         --private-key "'"$PRIV"'" \
         --peer-public-key "'"$PEER"'" \
         --endpoint 192.0.2.1:51820 \
@@ -84,7 +84,7 @@ fi
 # restore the original default route.
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/reconcile.pid
-    exec /app/wg-road/build/wg-server-rust \
+    exec /app/wg-road/build/wg-road-srv \
         --private-key "'"$PRIV"'" \
         --peer-public-key "'"$PEER"'" \
         --listen 127.0.0.1:0 \
@@ -137,7 +137,7 @@ fi
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" cp /etc/resolv.conf /tmp/orig_resolv
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/dns.pid
-    exec /app/wg-road/build/wg-server-rust \
+    exec /app/wg-road/build/wg-road-srv \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --listen 127.0.0.1:0 --tun wgdns0 --address 10.99.3.1/24 \
         --allowed-ips 10.99.3.2/32 --dns 1.1.1.1
@@ -167,7 +167,7 @@ if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" test -e $RUNDIR/wg-rs-net-state-wgd
 fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/dns-reconcile.pid
-    exec /app/wg-road/build/wg-server-rust \
+    exec /app/wg-road/build/wg-road-srv \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --listen 127.0.0.1:0 --tun wgdns0 --address 10.99.3.1/24 \
         --allowed-ips 10.99.3.2/32
@@ -198,7 +198,7 @@ if [ "$FORWARD_WRITABLE" = 1 ]; then
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'echo 0 > /proc/sys/net/ipv4/ip_forward'
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/gw.pid
-    exec /app/wg-road/build/wg-server-rust \
+    exec /app/wg-road/build/wg-road-srv \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --listen 127.0.0.1:0 --tun wgcrash2 --address 10.99.4.1/24 \
         --allowed-ips 10.99.4.2/32 --gateway
@@ -224,7 +224,7 @@ if ! wait_proc_gone /tmp/gw.pid; then
 fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/gw-reconcile.pid
-    exec /app/wg-road/build/wg-server-rust \
+    exec /app/wg-road/build/wg-road-srv \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --listen 127.0.0.1:0 --tun wgcrash2 --address 10.99.4.1/24 \
         --allowed-ips 10.99.4.2/32
@@ -256,7 +256,7 @@ fi
 # the original host default (A's tunnel device is already gone).
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/multiA.pid
-    exec /app/wg-road/build/wg-client-rust \
+    exec /app/wg-road/build/wg-road-cli \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
         --tun wgmultiA --address 10.99.5.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
@@ -271,7 +271,7 @@ done
 if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::multi-instance A did not start" >&2; exit 1; fi
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/multiB.pid
-    exec /app/wg-road/build/wg-client-rust \
+    exec /app/wg-road/build/wg-road-cli \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
         --tun wgmultiB --address 10.99.6.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
@@ -319,7 +319,7 @@ start_redirect_client() {
     endpoint="$3"
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
         echo \$\$ > $pidfile
-        exec /app/wg-road/build/wg-client-rust \
+        exec /app/wg-road/build/wg-road-cli \
             --private-key '$PRIV' --peer-public-key '$PEER' \
             --endpoint $endpoint --listen 127.0.0.1:0 \
             --tun $tun --address 10.99.7.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
@@ -374,7 +374,7 @@ start_dns_server() {
     dns="$3"
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
         echo \$\$ > $pidfile
-        exec /app/wg-road/build/wg-server-rust \
+        exec /app/wg-road/build/wg-road-srv \
             --private-key '$PRIV' --peer-public-key '$PEER' \
             --listen 127.0.0.1:0 --tun $tun --address 10.99.8.1/24 \
             --allowed-ips 10.99.8.2/32 --dns $dns
@@ -448,7 +448,7 @@ start_gateway_server() {
     addr="$3"
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
         echo \$\$ > $pidfile
-        exec /app/wg-road/build/wg-server-rust \
+        exec /app/wg-road/build/wg-road-srv \
             --private-key '$PRIV' --peer-public-key '$PEER' \
             --listen 127.0.0.1:0 --tun $tun --address $addr \
             --allowed-ips 10.99.9.2/32 --gateway
@@ -511,7 +511,7 @@ fi
 # primary goes away.
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/sameA.pid
-    exec /app/wg-road/build/wg-client-rust \
+    exec /app/wg-road/build/wg-road-cli \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
         --tun wgsame0 --address 10.99.11.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
@@ -527,7 +527,7 @@ if [ "$ok" != 1 ]; then echo "::error title=crash-reconcile::same-TUN primary di
 primary_pid="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" cat /tmp/sameA.pid)"
 docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c '
     echo $$ > /tmp/sameB.pid
-    exec /app/wg-road/build/wg-client-rust \
+    exec /app/wg-road/build/wg-road-cli \
         --private-key "'"$PRIV"'" --peer-public-key "'"$PEER"'" \
         --endpoint 192.0.2.1:51820 --listen 127.0.0.1:0 \
         --tun wgsame0 --address 10.99.11.1/24 --allowed-ips 0.0.0.0/0 --redirect-gateway
@@ -640,7 +640,7 @@ start_persist_server() {
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
         echo \$\$ > /tmp/persist-$tag.pid
         export WG_STATE_DIR=$PERSIST_DIR
-        exec /app/wg-road/build/wg-server-rust \
+        exec /app/wg-road/build/wg-road-srv \
             --private-key '$PRIV' --peer-public-key '$PEER' \
             --listen 127.0.0.1:0 --tun wgpersist0 --address 10.99.20.1/24 \
             --allowed-ips 10.99.20.2/32 --uapi /var/run/wireguard/wgpersist0.sock \

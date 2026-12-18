@@ -7,7 +7,11 @@ for unit in harness/packaging/wg-road-client@.service harness/packaging/wg-road-
   grep -q '^\[Service\]' "$unit"
   grep -q '^User=wg-road$' "$unit"
   grep -q '^Group=wg-road$' "$unit"
-  grep -q '^ExecStart=/usr/bin/wg-.* --config %d/%i\.conf$' "$unit"
+  case "$unit" in
+    *wg-road-client@.service) expected_exec="/usr/bin/wg-road-cli" ;;
+    *wg-road-server@.service) expected_exec="/usr/bin/wg-road-srv" ;;
+  esac
+  grep -q "^ExecStart=${expected_exec} --config %d/%i\.conf$" "$unit"
   grep -q '^LoadCredential=%i\.conf:/etc/wg-road/%i\.conf$' "$unit"
   grep -q '^Environment=WG_RUNTIME_DIR=/run/wg-road$' "$unit"
   grep -q '^RuntimeDirectory=wg-road$' "$unit"

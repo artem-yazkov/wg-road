@@ -1,12 +1,12 @@
-use core_rs::crypto::{public_key, random_key};
-use core_rs::handshake::{
-    create_initiation, create_response, process_initiation, process_response,
-};
-use core_rs::session::Session;
-use core_rs::{AllowedIp, Analytics, RouteTable};
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
 use std::hint::black_box;
 use std::net::IpAddr;
+use wg_road::crypto::{public_key, random_key};
+use wg_road::handshake::{
+    create_initiation, create_response, process_initiation, process_response,
+};
+use wg_road::session::Session;
+use wg_road::{AllowedIp, Analytics, RouteTable};
 
 fn bench_route_lookup_100k(c: &mut Criterion) {
     let count = 100_000u32;

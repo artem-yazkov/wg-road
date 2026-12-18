@@ -5,8 +5,6 @@
 //! configures overlay IPs on the TUN interfaces and verifies connectivity.
 //! Any combination of Rust/C client and Rust/C server binaries can be tested.
 
-use core_rs::engine::Stats;
-use core_rs::{encode_key_base64, generate_private_key, parse_key_base64, public_key};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -17,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use wg_road::engine::Stats;
+use wg_road::{encode_key_base64, generate_private_key, parse_key_base64, public_key};
 
 const NS_CLIENT: &str = "wgconf_c";
 const NS_SERVER: &str = "wgconf_s";
@@ -1097,10 +1097,10 @@ fn usage(prog: &str) {
     eprintln!(
         "usage: {prog} [options]\n\
          options:\n\
-         \x20 --client-rust PATH   (default build/wg-client-rust)\n\
-         \x20 --server-rust PATH   (default build/wg-server-rust)\n\
-         \x20 --client-c PATH      (default build/wg-client-c)\n\
-         \x20 --server-c PATH      (default build/wg-server-c)\n\
+         \x20 --client-rust PATH   (default build/wg-road-cli)\n\
+         \x20 --server-rust PATH   (default build/wg-road-srv)\n\
+         \x20 --client-c PATH      (default build/wg-road-c-cli)\n\
+         \x20 --server-c PATH      (default build/wg-road-c-srv)\n\
          \x20 --combos LIST        comma-separated client-server pairs, e.g. c-rust,rust-rust (default all 4)\n\
          \x20 --scenarios LIST     comma-separated: basic,psk,cookie,flood,ipv6,mtu,impairment,combined,multi-client (default all)\n\
          \x20 --list               list combinations/scenarios and exit\n"
@@ -1114,10 +1114,10 @@ fn main() {
         .cloned()
         .unwrap_or_else(|| "test-conformance".to_string());
     let mut paths = Paths {
-        client_rust: PathBuf::from("build/wg-client-rust"),
-        server_rust: PathBuf::from("build/wg-server-rust"),
-        client_c: PathBuf::from("build/wg-client-c"),
-        server_c: PathBuf::from("build/wg-server-c"),
+        client_rust: PathBuf::from("build/wg-road-cli"),
+        server_rust: PathBuf::from("build/wg-road-srv"),
+        client_c: PathBuf::from("build/wg-road-c-cli"),
+        server_c: PathBuf::from("build/wg-road-c-srv"),
     };
     let mut combos: Vec<(Impl, Impl)> = vec![
         (Impl::C, Impl::C),

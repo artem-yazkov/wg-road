@@ -13,7 +13,7 @@ if [ "$(id -u)" != "0" ]; then
     echo "test-nonroot.sh must run as root (inside the test container)" >&2
     exit 2
 fi
-for bin in build/wg-server-rust build/wg-client-rust build/wg-server-c build/wg-client-c; do
+for bin in build/wg-road-srv build/wg-road-cli build/wg-road-c-srv build/wg-road-c-cli; do
     if [ ! -x "$bin" ]; then
         echo "missing binary: $bin (run cmake build first)" >&2
         exit 2
@@ -41,7 +41,7 @@ make_run_dir() {
     chmod 700 "$dir"
 }
 
-read -r PRIV PUB < <(build/wg-client-rust --genkey)
+read -r PRIV PUB < <(build/wg-road-cli --genkey)
 
 write_config() {
     local path="$1"
@@ -78,7 +78,7 @@ mkdir -m 700 "$ROOT_DIR"
 write_config "$ROOT_DIR/root.conf" wgnr0
 chmod 600 "$ROOT_DIR/root.conf"
 out="$(expect_failure "root-owned config" read_as_user \
-    env WG_RUNTIME_DIR="$BASE/run-denied" build/wg-server-rust \
+    env WG_RUNTIME_DIR="$BASE/run-denied" build/wg-road-srv \
     --config "$ROOT_DIR/root.conf")"
 grep -qiE 'permission denied|read config|stat config' <<<"$out" || {
     echo "[FAIL] unexpected permission error: $out" >&2
@@ -91,7 +91,7 @@ write_config "$LOOSE_CONF" wgnr0
 chown "$WG_UID:$WG_GID" "$LOOSE_CONF"
 chmod 644 "$LOOSE_CONF"
 out="$(expect_failure "loose config" read_as_user \
-    env WG_RUNTIME_DIR="$BASE/run-loose" build/wg-server-rust \
+    env WG_RUNTIME_DIR="$BASE/run-loose" build/wg-road-srv \
     --config "$LOOSE_CONF")"
 grep -q 'chmod 600' <<<"$out" || {
     echo "[FAIL] unexpected loose-config error: $out" >&2
@@ -104,7 +104,7 @@ printf 'secret-token\n' >"$LOOSE_TOKEN"
 chown "$WG_UID:$WG_GID" "$LOOSE_TOKEN"
 chmod 644 "$LOOSE_TOKEN"
 out="$(expect_failure "loose token file" read_as_user \
-    env WG_RUNTIME_DIR="$BASE/run-token" build/wg-server-rust \
+    env WG_RUNTIME_DIR="$BASE/run-token" build/wg-road-srv \
     --private-key "$PRIV" --peer-public-key "$PUB" \
     --listen 127.0.0.1:0 --allowed-ips 10.200.0.1/32 \
     --tun wgnr0 --rest 127.0.0.1:0 --rest-token-file "$LOOSE_TOKEN")"
@@ -122,7 +122,7 @@ TOKEN_FILE="$BASE/rest.token"
 printf 'secret-token\n' >"$TOKEN_FILE"
 chown "$WG_UID:$WG_GID" "$TOKEN_FILE"
 chmod 600 "$TOKEN_FILE"
-for bin in build/wg-server-rust build/wg-server-c; do
+for bin in build/wg-road-srv build/wg-road-c-srv; do
     out="$(expect_failure "$bin non-loopback REST" read_as_user \
         env WG_RUNTIME_DIR="$BASE/run-rest" "$bin" \
         --config "$REST_CONF" --rest-token-file "$TOKEN_FILE")"
@@ -140,7 +140,7 @@ write_config "$NO_REST_CONF" wgnr0
 chown "$WG_UID:$WG_GID" "$NO_REST_CONF"
 chmod 600 "$NO_REST_CONF"
 out="$(expect_failure "root-owned runtime dir" read_as_user \
-    env WG_RUNTIME_DIR="$ROOT_RUN" build/wg-server-rust \
+    env WG_RUNTIME_DIR="$ROOT_RUN" build/wg-road-srv \
     --config "$NO_REST_CONF")"
 grep -qiE 'runtime dir|permission denied|create runtime' <<<"$out" || {
     echo "[FAIL] unexpected runtime-dir error: $out" >&2
@@ -154,7 +154,7 @@ write_config "$CONF" wgnr1
 chown "$WG_UID:$WG_GID" "$CONF"
 chmod 600 "$CONF"
 out="$(expect_failure "TUN without CAP_NET_ADMIN" read_as_user \
-    env WG_RUNTIME_DIR="$BASE/run-nocap" build/wg-server-rust \
+    env WG_RUNTIME_DIR="$BASE/run-nocap" build/wg-road-srv \
     --config "$CONF")"
 grep -qiE 'TUNSETIFF|Operation not permitted|Permission denied|/dev/net/tun' <<<"$out" || {
     echo "[FAIL] unexpected non-root TUN error: $out" >&2
@@ -173,7 +173,7 @@ else
     CAP_LOG="$BASE/cap.log"
     set +e
     read_as_user_cap_net_admin env WG_RUNTIME_DIR="$BASE/run-cap" \
-        timeout -s TERM 1 build/wg-server-rust --config "$CAP_CONF" \
+        timeout -s TERM 1 build/wg-road-srv --config "$CAP_CONF" \
         >/dev/null 2>"$CAP_LOG"
     rc=$?
     set -e

@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Relax ASLR entropy for ThreadSanitizer
         run: sudo sysctl -w vm.mmap_rnd_bits=28
-      - name: Rust ASan/TSan on core-rs
+      - name: Rust ASan/TSan on wg-road
         run: docker run --rm -v "$PWD:/src" -w /src rust:1.86.0-bookworm bash -c 'rustup toolchain install nightly --profile minimal && rustup component add rust-src --toolchain nightly && bash harness/scripts/test-rust-sanitizers.sh'
 
   coverage:
@@ -154,8 +154,13 @@ jobs:
               bash harness/scripts/test-packaging.sh
               dpkg-deb --info dist/*.deb >/dev/null
               rpm -qip dist/*.rpm >/dev/null
-              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-client-rust
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road-cli
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road-srv
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road-c-cli
+              rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road-c-srv
               rpm -qlp dist/*.rpm | grep -q /usr/bin/wg-road
+              rpm -qlp dist/*.rpm | grep -q /usr/lib/wg-road/wg-road.so
+              rpm -qlp dist/*.rpm | grep -q /usr/include/wg-road/wg_road.h
             '
       - name: Install packages in clean Debian and Fedora containers
         run: bash harness/scripts/test-package-install.sh

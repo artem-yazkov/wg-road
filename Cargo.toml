@@ -13,7 +13,7 @@ edition = "2021"
 license = "BSD-3-Clause"
 
 [workspace.dependencies]
-core-rs = { path = "core-rs", version = "1.0.0" }
+wg-road = { path = "core-rs", version = "1.0.0" }
 base64 = "0.22"
 blake2 = "0.10"
 getrandom = "0.2"

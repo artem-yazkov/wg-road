@@ -3,6 +3,7 @@
 
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct cli_opts {
     char *private_key;
@@ -37,7 +38,7 @@ typedef struct cli_opts {
 
 void cli_opts_free(cli_opts *o);
 int cli_parse_args(int argc, char **argv, int is_client, cli_opts *o);
-void cli_print_usage(const char *prog, int is_client);
+void cli_print_usage(const char *prog, int is_client, FILE *out);
 
 /* Runs the tunnel until SIGINT/SIGTERM. Returns process exit code. */
 int cli_run_tunnel(int is_client, const cli_opts *o);

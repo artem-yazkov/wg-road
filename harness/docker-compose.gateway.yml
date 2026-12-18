@@ -17,7 +17,7 @@ x-wg-common: &wg-common
     dockerfile: harness/Dockerfile
   image: wg-road-local
 
-x-wg-server-common: &wg-server-common
+x-wg-road-srv-common: &wg-road-srv-common
   sysctls:
     - net.ipv4.ip_forward=1
     - net.ipv6.conf.all.forwarding=1
@@ -41,7 +41,7 @@ x-wg-server-common: &wg-server-common
     underlay:
       ipv4_address: 192.168.250.20
 
-x-wg-client-common: &wg-client-common
+x-wg-road-cli-common: &wg-road-cli-common
   sysctls:
     - "net.ipv4.ip_local_port_range=1024 65535"
   ulimits:
@@ -68,10 +68,10 @@ x-wg-client-common: &wg-client-common
       ipv4_address: 192.168.250.10
 
 services:
-  wg-server-rust:
-    <<: [*wg-common, *wg-server-common]
+  wg-road-srv:
+    <<: [*wg-common, *wg-road-srv-common]
     environment:
-      WG_SERVER_BIN: "build/wg-server-rust"
+      WG_SERVER_BIN: "build/wg-road-srv"
       WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
       WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
       WG_LISTEN: "0.0.0.0:51820"
@@ -84,10 +84,10 @@ services:
       WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
 
-  wg-server-c:
-    <<: [*wg-common, *wg-server-common]
+  wg-road-c-srv:
+    <<: [*wg-common, *wg-road-srv-common]
     environment:
-      WG_SERVER_BIN: "build/wg-server-c"
+      WG_SERVER_BIN: "build/wg-road-c-srv"
       WG_PRIVATE_KEY: "jo6/iE7fWFpCXY/1hFzhoL8yq+qk8hlq4pkSFdX2OoQ="
       WG_PEER_PUBLIC_KEY: "w9EiQ1PgGQjBsjm8NvSKOo3aVJgNU6rIHFedaYWX2Sk="
       WG_LISTEN: "0.0.0.0:51820"
@@ -100,10 +100,10 @@ services:
       WG_REST_TOKEN: "${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
       WG_UAPI: "/var/run/wireguard/wg0.sock"
 
-  wg-client-rust:
-    <<: [*wg-common, *wg-client-common]
+  wg-road-cli:
+    <<: [*wg-common, *wg-road-cli-common]
     environment:
-      WG_CLIENT_BIN: "build/wg-client-rust"
+      WG_CLIENT_BIN: "build/wg-road-cli"
       WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
       WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
       WG_ENDPOINT: "192.168.250.20:51820"
@@ -117,10 +117,10 @@ services:
       WG_UAPI: "/var/run/wireguard/wg0.sock"
       WG_REDIRECT_GATEWAY: "1"
 
-  wg-client-c:
-    <<: [*wg-common, *wg-client-common]
+  wg-road-c-cli:
+    <<: [*wg-common, *wg-road-cli-common]
     environment:
-      WG_CLIENT_BIN: "build/wg-client-c"
+      WG_CLIENT_BIN: "build/wg-road-c-cli"
       WG_PRIVATE_KEY: "rFmF/eGFE+S2rbUn9SYo0z+3GB7ZhiFoobJ/YOgQSAw="
       WG_PEER_PUBLIC_KEY: "Y6N3XDMx2aJw/ldydAZZfyYqGdDEJFG5okZDhsSf7ws="
       WG_ENDPOINT: "192.168.250.20:51820"

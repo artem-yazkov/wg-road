@@ -1,11 +1,11 @@
 #![no_main]
-use core_rs::ffi::{
-    wg_ctx_free, wg_ctx_new, wg_ctx_new_from_file, wg_generate_keypair, wg_public_key, WgConfig,
-};
 use libfuzzer_sys::fuzz_target;
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::ptr;
+use wg_road::ffi::{
+    wg_ctx_free, wg_ctx_new, wg_ctx_new_from_file, wg_generate_keypair, wg_public_key, WgConfig,
+};
 
 fn cstring_lossy(data: &[u8]) -> CString {
     let text = String::from_utf8_lossy(data).replace('\0', "");

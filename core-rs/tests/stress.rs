@@ -1,12 +1,12 @@
-use core_rs::crypto::{public_key, random_key, Key32};
-use core_rs::engine::{Action, Engine, PeerConfig};
-use core_rs::handshake::{
+use std::net::SocketAddr;
+use wg_road::crypto::{public_key, random_key, Key32};
+use wg_road::engine::{Action, Engine, PeerConfig};
+use wg_road::handshake::{
     create_initiation, create_response, process_initiation, process_response,
     try_create_cookie_reply, verify_mac2,
 };
-use core_rs::ipnet::AllowedIp;
-use core_rs::session::{Session, TransportError};
-use std::net::SocketAddr;
+use wg_road::ipnet::AllowedIp;
+use wg_road::session::{Session, TransportError};
 
 struct XorShift(u64);
 
@@ -417,8 +417,8 @@ fn stress_cookie_reply_roundtrip_many() {
         mac1[0] = i as u8;
         let reply = try_create_cookie_reply(&r_pub, i, &mac1, &cookie).unwrap();
         let raw = reply.encode();
-        let parsed = core_rs::messages::CookieReply::parse(&raw).unwrap();
-        let got = core_rs::handshake::decrypt_cookie_reply(&r_pub, &mac1, &parsed).unwrap();
+        let parsed = wg_road::messages::CookieReply::parse(&raw).unwrap();
+        let got = wg_road::handshake::decrypt_cookie_reply(&r_pub, &mac1, &parsed).unwrap();
         assert_eq!(got, cookie);
     }
     let _: Key32 = random_key().unwrap();

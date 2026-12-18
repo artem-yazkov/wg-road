@@ -1,11 +1,11 @@
 #![no_main]
-use core_rs::crypto::public_key;
-use core_rs::handshake::{
-    create_initiation, create_response, decrypt_cookie_reply, try_create_cookie_reply,
-    process_initiation, process_response,
-};
-use core_rs::messages::CookieReply;
 use libfuzzer_sys::fuzz_target;
+use wg_road::crypto::public_key;
+use wg_road::handshake::{
+    create_initiation, create_response, decrypt_cookie_reply, process_initiation, process_response,
+    try_create_cookie_reply,
+};
+use wg_road::messages::CookieReply;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 {
@@ -29,9 +29,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = process_initiation(&s_priv, &s_pub, data);
     if let Ok(rstate) = process_initiation(&s_priv, &s_pub, &init) {
-        if let Ok((_keys, resp)) =
-            create_response(&rstate, &s_priv, &s_pub, &psk, 88, None)
-        {
+        if let Ok((_keys, resp)) = create_response(&rstate, &s_priv, &s_pub, &psk, 88, None) {
             let pos2 = (data[0] as usize) % resp.len();
             let mut resp_bad = resp.clone();
             resp_bad[pos2] ^= data[1];
@@ -41,7 +39,9 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let _ = create_initiation(&c_priv, &c_pub, &s_pub, 1, [0u8; 12], Some(&[0u8; 16]));
-    let Ok(reply) = try_create_cookie_reply(&s_pub, 1, &[0u8; 16], &[0u8; 16]) else { return; };
+    let Ok(reply) = try_create_cookie_reply(&s_pub, 1, &[0u8; 16], &[0u8; 16]) else {
+        return;
+    };
     let _ = decrypt_cookie_reply(&s_pub, &[0u8; 16], &reply);
     if let Some(parsed) = CookieReply::parse(data) {
         let _ = decrypt_cookie_reply(&s_pub, &[0u8; 16], &parsed);

@@ -21,7 +21,7 @@ http_code() {
         "curl -s -o /dev/null -w '%{http_code}' --max-time 2 $*" 2>/dev/null || true
 }
 
-for bin in /app/wg-road/build/wg-server-rust /app/wg-road/build/wg-server-c; do
+for bin in /app/wg-road/build/wg-road-srv /app/wg-road/build/wg-road-c-srv; do
     cleanup
     echo "== REST missing-token rejection: $bin =="
     set +e

@@ -39,8 +39,17 @@ if ! timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/${FIRST_PORT}" 2>/dev/null; t
   exit 1
 fi
 
-client_svc="wg-client-$CLIENT"
-server_svc="wg-server-$SERVER"
+service_for() {
+  case "$1:$2" in
+    c:client) echo "wg-road-c-cli" ;;
+    rust:client) echo "wg-road-cli" ;;
+    c:server) echo "wg-road-c-srv" ;;
+    rust:server) echo "wg-road-srv" ;;
+    *) echo "unknown $1/$2" >&2; exit 2 ;;
+  esac
+}
+client_svc="$(service_for "$CLIENT" client)"
+server_svc="$(service_for "$SERVER" server)"
 echo "== starting $client_svc -> $server_svc (target=$COUNT active TCP connections, ports=$TARGET_PORTS) =="
 "${COMPOSE[@]}" up -d "$server_svc" "$client_svc"
 

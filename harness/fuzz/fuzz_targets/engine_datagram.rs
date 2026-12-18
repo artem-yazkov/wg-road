@@ -1,9 +1,9 @@
 #![no_main]
-use core_rs::crypto::public_key;
-use core_rs::engine::{Engine, PeerConfig};
-use core_rs::ipnet::AllowedIp;
-use std::net::SocketAddr;
 use libfuzzer_sys::fuzz_target;
+use std::net::SocketAddr;
+use wg_road::crypto::public_key;
+use wg_road::engine::{Engine, PeerConfig};
+use wg_road::ipnet::AllowedIp;
 
 fuzz_target!(|data: &[u8]| {
     let server_priv = [5u8; 32];

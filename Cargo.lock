@@ -222,40 +222,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "cli-rs"
-version = "1.0.0"
-dependencies = [
- "base64",
- "core-rs",
- "libc",
- "zeroize",
-]
-
-[[package]]
 name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
-
-[[package]]
-name = "core-rs"
-version = "1.0.0"
-dependencies = [
- "base64",
- "blake2",
- "blake2s_simd",
- "chacha20poly1305",
- "criterion",
- "getrandom",
- "libc",
- "netlink-packet-core",
- "netlink-packet-route",
- "netlink-sys",
- "ring",
- "subtle",
- "x25519-dalek",
- "zeroize",
-]
 
 [[package]]
 name = "cpufeatures"
@@ -859,8 +829,8 @@ dependencies = [
 name = "test-conformance"
 version = "1.0.0"
 dependencies = [
- "core-rs",
  "libc",
+ "wg-road",
 ]
 
 [[package]]
@@ -995,6 +965,36 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "wg-road"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "blake2",
+ "blake2s_simd",
+ "chacha20poly1305",
+ "criterion",
+ "getrandom",
+ "libc",
+ "netlink-packet-core",
+ "netlink-packet-route",
+ "netlink-sys",
+ "ring",
+ "subtle",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "wg-road-cli"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "libc",
+ "wg-road",
+ "zeroize",
 ]
 
 [[package]]

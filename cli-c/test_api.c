@@ -1,4 +1,4 @@
-#include "wg.h"
+#include "wg_road.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

@@ -1,5 +1,5 @@
-#ifndef WG_CORE_H
-#define WG_CORE_H
+#ifndef WG_ROAD_H
+#define WG_ROAD_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -125,4 +125,4 @@ int wg_ctx_analytics_json_page(const wg_ctx *ctx, size_t offset, size_t limit,
 }
 #endif
 
-#endif /* WG_CORE_H */
+#endif /* WG_ROAD_H */

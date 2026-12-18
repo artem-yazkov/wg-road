@@ -3,11 +3,6 @@
 
 #![warn(missing_docs)]
 
-use core_rs::engine::Stats;
-use core_rs::runtime::{
-    parse_runtime_peer, AnalyticsHandle, NetworkBackendKind, Runtime, RuntimeConfig, RuntimePeer,
-};
-use core_rs::{parse_key_base64, parse_or_resolve_endpoint, Engine};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -16,6 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use wg_road::engine::Stats;
+use wg_road::runtime::{
+    parse_runtime_peer, AnalyticsHandle, NetworkBackendKind, Runtime, RuntimeConfig, RuntimePeer,
+};
+use wg_road::{parse_key_base64, parse_or_resolve_endpoint, Engine};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +33,39 @@ extern "C" fn signal_handler(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-fn usage(role: Role) -> &'static str {
-    match role {
-        Role::Client => "wg-client-rust --private-key BASE64 --peer-public-key BASE64 --endpoint HOST:PORT [options]\n",
-        Role::Server => "wg-server-rust --private-key BASE64 --peer-public-key BASE64 [--listen IP:PORT] [options]\n",
-    }
+fn usage(role: Role) -> String {
+    let mut text = match role {
+        Role::Client => "usage: wg-road-cli --private-key BASE64 --peer-public-key BASE64 --endpoint IP:PORT [options]\n".to_string(),
+        Role::Server => "usage: wg-road-srv --private-key BASE64 --peer-public-key BASE64 [--listen IP:PORT] [options]\n".to_string(),
+    };
+    text.push_str(
+        "options:\n\
+         \x20 --preshared-key BASE64\n\
+         \x20 --listen IP:PORT\n\
+         \x20 --tun NAME              (default wg0)\n\
+         \x20 --allowed-ips CIDR[,CIDR...] (default 0.0.0.0/0)\n\
+         \x20 --endpoint HOST:PORT    IP:PORT or DNS hostname:PORT\n\
+         \x20 --address CIDR          assign address/MTU to the TUN interface\n\
+         \x20 --mtu N                 TUN MTU (default 1420 with --address)\n\
+         \x20 --redirect-gateway      redirect IPv4 (and IPv6 with --address6) default routes\n\
+         \x20 --gateway               enable forwarding + NAT to egress interface\n\
+         \x20 --rest IP:PORT          expose TCP analytics over HTTP REST (/analytics; loopback only by default)\n\
+         \x20 --rest-allow-non-loopback allow plain-HTTP REST bind to a non-loopback address (use a TLS proxy)\n\
+         \x20 --rest-token TOKEN      require Authorization: Bearer TOKEN / X-API-Key (deprecated, visible in ps)\n\
+         \x20 --rest-token-file PATH  read REST token from a 0600 file\n\
+         \x20 --config FILE           load multi-peer [Interface]/[Peer] config file\n\
+         \x20 --workers N             number of protocol worker threads (1..64)\n\
+         \x20 --address6 CIDR         assign IPv6 address to the TUN interface\n\
+         \x20 --dns IP                override /etc/resolv.conf while running\n\
+         \x20 --auto-under-load       enable cookies automatically under handshake flood\n\
+         \x20 --uapi PATH             UAPI Unix socket path (wg showconf/setconf)\n\
+         \x20 --network-backend NAME  link/address/route backend: auto|netlink|cli\n\
+         \x20 --persistent-keepalive SECONDS\n\
+         \x20 --under-load            enable cookie replies\n\
+         \x20 --genkey                generate and print a keypair\n\
+         \x20 --stats                 print stats JSON to stderr on exit\n",
+    );
+    text
 }
 
 struct CliOptions {
@@ -152,10 +180,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 let n = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid workers value: {v}"))?;
-                if n == 0 || n > core_rs::constants::MAX_WORKERS {
+                if n == 0 || n > wg_road::constants::MAX_WORKERS {
                     return Err(format!(
                         "invalid workers value: {v} (1..{})",
-                        core_rs::constants::MAX_WORKERS
+                        wg_road::constants::MAX_WORKERS
                     ));
                 }
                 o.workers = Some(n);
@@ -227,7 +255,7 @@ fn build_config(
                 "config-file mode cannot be combined with other tunnel options".to_string(),
             );
         }
-        let parsed = core_rs::config::parse_config_file(path)?;
+        let parsed = wg_road::config::parse_config_file(path)?;
         let (mut cfg, file_rest) = parsed.into_runtime_config()?;
         if let Some(kind) = o.network_backend {
             cfg.network_backend = kind;
@@ -311,7 +339,7 @@ fn build_config(
         dns,
         redirect_gateway: o.redirect_gateway,
         gateway: o.gateway,
-        workers: o.workers.unwrap_or_else(core_rs::runtime::default_workers),
+        workers: o.workers.unwrap_or_else(wg_road::runtime::default_workers),
         auto_under_load: o.auto_under_load,
         uapi_path: o.uapi.take(),
         manage_network: true,
@@ -1051,10 +1079,10 @@ fn parse_interface_args(args: &[String], env_foreground: bool) -> Result<Interfa
                 let n = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid workers value: {v}"))?;
-                if n == 0 || n > core_rs::constants::MAX_WORKERS {
+                if n == 0 || n > wg_road::constants::MAX_WORKERS {
                     return Err(format!(
                         "invalid workers value: {v} (1..{})",
-                        core_rs::constants::MAX_WORKERS
+                        wg_road::constants::MAX_WORKERS
                     ));
                 }
                 o.workers = Some(n);
@@ -1252,7 +1280,7 @@ pub fn run_interface(args: &[String]) -> Result<(), String> {
     let uapi_path = opts.uapi.unwrap_or_else(|| default_uapi_path(&ifname));
     let workers = opts
         .workers
-        .unwrap_or_else(core_rs::runtime::default_workers);
+        .unwrap_or_else(wg_road::runtime::default_workers);
     let config = RuntimeConfig {
         private_key: [0u8; 32],
         listen: "0.0.0.0:0".parse().expect("valid default listen"),
@@ -1288,18 +1316,18 @@ pub fn run_interface(args: &[String]) -> Result<(), String> {
 
 /// Generate a base64 private/public key pair.
 pub fn keygen_b64() -> Result<(String, String), String> {
-    let priv_key = core_rs::generate_private_key()?;
-    let pub_key = core_rs::public_key(&priv_key);
+    let priv_key = wg_road::generate_private_key()?;
+    let pub_key = wg_road::public_key(&priv_key);
     Ok((
-        core_rs::encode_key_base64(&priv_key),
-        core_rs::encode_key_base64(&pub_key),
+        wg_road::encode_key_base64(&priv_key),
+        wg_road::encode_key_base64(&pub_key),
     ))
 }
 
 /// Derive a base64 public key from a base64 private key.
 pub fn public_from_private(private_b64: &str) -> Result<String, String> {
     let k = parse_key_base64(private_b64)?;
-    Ok(core_rs::encode_key_base64(&core_rs::public_key(&k)))
+    Ok(wg_road::encode_key_base64(&wg_road::public_key(&k)))
 }
 
 // Keep the Engine re-export referenced so downstream doc/tests can find it.
@@ -1327,8 +1355,8 @@ pub fn fuzz_cli_args(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_rs::tcp::Analytics;
     use std::sync::atomic::AtomicU64;
+    use wg_road::tcp::Analytics;
 
     fn sample_analytics() -> AnalyticsHandle {
         AnalyticsHandle::from_analytics(Analytics::new(vec!["KEY0".into(), "KEY1".into()]))
@@ -1640,7 +1668,7 @@ mod tests {
         let (priv_b64, _) = keygen_b64().unwrap();
         let p1 = keygen_b64().unwrap().1;
         let p2 = keygen_b64().unwrap().1;
-        let path = "/tmp/cli-rs-test-multi-peer.conf";
+        let path = "/tmp/wg-road-cli-test-multi-peer.conf";
         let text = format!(
             "[Interface]\nPrivateKey={priv_b64}\nListen=0.0.0.0:51900\nAddress=10.99.0.2/24\nGateway=true\nWorkers=2\nRest=0.0.0.0:9091\n[Peer]\nPublicKey={p1}\nAllowedIPs=10.99.0.1/32\n[Peer]\nPublicKey={p2}\nAllowedIPs=10.99.0.2/32\n"
         );
@@ -1751,7 +1779,7 @@ mod tests {
         // when config-file mode is used.
         let (priv_b64, _) = keygen_b64().unwrap();
         let peer = keygen_b64().unwrap().1;
-        let path = "/tmp/cli-rs-test-auto-under-load.conf";
+        let path = "/tmp/wg-road-cli-test-auto-under-load.conf";
         let text = format!(
             "[Interface]\nPrivateKey={priv_b64}\n[Peer]\nPublicKey={peer}\nAllowedIPs=10.0.0.1/32\n"
         );

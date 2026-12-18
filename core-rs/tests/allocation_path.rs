@@ -1,8 +1,8 @@
-use core_rs::crypto::random_key;
-use core_rs::session::Session;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use wg_road::crypto::random_key;
+use wg_road::session::Session;
 
 struct CountingAlloc;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);

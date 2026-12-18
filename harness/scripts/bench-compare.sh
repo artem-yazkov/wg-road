@@ -18,7 +18,7 @@ REGRESSION_PCT="${BENCH_MAX_REGRESSION_PCT:-10}"
 mkdir -p "$OUT_DIR"
 
 echo "== Criterion microbenchmarks =="
-cargo bench -p core-rs --bench core -- \
+cargo bench -p wg-road --bench core -- \
     --warm-up-time "$BENCH_WARMUP_TIME" \
     --measurement-time "$BENCH_TIME" \
     --sample-size "$BENCH_SAMPLE_SIZE" \

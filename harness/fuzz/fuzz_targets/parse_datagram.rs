@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use core_rs::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
+use wg_road::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
 
 fuzz_target!(|data: &[u8]| {
     let _ = HandshakeInit::parse(data);

@@ -18,7 +18,7 @@ Requires:       nftables
 Suggests:       wireguard-tools
 
 %description
-Userspace WireGuard implementation: core-rs Rust/C API, Rust and C CLIs,
+Userspace WireGuard implementation: wg-road Rust/C API, Rust and C CLIs,
 gateway routing/NAT, UAPI socket, TCP analytics and REST/Prometheus metrics.
 
 %prep
@@ -30,10 +30,10 @@ cmake --build build --parallel
 
 %install
 mkdir -p %{buildroot}%{_bindir} %{buildroot}/usr/lib/wg-road %{buildroot}%{_includedir}/wg-road %{buildroot}%{_unitdir} %{buildroot}/usr/lib/sysusers.d %{buildroot}%{_sysconfdir}/wg-road
-install -m 0755 build/wg-client-rust build/wg-server-rust build/wg-road %{buildroot}%{_bindir}/
-install -m 0755 build/wg-client-c build/wg-server-c %{buildroot}%{_bindir}/
-install -m 0755 build/libcore_rs.so %{buildroot}/usr/lib/wg-road/
-install -m 0644 core-rs/include/wg.h %{buildroot}%{_includedir}/wg-road/
+install -m 0755 build/wg-road-cli build/wg-road-srv build/wg-road %{buildroot}%{_bindir}/
+install -m 0755 build/wg-road-c-cli build/wg-road-c-srv %{buildroot}%{_bindir}/
+install -m 0755 build/wg-road.so %{buildroot}/usr/lib/wg-road/
+install -m 0644 core-rs/include/wg_road.h %{buildroot}%{_includedir}/wg-road/
 install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-road-server@.service %{buildroot}%{_unitdir}/
 install -m 0644 harness/packaging/wg-road.sysusers.conf %{buildroot}/usr/lib/sysusers.d/wg-road.conf
 
@@ -45,13 +45,13 @@ fi
 %files
 %license LICENSE
 %doc README.md ARCHITECTURE.md
-%{_bindir}/wg-client-rust
-%{_bindir}/wg-server-rust
+%{_bindir}/wg-road-cli
+%{_bindir}/wg-road-srv
 %{_bindir}/wg-road
-%{_bindir}/wg-client-c
-%{_bindir}/wg-server-c
-/usr/lib/wg-road/libcore_rs.so
-%{_includedir}/wg-road/wg.h
+%{_bindir}/wg-road-c-cli
+%{_bindir}/wg-road-c-srv
+/usr/lib/wg-road/wg-road.so
+%{_includedir}/wg-road/wg_road.h
 %{_unitdir}/wg-road-client@.service
 %{_unitdir}/wg-road-server@.service
 /usr/lib/sysusers.d/wg-road.conf

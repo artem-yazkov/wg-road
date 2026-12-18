@@ -22,10 +22,10 @@ install -d "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/lib/wg-road" \
     "$STAGE/usr/include/wg-road" "$STAGE/lib/systemd/system" \
     "$STAGE/usr/lib/sysusers.d" \
     "$STAGE/etc/wg-road" "$STAGE/usr/share/doc/wg-road"
-install -m 0755 build/wg-client-rust build/wg-server-rust build/wg-road "$STAGE/usr/bin/"
-install -m 0755 build/libcore_rs.so "$STAGE/usr/lib/wg-road/libcore_rs.so"
-install -m 0755 build/wg-client-c build/wg-server-c "$STAGE/usr/bin/"
-install -m 0644 core-rs/include/wg.h "$STAGE/usr/include/wg-road/wg.h"
+install -m 0755 build/wg-road-cli build/wg-road-srv build/wg-road "$STAGE/usr/bin/"
+install -m 0755 build/wg-road.so "$STAGE/usr/lib/wg-road/wg-road.so"
+install -m 0755 build/wg-road-c-cli build/wg-road-c-srv "$STAGE/usr/bin/"
+install -m 0644 core-rs/include/wg_road.h "$STAGE/usr/include/wg-road/wg_road.h"
 install -m 0644 harness/packaging/wg-road-client@.service harness/packaging/wg-road-server@.service \
     "$STAGE/lib/systemd/system/"
 install -m 0644 harness/packaging/wg-road.sysusers.conf \

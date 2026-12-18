@@ -27,11 +27,11 @@ trap cleanup EXIT
 
 service_for() {
   case "$1:$2" in
-    c:client) echo "wg-client-c" ;;
-    rust:client) echo "wg-client-rust" ;;
+    c:client) echo "wg-road-c-cli" ;;
+    rust:client) echo "wg-road-cli" ;;
     kernel:client) echo "wg-kernel-client" ;;
-    c:server) echo "wg-server-c" ;;
-    rust:server) echo "wg-server-rust" ;;
+    c:server) echo "wg-road-c-srv" ;;
+    rust:server) echo "wg-road-srv" ;;
     kernel:server) echo "wg-kernel-server" ;;
     *) echo "unknown $1/$2" >&2; exit 2 ;;
   esac

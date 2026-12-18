@@ -17,11 +17,11 @@ echo "== building image =="
 
 service_for() {
   case "$1:$2" in
-    rust:client) echo "wg-client-rust" ;;
-    c:client) echo "wg-client-c" ;;
+    rust:client) echo "wg-road-cli" ;;
+    c:client) echo "wg-road-c-cli" ;;
     kernel:client) echo "wg-kernel-client" ;;
-    rust:server) echo "wg-server-rust" ;;
-    c:server) echo "wg-server-c" ;;
+    rust:server) echo "wg-road-srv" ;;
+    c:server) echo "wg-road-c-srv" ;;
     kernel:server) echo "wg-kernel-server" ;;
     *) echo "unknown $1/$2" >&2; exit 2 ;;
   esac

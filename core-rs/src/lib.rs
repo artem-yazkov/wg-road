@@ -1,11 +1,11 @@
-//! core-rs: a userspace WireGuard protocol implementation in Rust.
+//! wg-road: a userspace WireGuard protocol implementation in Rust.
 //!
 //! The crate contains:
 //! - cryptographic primitives and Noise_IKpsk2 handshake state machine
 //! - transport sessions with replay protection and padding
 //! - a platform-independent protocol engine with peers, queues and timers
 //! - Linux TUN/UDP runtime
-//! - a C ABI (`include/wg.h`) exported from the cdylib build
+//! - a C ABI (`include/wg_road.h`) exported from the cdylib build
 
 #![warn(missing_docs)]
 

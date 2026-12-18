@@ -1,15 +1,15 @@
 //! Deterministic randomized property tests for parser, handshake, transport,
 //! cookie and AllowedIPs invariants.
 
-use core_rs::crypto::{public_key, random_key};
-use core_rs::handshake::{
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use wg_road::crypto::{public_key, random_key};
+use wg_road::handshake::{
     create_initiation, create_response, decrypt_cookie_reply, process_initiation, process_response,
     try_create_cookie_reply,
 };
-use core_rs::ipnet::AllowedIp;
-use core_rs::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
-use core_rs::session::{Session, TransportError};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use wg_road::ipnet::AllowedIp;
+use wg_road::messages::{CookieReply, HandshakeInit, HandshakeResponse, TransportData};
+use wg_road::session::{Session, TransportError};
 
 struct Rng(u64);
 impl Rng {

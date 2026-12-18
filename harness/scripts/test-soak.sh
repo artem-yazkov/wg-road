@@ -11,8 +11,8 @@ INTERVAL="${SOAK_INTERVAL_SECS:-5}"
 RESTART_EVERY="${SOAK_RESTART_SECS:-0}"
 export WG_GATEWAY_REST_TOKEN="${WG_GATEWAY_REST_TOKEN:-wg-road-gateway-secret}"
 REST_TOKEN="$WG_GATEWAY_REST_TOKEN"
-SERVER="wg-server-rust"
-CLIENT="wg-client-rust"
+SERVER="wg-road-srv"
+CLIENT="wg-road-cli"
 
 docker_compose_cleanup() {
   "${COMPOSE[@]}" down --remove-orphans >/dev/null 2>&1 || true

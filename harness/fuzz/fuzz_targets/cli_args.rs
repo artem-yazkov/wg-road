@@ -9,6 +9,6 @@ fuzz_target!(|data: &[u8]| {
         .take(64)
         .map(str::to_string)
         .collect();
-    cli_rs::fuzz_cli_args(&args);
-    core_rs::fuzz::config(data);
+    wg_road_cli::fuzz_cli_args(&args);
+    wg_road::fuzz::config(data);
 });

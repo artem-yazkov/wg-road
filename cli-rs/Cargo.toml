@@ -1,23 +1,29 @@
 [package]
-name = "cli-rs"
+name = "wg-road-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-core-rs.workspace = true
+wg-road.workspace = true
 base64.workspace = true
 libc.workspace = true
 zeroize.workspace = true
 
-[[bin]]
-name = "wg-client-rust"
-path = "src/bin/wg-client-rust.rs"
+[lib]
+name = "wg_road_cli"
 
 [[bin]]
-name = "wg-server-rust"
-path = "src/bin/wg-server-rust.rs"
+name = "wg-road-cli"
+path = "src/bin/wg-road-cli.rs"
+doc = false
+
+[[bin]]
+name = "wg-road-srv"
+path = "src/bin/wg-road-srv.rs"
+doc = false
 
 [[bin]]
 name = "wg-road"
 path = "src/bin/wg-road.rs"
+doc = false

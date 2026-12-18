@@ -31,12 +31,12 @@ flowchart TB
 
     subgraph Ifaces["Interface layer"]
         UAPI["UAPI Unix socket<br/>parser · transactions · persistence<br/>runtime/uapi"]
-        RESTS["REST server<br/>non-blocking accept + workers<br/>cli-rs"]
-        FFI["C ABI v1<br/>libcore_rs.so + wg.h<br/>core-rs/ffi + include/wg.h"]
-        CFGS["CLI / INI config parser<br/>validation · secret permissions<br/>cli-rs + config.rs"]
+        RESTS["REST server<br/>non-blocking accept + workers<br/>wg-road-cli"]
+        FFI["C ABI v1<br/>wg-road.so + wg_road.h<br/>core-rs/ffi + include/wg_road.h"]
+        CFGS["CLI / INI config parser<br/>validation · secret permissions<br/>wg-road-cli + config.rs"]
     end
 
-    subgraph Runtime["Linux runtime (core-rs::runtime)"]
+    subgraph Runtime["Linux runtime (wg_road::runtime)"]
         ELOOP["Event loop<br/>readiness pipe · control channel<br/>panic supervision"]
         SHARDS["Shard workers<br/>Engine ownership · timers · stats"]
         HGATE["Handshake gate / workers<br/>MAC1/rate prefilter · cookies"]
@@ -51,7 +51,7 @@ flowchart TB
         POOL["PacketPool<br/>bounded shared buffers"]
     end
 
-    subgraph Core["Protocol core (core-rs)"]
+    subgraph Core["Protocol core (wg-road)"]
         ENG["Engine<br/>peers · sessions · queues<br/>timers · cookie/under-load"]
         CRYPTO["Crypto + messages + handshake<br/>BLAKE2s/HMAC/HKDF · X25519<br/>ChaCha20-Poly1305 · Noise_IKpsk2"]
         ROUTE["AllowedIPs LPM RouteTable<br/>source validation · endpoint roaming"]
@@ -113,7 +113,7 @@ flowchart TB
 
 Design principles:
 
-- Pure protocol logic in `core-rs` (no OS I/O in the engine) so it is easy to
+- Pure protocol logic in `wg-road` (no OS I/O in the engine) so it is easy to
   test, fuzz and embed through the C ABI.
 - Shard owners mutate protocol state; data-plane threads operate on immutable
   snapshots and shared atomic counters, then report counters/events back.
@@ -134,7 +134,7 @@ Design principles:
 | UAPI | `runtime/uapi/{mod,parser,persist}.rs` |
 | Network guard | `runtime/network/{mod,backend,netlink,route,state,reconcile,rollback,commands}.rs` |
 | Rust CLIs/REST | `cli-rs/src/lib.rs`, `cli-rs/src/bin/*` |
-| C CLIs/FFI | `core-rs/include/wg.h`, `core-rs/src/ffi.rs`, `cli-c/src/*` |
+| C CLIs/FFI | `core-rs/include/wg_road.h`, `core-rs/src/ffi.rs`, `cli-c/src/*` |
 | Test harness | `harness/test-conformance`, `harness/fuzz`, `harness/scripts`, `harness/*.yml` |
 
 ## Protocol core
@@ -629,10 +629,10 @@ Behaviors:
 
 ### Rust and C CLIs
 
-`wg-client-rust`/`wg-server-rust` accept single-peer options or `--config FILE`
+`wg-road-cli`/`wg-road-srv` accept single-peer options or `--config FILE`
 (multi-peer INI; config cannot be mixed with other tunnel options except
 REST/token/stats/help). `wg-road` is the `wg-quick` interface entrypoint.
-`cli-c` provides thin C CLIs (`wg-client-c`, `wg-server-c`) over the C ABI and
+`cli-c` provides thin C CLIs (`wg-road-c-cli`, `wg-road-c-srv`) over the C ABI and
 a libmicrohttpd REST wrapper; `cli-c/src/loadgen.c` is an epoll load generator.
 
 Key CLI behaviors: endpoint hostnames resolved via system resolver (IPv4
@@ -643,7 +643,7 @@ exit.
 
 ### C ABI
 
-`core-rs/include/wg.h` defines ABI v1 (`WG_C_API_VERSION`):
+`core-rs/include/wg_road.h` defines ABI v1 (`WG_C_API_VERSION`):
 
 - key helpers `wg_generate_keypair`, `wg_public_key`;
 - context lifecycle `wg_ctx_new`, `wg_ctx_new_from_file`, `wg_ctx_free`,

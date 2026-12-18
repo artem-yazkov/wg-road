@@ -1,11 +1,11 @@
 [package]
-name = "core-rs"
+name = "wg-road"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "core_rs"
+name = "wg_road"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]

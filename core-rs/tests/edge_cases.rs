@@ -1,12 +1,12 @@
-use core_rs::constants::REJECT_AFTER_MESSAGES;
-use core_rs::crypto::{public_key, random_key};
-use core_rs::engine::{Action, Engine, EngineError, PeerConfig};
-use core_rs::handshake::{create_initiation, try_create_cookie_reply};
-use core_rs::ipnet::AllowedIp;
-use core_rs::messages::{CookieReply, TransportData};
-use core_rs::runtime::{parse_runtime_peer, Runtime, RuntimeConfig, RuntimePeer};
-use core_rs::session::{Session, TransportError};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use wg_road::constants::REJECT_AFTER_MESSAGES;
+use wg_road::crypto::{public_key, random_key};
+use wg_road::engine::{Action, Engine, EngineError, PeerConfig};
+use wg_road::handshake::{create_initiation, try_create_cookie_reply};
+use wg_road::ipnet::AllowedIp;
+use wg_road::messages::{CookieReply, TransportData};
+use wg_road::runtime::{parse_runtime_peer, Runtime, RuntimeConfig, RuntimePeer};
+use wg_road::session::{Session, TransportError};
 
 fn ipv4(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let total = 20 + payload.len();
@@ -1212,10 +1212,10 @@ fn send_actions_carry_tcp_observation_and_preserve_dscp_ecn() {
 
 #[test]
 fn ip_helpers_edge_cases() {
-    assert_eq!(core_rs::engine::ip_source(&[]), None);
-    assert_eq!(core_rs::engine::ip_destination(&[]), None);
-    assert_eq!(core_rs::engine::ip_source(&[0x60; 10]), None);
-    assert_eq!(core_rs::engine::ip_destination(&[0x45; 10]), None);
+    assert_eq!(wg_road::engine::ip_source(&[]), None);
+    assert_eq!(wg_road::engine::ip_destination(&[]), None);
+    assert_eq!(wg_road::engine::ip_source(&[0x60; 10]), None);
+    assert_eq!(wg_road::engine::ip_destination(&[0x45; 10]), None);
     let src: IpAddr = "10.0.0.1".parse().unwrap();
     let _ = src;
 }

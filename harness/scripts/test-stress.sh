@@ -2,5 +2,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-echo "== core-rs stress tests =="
-cargo test --release -p core-rs --test stress -- --nocapture
+echo "== wg-road stress tests =="
+cargo test --release -p wg-road --test stress -- --nocapture

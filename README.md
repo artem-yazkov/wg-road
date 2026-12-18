@@ -31,7 +31,7 @@ integration, transparent gateway/NAT/DNS management and observability.
   `wg-quick` userspace mode (`wg-road <interface>`).
 - Per-peer TCP analytics, traffic counters, Prometheus metrics and REST API
   (`/health`, `/ready`, `/analytics`, `/metrics`, `/prometheus`).
-- Rust API, C ABI (`libcore_rs.so`, `wg.h`), Rust/C client-server CLIs,
+- Rust API (`wg-road` crate), C ABI (`wg-road.so`, `wg_road.h`), Rust/C client-server CLIs,
   multi-peer config files, systemd template units, Debian/RPM packages,
   static musl builds, Docker and fuzz/conformance/gateway test harnesses.
 
@@ -64,7 +64,7 @@ BENCH_DURATION=5 BENCH_STREAMS=4 bash harness/scripts/bench-compare.sh
 # Any other implementation binary compatible with the reference runner:
 BENCH_DURATION=5 BENCH_STREAMS=4 \
   bash harness/scripts/bench-reference.sh amneziawg-go /path/to/amneziawg-go
-cargo bench -p core-rs --bench core
+cargo bench -p wg-road --bench core
 ```
 
 ## Architecture at a glance
@@ -80,12 +80,12 @@ flowchart TB
 
     subgraph Ifaces["Interfaces"]
         UAPI["UAPI Unix socket<br/>runtime/uapi"]
-        REST["REST server<br/>cli-rs"]
-        FFI["C ABI<br/>libcore_rs.so + wg.h"]
+        REST["REST server<br/>wg-road-cli"]
+        FFI["C ABI<br/>wg-road.so + wg_road.h"]
         CFG["CLI / INI config parser"]
     end
 
-    subgraph Runtime["Linux runtime (core-rs::runtime)"]
+    subgraph Runtime["Linux runtime (wg_road::runtime)"]
         Event["Event loop + control channel<br/>readiness + panic supervision"]
         Planes["Worker planes<br/>shards · readers · RX lanes · writers<br/>crypto pool · handshake pool · analytics"]
         IO["TUN multiqueue + UDP SO_REUSEPORT<br/>GSO/GRO · recvmmsg/sendmmsg · PacketPool"]
@@ -94,7 +94,7 @@ flowchart TB
         State["Runtime state<br/>/run/wg-rs-netns-inode/<br/>state files + locks + helper socket"]
     end
 
-    subgraph Core["Protocol core (core-rs)"]
+    subgraph Core["Protocol core (wg-road)"]
         Engine["Engine<br/>peers · sessions · timers · queues"]
         Noise["Noise_IKpsk2 handshake<br/>MAC1/MAC2 cookies · HKDF"]
         Crypto["Crypto primitives<br/>X25519 · ChaCha20-Poly1305 · BLAKE2s"]
@@ -137,7 +137,7 @@ crashes. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for details.
 ```mermaid
 flowchart TB
     subgraph CoreTests["Deterministic core and unit layer"]
-        Unit["core-rs unit tests<br/>protocol · crypto · config · TCP<br/>runtime helpers · UAPI (163 lib tests)"]
+        Unit["wg-road unit tests<br/>protocol · crypto · config · TCP<br/>runtime helpers · UAPI (163 lib tests)"]
         Integ["Integration suites<br/>engine_tests · edge_cases<br/>properties · stress · allocation_path"]
         CliTests["CLI / C surface<br/>Rust/C argument parity · C API smoke<br/>REST server unit tests"]
         Unit --> Integ
@@ -222,15 +222,15 @@ cmake --build build --parallel
 ```
 
 The unified CMake build invokes Cargo for the Rust workspace
-(`core-rs`, `cli-rs`, `harness/test-conformance`) and builds the C CLIs/C API
+(`wg-road`, `wg-road-cli`, `harness/test-conformance`) and builds the C CLIs/C API
 test with CMake. Outputs in `build/`:
 
 | Artifact | Purpose |
 |---|---|
-| `build/wg-client-rust`, `build/wg-server-rust` | all-in-one Rust client/server CLIs |
+| `build/wg-road-srv`, `build/wg-road-cli` | all-in-one Rust server/client CLIs |
 | `build/wg-road` | `wg-quick` userspace interface entrypoint |
-| `build/libcore_rs.so`, `core-rs/include/wg.h` | C ABI shared library + public header |
-| `build/wg-client-c`, `build/wg-server-c` | C CLIs over `libcore_rs.so` |
+| `build/wg-road.so`, `core-rs/include/wg_road.h` | C ABI shared library + public header |
+| `build/wg-road-c-srv`, `build/wg-road-c-cli` | C server/client CLIs over `wg-road.so` |
 | `build/test-conformance`, `build/test-c-api`, `build/wg-loadgen` | test/load tools |
 
 Useful direct Cargo builds/checks without CMake:
@@ -279,9 +279,9 @@ CLIs and RPM built during image creation).
 ### 1. Keys and simple CLI smoke checks
 
 ```sh
-read -r S_PRIV S_PUB < <(./build/wg-server-rust --genkey)
-read -r C_PRIV C_PUB < <(./build/wg-client-rust --genkey)
-./build/wg-client-c --genkey
+read -r S_PRIV S_PUB < <(./build/wg-road-srv --genkey)
+read -r C_PRIV C_PUB < <(./build/wg-road-cli --genkey)
+./build/wg-road-c-cli --genkey
 ./build/wg-road --help >/dev/null
 ```
 
@@ -301,8 +301,8 @@ printf 'demo-token\n' | sudo tee /tmp/wg-demo/rest.token >/dev/null
 sudo chmod 600 /tmp/wg-demo/rest.token
 
 # Keys
-read -r S_PRIV S_PUB < <(./build/wg-server-rust --genkey)
-read -r C_PRIV C_PUB < <(./build/wg-client-rust --genkey)
+read -r S_PRIV S_PUB < <(./build/wg-road-srv --genkey)
+read -r C_PRIV C_PUB < <(./build/wg-road-cli --genkey)
 
 # Namespaces + veth underlay
 sudo ip netns del wgs 2>/dev/null || true
@@ -320,7 +320,7 @@ sudo ip netns exec wgs ip link set veth_s up
 sudo ip netns exec wgc ip link set veth_c up
 
 # Start server inside wgs (foreground process; logs to file)
-sudo ip netns exec wgs env WG_LOG_LEVEL=info ./build/wg-server-rust \
+sudo ip netns exec wgs env WG_LOG_LEVEL=info ./build/wg-road-srv \
   --private-key "$S_PRIV" --peer-public-key "$C_PUB" \
   --listen 172.31.90.2:51820 --tun wg0 \
   --address 10.99.0.2/24 --allowed-ips 10.99.0.1/32 \
@@ -330,7 +330,7 @@ sudo ip netns exec wgs env WG_LOG_LEVEL=info ./build/wg-server-rust \
 SERVER_PID=$!
 
 # Start client inside wgc
-sudo ip netns exec wgc env WG_LOG_LEVEL=info ./build/wg-client-rust \
+sudo ip netns exec wgc env WG_LOG_LEVEL=info ./build/wg-road-cli \
   --private-key "$C_PRIV" --peer-public-key "$S_PUB" \
   --endpoint 172.31.90.2:51820 --tun wg0 \
   --address 10.99.0.1/24 --allowed-ips 0.0.0.0/0 \
@@ -407,7 +407,7 @@ dynamic `private_key`/`listen_port`/`fwmark` UAPI updates.
 Client:
 
 ```bash
-sudo ./build/wg-client-rust \
+sudo ./build/wg-road-cli \
   --private-key "$C_PRIV" --peer-public-key "$S_PUB" \
   --endpoint 192.168.250.20:51820 \
   --address 10.99.0.1/24 --address6 fd00:99::1/64 \
@@ -417,7 +417,7 @@ sudo ./build/wg-client-rust \
 Server:
 
 ```bash
-sudo ./build/wg-server-rust \
+sudo ./build/wg-road-srv \
   --private-key "$S_PRIV" --peer-public-key "$C_PUB" \
   --listen 0.0.0.0:51820 \
   --address 10.99.0.2/24 --address6 fd00:99::2/64 \
@@ -457,10 +457,10 @@ bash harness/scripts/test-unit.sh
 Runs in order: CMake build; `cargo fmt --check`; `cargo clippy
 --workspace --all-targets -D warnings`; `cargo doc`; Rust/C CLI parity
 (`test-cli.sh`); C ASan/UBSan CLI checks (`test-c-sanitizers.sh`); Rust
-ASan/TSan when nightly is installed (`test-rust-sanitizers.sh`); `core-rs` lib
+ASan/TSan when nightly is installed (`test-rust-sanitizers.sh`); `wg-road` lib
 tests (163 tests: protocol, crypto, config, TCP analytics, runtime helpers,
 UAPI); integration/edge-case/property/allocation tests (`engine_tests`,
-`edge_cases`, `properties`, `allocation_path`); `cli-rs` tests; `test-c-api`
+`edge_cases`, `properties`, `allocation_path`); `wg-road-cli` tests; `test-c-api`
 C ABI smoke test.
 
 ### Stress suite
@@ -468,7 +468,7 @@ C ABI smoke test.
 ```sh
 docker compose -f harness/docker-compose.yml run --rm stress
 # or: bash harness/scripts/test-stress.sh
-# or: cargo test --release -p core-rs --test stress -- --nocapture
+# or: cargo test --release -p wg-road --test stress -- --nocapture
 ```
 
 Covers 500 randomized handshakes (PSK/cookie variants), 5000 shuffled
@@ -582,7 +582,7 @@ rustup component add llvm-tools-preview
 COVERAGE_MIN_LINES=65 bash harness/scripts/check-coverage.sh
 # emits lcov.info and enforces the line floor (current ~70.6%)
 
-# C ASan/UBSan CLI/parser checks (needs build/libcore_rs.so)
+# C ASan/UBSan CLI/parser checks (needs build/wg-road.so)
 bash harness/scripts/test-c-sanitizers.sh
 
 # Rust nightly ASan + TSan (needs nightly + rust-src)
