@@ -22,7 +22,8 @@ integration, transparent gateway/NAT/DNS management and observability.
   keepalive, IPv4/IPv6 AllowedIPs LPM routing and source validation.
 - Sharded multithreaded Linux runtime: TUN multiqueue + `TUNSETOFFLOAD`,
   UDP `SO_REUSEPORT` with GSO/GRO, `recvmmsg`/`sendmmsg`, pooled zero-copy
-  buffers, session-pinned RX lanes and inline TX encryption.
+  buffers, flow-sharded TUN queues, batched parallel TX/RX crypto and
+  session-pinned sequential replay/order.
 - Transparent gateway: IPv4/IPv6 redirect, nftables NAT, DNS via
   systemd-resolved or `/etc/resolv.conf`, transactional rollback and stale
   state reconciliation after `SIGKILL`/crash, safe stacked-instance cleanup.
@@ -39,15 +40,21 @@ Userspace only: there is no kernel module.
 
 ## Performance comparison
 
-Local two-container `iperf3` comparison on the same host (MTU 1420, 4 streams,
-5 s, glibc build, `bench-reference.sh`; results depend on CPU/kernel/host load):
+Local two-container `iperf3` comparison on the same host (Intel i7-8750H,
+12 logical CPUs; MTU 1420, one peer, 5 s per run, 3 runs averaged, glibc;
+direct tunnel without gateway/NAT; results depend on CPU/kernel/host load):
 
-| Implementation | Description | Throughput |
-|---|---|---:|
-| `wg-road` (Rust↔Rust) | This project: Rust protocol core with sharded TUN/UDP runtime, gateway, UAPI and observability | ~6.41 Gbps avg (6.24–6.80; quiet run 6.51) |
-| [`wireguard-go`](https://git.zx2c4.com/wireguard-go/about/) | Official WireGuard userspace implementation in Go | ~6.03 Gbps avg (quiet run 5.77) |
-| [`amneziawg-go`](https://github.com/amnezia-vpn/amneziawg-go) | AmneziaWG Go userspace implementation (fork of `wireguard-go` with obfuscation extensions) | ~5.76 Gbps |
-| [`boringtun`](https://github.com/cloudflare/boringtun) (earlier comparison pass) | Cloudflare userspace WireGuard implementation in Rust | ~0.75 Gbps |
+| Implementation | Description | 1 stream | 6 streams |
+|---|---|---:|---:|
+| [**`wg-road`**](https://github.com/wg-road/wg-road) | This project: Rust protocol core with flow-sharded TUN/UDP runtime, parallel TX/RX crypto, gateway/NAT/DNS, UAPI and observability | **6.24 Gbps** | **8.21 Gbps** |
+| [`wireguard-go`](https://github.com/WireGuard/wireguard-go) | Official WireGuard userspace implementation in Go with TUN and UAPI (v0.0.20250522) | 6.59 Gbps | 6.25 Gbps |
+| [`gotatun`](https://github.com/mullvad/gotatun) | Mullvad's Rust fork of BoringTun with library and CLI (0.11.0) | 1.89 Gbps | 1.84 Gbps |
+| [`neptun`](https://github.com/NordSecurity/neptun) | NordSecurity Rust implementation based on BoringTun, library and `neptun-cli` (0.6.0) | 1.58 Gbps | 1.78 Gbps |
+| [Linux kernel WireGuard](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard) | Upstream in-kernel WireGuard implementation; host module 7.3.7-arch1-1 in the same container pair | 1.98 Gbps | 1.95 Gbps |
+
+The kernel-module result reflects this container/single-peer setup and did not
+scale with iperf streams here; measure on bare metal or a tuned multi-queue
+deployment for kernel comparisons.
 
 Static musl builds are slower than glibc builds on the same host. The data path
 is designed for zero heap allocations per transport packet with reused buffers,
@@ -57,13 +64,13 @@ Reproduce (build the image first with
 `docker compose -f harness/docker-compose.yml build`):
 
 ```sh
+# Repeat with BENCH_STREAMS=1 and BENCH_STREAMS=6 (3 runs per mode)
 WIREGUARD_GO_BIN=/path/to/wireguard-go \
-BORINGTUN_BIN=/path/to/boringtun-cli \
-BENCH_DURATION=5 BENCH_STREAMS=4 bash harness/scripts/bench-compare.sh
+BENCH_DURATION=5 BENCH_STREAMS=1 bash harness/scripts/bench-compare.sh
 
 # Any other implementation binary compatible with the reference runner:
-BENCH_DURATION=5 BENCH_STREAMS=4 \
-  bash harness/scripts/bench-reference.sh amneziawg-go /path/to/amneziawg-go
+BENCH_DURATION=5 BENCH_STREAMS=1 \
+  bash harness/scripts/bench-reference.sh gotatun /path/to/gotatun
 cargo bench -p wg-road --bench core
 ```
 
