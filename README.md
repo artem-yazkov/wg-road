@@ -7,7 +7,7 @@ integration, transparent gateway/NAT/DNS management and observability.
 ## Contents
 
 - [Features](#features)
-- [Performance](#performance)
+- [Performance comparison](#performance-comparison)
 - [Architecture at a glance](#architecture-at-a-glance)
 - [Test architecture](#test-architecture)
 - [Build from source](#build-from-source)
@@ -37,17 +37,17 @@ integration, transparent gateway/NAT/DNS management and observability.
 
 Userspace only: there is no kernel module.
 
-## Performance
+## Performance comparison
 
 Local two-container `iperf3` comparison on the same host (MTU 1420, 4 streams,
 5 s, glibc build, `bench-reference.sh`; results depend on CPU/kernel/host load):
 
-| Implementation | Throughput |
-|---|---:|
-| `wg-road` (Rust↔Rust) | ~6.41 Gbps avg (6.24–6.80; quiet run 6.51) |
-| `wireguard-go` | ~6.03 Gbps avg (quiet run 5.77) |
-| `amneziawg-go` | ~5.76 Gbps |
-| `boringtun` (earlier comparison pass) | ~0.75 Gbps |
+| Implementation | Description | Throughput |
+|---|---|---:|
+| `wg-road` (Rust↔Rust) | This project: Rust protocol core with sharded TUN/UDP runtime, gateway, UAPI and observability | ~6.41 Gbps avg (6.24–6.80; quiet run 6.51) |
+| [`wireguard-go`](https://git.zx2c4.com/wireguard-go/about/) | Official WireGuard userspace implementation in Go | ~6.03 Gbps avg (quiet run 5.77) |
+| [`amneziawg-go`](https://github.com/amnezia-vpn/amneziawg-go) | AmneziaWG Go userspace implementation (fork of `wireguard-go` with obfuscation extensions) | ~5.76 Gbps |
+| [`boringtun`](https://github.com/cloudflare/boringtun) (earlier comparison pass) | Cloudflare userspace WireGuard implementation in Rust | ~0.75 Gbps |
 
 Static musl builds are slower than glibc builds on the same host. The data path
 is designed for zero heap allocations per transport packet with reused buffers,
