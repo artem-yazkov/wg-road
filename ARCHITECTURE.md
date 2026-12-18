@@ -41,8 +41,8 @@ flowchart TB
         SHARDS["Shard workers<br/>Engine ownership · timers · stats"]
         HGATE["Handshake gate / workers<br/>MAC1/rate prefilter · cookies"]
         CPOOL["Crypto pool<br/>batched fallback AEAD"]
-        RXL["RX lanes<br/>session-pinned decrypt"]
-        TUNR["TUN readers<br/>GSO split · inline TX encrypt"]
+        RXL["RX lanes<br/>session-pinned replay/order<br/>batched parallel decrypt"]
+        TUNR["TUN readers<br/>GSO split · batch prepare<br/>parallel TX encrypt"]
         UDPR["UDP readers<br/>SO_REUSEPORT · recvmmsg"]
         TUNW["TUN writer pool<br/>flow hash · GRO"]
         ANAL["Analytics workers<br/>TCP tracker · metrics"]
@@ -272,11 +272,11 @@ flowchart LR
 
     subgraph Pools["Data-plane pools"]
         UDPR["UDP reader(s)<br/>recvmmsg / GRO"]
-        RXL["RX lanes<br/>decrypt · replay · source check"]
-        TXR["TUN reader(s)<br/>GSO split · inline encrypt"]
+        RXL["RX lanes<br/>decrypt dispatch · replay · source check"]
+        TXR["TUN reader(s)<br/>GSO split · TX batch prepare"]
         TUNW["TUN writers<br/>flow hash · GRO"]
         ANAL["analytics workers<br/>TCP tracker + metrics"]
-        CRYPTO["crypto pool"]
+        CRYPTO["TX/RX crypto pools<br/>parallel AEAD batches"]
         POOL["PacketPool"]
         HELPER["TUN helper server<br/>secondary queue clients"]
     end
@@ -330,21 +330,23 @@ flowchart TB
         READ["TUN reader thread<br/>read_tun_direct into pooled buffer<br/>headroom 16 B · tail 32 B"]
         GSO["split_gso_packet<br/>virtio GSO -> segments<br/>fused copy + checksum"]
         ROUTE["AllowedIPs route lookup<br/>batch-local cache"]
-        TXCTX["TxContext::process_batch<br/>TxSnapshot Current + confirmed<br/>atomic nonce reserve<br/>encrypt in place · header at start-16"]
+        PREP["TxContext::prepare_batch<br/>TxSnapshot Current + confirmed<br/>atomic nonce reserve · header at start-16"]
+        TXCR["TX crypto pool<br/>parallel in-place AEAD encrypt<br/>ordered results + TCP parse"]
         SEND["SendBatchScratch<br/>zero-copy iovec sendmmsg<br/>UDP_SEGMENT GSO / plain fallback"]
         UDPOUT["UDP sockets (SO_REUSEPORT)"]
-        TUNIN --> READ --> GSO --> ROUTE --> TXCTX --> SEND --> UDPOUT
+        TUNIN --> READ --> GSO --> ROUTE --> PREP --> TXCR --> SEND --> UDPOUT
     end
 
     subgraph RX["RX fast path (UDP -> TUN)"]
         UDPIN["UDP sockets (SO_REUSEPORT)"]
         URX["UDP reader<br/>recv_batch_msgs / GRO cmsg<br/>pooled 64 KiB buffers"]
         HDR["parse WireGuard header<br/>route by type / receiver_index"]
-        RXL["RX lane (session-pinned)<br/>RxSnapshot lookup<br/>batch replay lock / O(1) mark<br/>AEAD decrypt in place"]
-        SRC["strip padding + source validation<br/>AllowedIPs lookup"]
+        RXIN["RX lane (session-pinned)<br/>RxSnapshot lookup<br/>submit batched decrypt jobs"]
+        RXCR["RX crypto pool<br/>parallel in-place AEAD decrypt<br/>ordered results"]
+        RXSEQ["RX lane sequential<br/>batch replay lock / O(1) mark<br/>source validation · ordering"]
         TUNW["TUN writer pool<br/>flow-hashed queues<br/>TCP/UDP GRO coalesce"]
         TUNOUT["TUN multiqueue fds"]
-        UDPIN --> URX --> HDR --> RXL --> SRC --> TUNW --> TUNOUT
+        UDPIN --> URX --> HDR --> RXIN --> RXCR --> RXSEQ --> TUNW --> TUNOUT
     end
 
     subgraph Shared["Shared ownership and offload"]
@@ -389,19 +391,20 @@ flowchart TB
   capacity). Kernel GSO super-packets are split by `split_gso_packet` with
   fused copy/checksum recalculation.
 - The reader routes by AllowedIPs (batch-local cache), builds
-  `TxItem { packet, start, len }` and calls `TxContext::process_batch` with a
+  `TxItem { packet, start, len }` and feeds `TxContext::prepare_batch` with a
   reused `TxScratch`.
-- `process_batch` reads the latest `TxSnapshot`, verifies the session epoch is
-  `Current`, confirmed and unexpired, reserves a nonce, pads/encrypts in place
-  with the epoch key, writes the 16-byte transport header at `start - 16` and
-  appends the tag.
-- Outbound packets are `OutPacket { buf, start, len }`; `SendBatchScratch`
-  builds `sendmmsg`/UDP GSO iovecs directly from slices (no packet copy) and
-  returns buffers to `PacketPool` after sending. If GSO is rejected, it falls
-  back to plain `sendmmsg`.
-- TX analytics are parsed in the TUN reader and sent as parsed `TcpPacket`
-  batches to analytics workers; `TxOffloaded` metadata updates shard peer
-  counters/rekey scheduling without encrypting on the shard.
+- `prepare_batch` reads the latest `TxSnapshot`, verifies the session epoch is
+  `Current`, confirmed and unexpired, reserves a nonce, pads the packet, writes
+  the 16-byte transport header at `start - 16` and submits a batched
+  `TxEncryptJob` to the TX crypto pool. The TUN reader keeps a bounded number
+  of in-flight batches (`WG_TX_PIPELINE_DEPTH`) so reading overlaps encryption.
+- TX crypto workers perform in-place AEAD encryption, parse TCP metadata in
+  parallel, and return results in submission order. `complete_batch` sends
+  them through `SendBatchScratch` (`sendmmsg`/UDP GSO iovecs, no packet copy;
+  plain `sendmmsg` fallback) and returns buffers to `PacketPool`.
+- Small TX batches are encrypted inline by the submitting reader to avoid
+  cross-thread overhead. `TxOffloaded` metadata updates shard peer counters/
+  rekey scheduling without encrypting on the shard.
 - If no usable current session exists, the shard receives a bounded `TunBatch`
   slow-path task.
 
@@ -412,11 +415,12 @@ flowchart TB
 - Handshake types 1/2/3 go to the handshake gate/shards. Type-4 transport
   datagrams route to an RX lane pinned by `receiver_index`, preserving per-
   session ordering and batching replay updates under one lock.
-- RX lanes look up the mutable `RxSnapshot`, decrypt in place (header 16 bytes
-  kept as prefix; padding stripped by length), enforce replay after AEAD
-  authentication, validate inner source against AllowedIPs, and move plaintext
-  packets to the TUN writer pool. Missing/`Next`/unconfirmed/expired sessions
-  fall back by copying the transport segment to the owning shard as
+- RX lanes look up the mutable `RxSnapshot` and submit disjoint GSO segment
+  slices to the RX crypto pool for batched parallel in-place AEAD decryption
+  (header 16 bytes kept as prefix; padding stripped by length). The lane then
+  performs sequential replay checks, source validation against AllowedIPs and
+  ordered dispatch to the TUN writer pool. Missing/`Next`/unconfirmed/expired
+  sessions fall back by copying the transport segment to the owning shard as
   `ShardTask::UdpBatch`.
 - Accepted packets report batched `RxOffloaded` metadata to shards (traffic,
   endpoints, timers, rekey scheduling).
@@ -695,7 +699,12 @@ used when unset; invalid values are ignored/clamped; none are required.
 | `WG_RX_BATCH` | `256` | Target transport packets per RX lane batch (`16..=1024`) |
 | `WG_TUN_QUEUES` | `workers` | TUN multiqueue fds opened (`1..=workers`) |
 | `WG_WRITER_THREADS` | `workers` | TUN writer/GRO threads (`1..=workers`) |
-| `WG_CRYPTO_THREADS` | `min(workers,2)` | Fallback crypto-pool threads |
+| `WG_TX_CRYPTO_THREADS` | `workers` | TX fast-path crypto workers (`1..=workers`) |
+| `WG_RX_CRYPTO_THREADS` | `workers` | RX fast-path crypto workers (`1..=workers`) |
+| `WG_CRYPTO_MIN_BATCH` | `8` | Minimum batch size for parallel fast-path crypto; smaller batches run inline |
+| `WG_TX_PIPELINE_DEPTH` | `4` | Maximum in-flight TX batches per TUN reader (`1..=16`) |
+| `WG_DISABLE_PARALLEL_CRYPTO` | unset | `1` disables fast-path crypto worker pools (inline only, for diagnostics/benchmarks) |
+| `WG_CRYPTO_THREADS` | `min(workers,2)` | Fallback shard crypto-pool threads |
 | `WG_HANDSHAKE_WORKERS` | `min(workers,2)` | Handshake preprocessing workers |
 | `WG_DISABLE_TCP_ANALYTICS` | unset | `1` disables TCP connection analytics/TX parsing |
 

@@ -76,6 +76,56 @@ pub(super) fn handshake_workers(workers: usize) -> usize {
     )
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Whether parallel fast-path transport crypto is enabled. Disable with
+/// `WG_DISABLE_PARALLEL_CRYPTO=1` for diagnostics or A/B benchmarks.
+pub(super) fn parallel_crypto_enabled() -> bool {
+    !env_flag("WG_DISABLE_PARALLEL_CRYPTO")
+}
+
+/// Number of TX fast-path crypto workers (`WG_TX_CRYPTO_THREADS`).
+pub(super) fn tx_crypto_threads(workers: usize) -> usize {
+    if !parallel_crypto_enabled() {
+        return 0;
+    }
+    resolve(
+        parse_env_usize("WG_TX_CRYPTO_THREADS"),
+        workers,
+        1,
+        workers.max(1),
+    )
+}
+
+/// Number of RX fast-path crypto workers (`WG_RX_CRYPTO_THREADS`).
+pub(super) fn rx_crypto_threads(workers: usize) -> usize {
+    if !parallel_crypto_enabled() {
+        return 0;
+    }
+    resolve(
+        parse_env_usize("WG_RX_CRYPTO_THREADS"),
+        workers,
+        1,
+        workers.max(1),
+    )
+}
+
+/// Minimum job count before a batch is dispatched to crypto workers instead
+/// of being processed inline (`WG_CRYPTO_MIN_BATCH`).
+pub(super) fn fast_crypto_min_batch() -> usize {
+    resolve(parse_env_usize("WG_CRYPTO_MIN_BATCH"), 8, 1, 1024)
+}
+
+/// Maximum number of in-flight TX batches per TUN reader
+/// (`WG_TX_PIPELINE_DEPTH`).
+pub(super) fn tx_pipeline_depth() -> usize {
+    resolve(parse_env_usize("WG_TX_PIPELINE_DEPTH"), 4, 1, 16)
+}
+
 /// Whether TCP connection analytics/handshakes should run (`WG_DISABLE_TCP_ANALYTICS=1`
 /// disables it).
 pub(super) fn tcp_analytics_enabled() -> bool {

@@ -1,13 +1,14 @@
-//! TX fast path: inline encryption in the TUN reader threads feeding a
-//! centralized UDP GSO batcher.
+//! TX fast path: TUN reader prepares transport headers and nonces, while
+//! transport encryption runs in parallel batches before ordered UDP send.
 
 use super::super::io::{OutPacket, SendBatchScratch, TX_HEADROOM};
+use super::fast_crypto::{Batch, BatchPool};
 use super::pool::PacketPool;
 use super::shard::AnalyticsInput;
 use super::tuning;
 use super::ShardTask;
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
-use crate::crypto::aead_encrypt_in_place;
+use crate::crypto::{aead_encrypt_in_place, Key32};
 use crate::engine::SessionEpoch;
 use crate::messages::MSG_TRANSPORT_DATA;
 use crate::tcp::{AnalyticsShard, TcpPacket};
@@ -20,6 +21,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub(super) struct TxSession {
@@ -59,6 +61,93 @@ impl TxScratch {
             send_scratch: SendBatchScratch::default(),
         }
     }
+
+    fn clear_completion(&mut self) {
+        self.outgoing.clear();
+        self.events.clear();
+        for bucket in &mut self.parsed_tcp {
+            bucket.clear();
+        }
+    }
+}
+
+pub(super) struct TxEncryptJob {
+    peer_global: usize,
+    endpoint: SocketAddr,
+    key: Arc<Zeroizing<Key32>>,
+    counter: u64,
+    buf: Vec<u8>,
+    header_start: usize,
+    body_start: usize,
+    encrypt_end: usize,
+    plaintext_len: usize,
+    parse_tcp: bool,
+}
+
+pub(super) struct TxEncryptResult {
+    peer_global: usize,
+    endpoint: SocketAddr,
+    plaintext_len: usize,
+    tcp: Option<TcpPacket>,
+    packet: Option<OutPacket>,
+    recycle: Option<Vec<u8>>,
+}
+
+pub(super) type TxCryptoBatch = Batch<TxEncryptResult>;
+pub(super) type TxCryptoPool = BatchPool<TxEncryptJob, TxEncryptResult>;
+
+fn execute_tx_job(mut job: TxEncryptJob) -> TxEncryptResult {
+    let tcp = if job.parse_tcp && job.plaintext_len > 0 {
+        crate::tcp::parse_tcp(&job.buf[job.body_start..job.body_start + job.plaintext_len])
+    } else {
+        None
+    };
+    match aead_encrypt_in_place(
+        &job.key,
+        job.counter,
+        &mut job.buf[job.body_start..job.encrypt_end],
+        &[],
+    ) {
+        Ok(tag) => {
+            job.buf.extend_from_slice(&tag);
+            let out_len = 16 + (job.encrypt_end - job.body_start) + 16;
+            TxEncryptResult {
+                peer_global: job.peer_global,
+                endpoint: job.endpoint,
+                plaintext_len: job.plaintext_len,
+                tcp,
+                packet: Some(OutPacket::new(job.buf, job.header_start, out_len)),
+                recycle: None,
+            }
+        }
+        Err(_) => TxEncryptResult {
+            peer_global: job.peer_global,
+            endpoint: job.endpoint,
+            plaintext_len: job.plaintext_len,
+            tcp: None,
+            packet: None,
+            recycle: Some(job.buf),
+        },
+    }
+}
+
+pub(super) fn spawn_crypto_pool(
+    workers: usize,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    panicked: Arc<std::sync::atomic::AtomicBool>,
+    ready: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<(Arc<TxCryptoPool>, Vec<JoinHandle<()>>)> {
+    let count = tuning::tx_crypto_threads(workers);
+    let (pool, handles) = BatchPool::spawn(
+        "wg-tx-crypto",
+        count,
+        tuning::fast_crypto_min_batch(),
+        execute_tx_job,
+        stop,
+        panicked,
+        ready,
+    )?;
+    Ok((Arc::new(pool), handles))
 }
 
 pub(super) struct TxContext {
@@ -73,6 +162,7 @@ pub(super) struct TxContext {
     tcp_analytics: bool,
     workers: usize,
     analytics_shards: usize,
+    crypto: Arc<TxCryptoPool>,
 }
 
 impl TxContext {
@@ -80,22 +170,38 @@ impl TxContext {
         TxScratch::new(self.workers, self.analytics_shards)
     }
 
-    pub(super) fn process_batch(&self, items: Vec<TxItem>, scratch: &mut TxScratch) {
-        if items.is_empty() {
-            return;
+    fn fallback_packet(
+        &self,
+        scratch: &mut TxScratch,
+        peer: usize,
+        buf: Vec<u8>,
+        start: usize,
+        len: usize,
+    ) {
+        if let Some(bucket) = scratch.fallback.get_mut(peer % self.workers) {
+            bucket.push(buf[start..start + len].to_vec());
+        } else {
+            self.queue_drops.fetch_add(1, Ordering::Relaxed);
         }
-        let item_count = items.len();
+        self.packet_pool.give_one(buf);
+    }
+
+    /// Prepare transport headers and reserve nonces sequentially, then submit
+    /// encryption jobs to the fast crypto pool.
+    pub(super) fn prepare_batch(
+        &self,
+        items: Vec<TxItem>,
+        scratch: &mut TxScratch,
+    ) -> Option<TxCryptoBatch> {
+        if items.is_empty() {
+            return None;
+        }
         let snap = match self.snapshot.read() {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
         };
         let now_ms = self.start.elapsed().as_millis() as u64;
-        scratch.outgoing.clear();
-        scratch.outgoing.reserve(item_count);
-        scratch.events.clear();
-        for bucket in &mut scratch.parsed_tcp {
-            bucket.clear();
-        }
+        let mut jobs = Vec::with_capacity(items.len());
         let mut last_peer = usize::MAX;
         let mut last_session: Option<&TxSession> = None;
         for item in items {
@@ -113,20 +219,14 @@ impl TxContext {
                 continue;
             }
             let Some(session) = last_session else {
-                if let Some(f) = scratch.fallback.get_mut(peer % self.workers) {
-                    f.push(item.packet[body_start..body_end].to_vec());
-                }
-                self.packet_pool.give_one(item.packet);
+                self.fallback_packet(scratch, peer, item.packet, body_start, plaintext_len);
                 continue;
             };
             let epoch = &session.epoch;
             if !epoch.confirmed.load(Ordering::Relaxed)
                 || now_ms.saturating_sub(epoch.created_ms) >= REJECT_AFTER_TIME_MS
             {
-                if let Some(f) = scratch.fallback.get_mut(peer % self.workers) {
-                    f.push(item.packet[body_start..body_end].to_vec());
-                }
-                self.packet_pool.give_one(item.packet);
+                self.fallback_packet(scratch, peer, item.packet, body_start, plaintext_len);
                 continue;
             }
             let counter = epoch.send_counter.fetch_add(1, Ordering::Relaxed);
@@ -144,11 +244,6 @@ impl TxContext {
                 self.packet_pool.give_one(item.packet);
                 continue;
             }
-            let tcp = if self.tcp_analytics && plaintext_len > 0 {
-                crate::tcp::parse_tcp(&item.packet[body_start..body_end])
-            } else {
-                None
-            };
             let mut buf = item.packet;
             let plain_end = body_start + plaintext_len;
             if buf.len() < plain_end + pad_len {
@@ -166,64 +261,78 @@ impl TxContext {
                 .copy_from_slice(&epoch.remote_index.to_le_bytes());
             buf[header_start + 8..header_start + 16].copy_from_slice(&counter.to_le_bytes());
             let encrypt_end = plain_end + pad_len;
-            match aead_encrypt_in_place(
-                &epoch.send_key,
+            jobs.push(TxEncryptJob {
+                peer_global: peer,
+                endpoint: session.endpoint,
+                key: epoch.send_key.clone(),
                 counter,
-                &mut buf[body_start..encrypt_end],
-                &[],
-            ) {
-                Ok(tag) => {
-                    buf.extend_from_slice(&tag);
-                    let out_len = 16 + plaintext_len + pad_len + 16;
-                    scratch
-                        .outgoing
-                        .push((session.endpoint, OutPacket::new(buf, header_start, out_len)));
-                    let shard = peer % self.workers;
-                    if let Some(entry) = scratch
-                        .events
-                        .iter_mut()
-                        .find(|e| e.0 == peer && e.1 == shard)
-                    {
-                        entry.2 += 1;
-                        entry.3 += plaintext_len as u64;
-                    } else {
-                        scratch.events.push((peer, shard, 1, plaintext_len as u64));
-                    }
-                    if let Some(tcp) = tcp {
-                        if self.analytics_shards > 0 {
-                            if let Some(bucket) =
-                                scratch.parsed_tcp.get_mut(peer % self.analytics_shards)
-                            {
-                                bucket.push((peer, tcp));
-                            }
+                buf,
+                header_start,
+                body_start,
+                encrypt_end,
+                plaintext_len,
+                parse_tcp: self.tcp_analytics,
+            });
+        }
+        self.flush_fallback(scratch);
+        self.crypto.submit(jobs)
+    }
+
+    /// Collect encrypted packets in original order and send them.
+    pub(super) fn complete_batch(&self, batch: TxCryptoBatch, scratch: &mut TxScratch) {
+        scratch.clear_completion();
+        let results = batch.finish();
+        for result in results {
+            if let Some(packet) = result.packet {
+                let shard = result.peer_global % self.workers;
+                scratch.outgoing.push((result.endpoint, packet));
+                if let Some(entry) = scratch
+                    .events
+                    .iter_mut()
+                    .find(|e| e.0 == result.peer_global && e.1 == shard)
+                {
+                    entry.2 += 1;
+                    entry.3 += result.plaintext_len as u64;
+                } else {
+                    scratch.events.push((
+                        result.peer_global,
+                        shard,
+                        1,
+                        result.plaintext_len as u64,
+                    ));
+                }
+                if let Some(tcp) = result.tcp {
+                    if self.analytics_shards > 0 {
+                        if let Some(bucket) = scratch
+                            .parsed_tcp
+                            .get_mut(result.peer_global % self.analytics_shards)
+                        {
+                            bucket.push((result.peer_global, tcp));
                         }
                     }
                 }
-                Err(_) => {
-                    self.queue_drops.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if let Some(buf) = result.recycle {
                     self.packet_pool.give_one(buf);
                 }
+                self.queue_drops.fetch_add(1, Ordering::Relaxed);
             }
         }
         self.flush(scratch);
     }
 
-    fn flush(&self, scratch: &mut TxScratch) {
-        if !scratch.outgoing.is_empty() {
-            let sock = match self.udp_socket.read() {
-                Ok(g) => g.clone(),
-                Err(p) => p.into_inner().clone(),
-            };
-            let sent = scratch
-                .send_scratch
-                .send_batch(sock.as_raw_fd(), &scratch.outgoing);
-            if sent < scratch.outgoing.len() {
-                self.queue_drops
-                    .fetch_add((scratch.outgoing.len() - sent) as u64, Ordering::Relaxed);
-            }
-            let bufs: Vec<Vec<u8>> = scratch.outgoing.drain(..).map(|(_, p)| p.buf).collect();
-            self.packet_pool.give_batch(bufs);
+    #[cfg(test)]
+    pub(super) fn process_batch(&self, items: Vec<TxItem>, scratch: &mut TxScratch) {
+        if items.is_empty() {
+            return;
         }
+        match self.prepare_batch(items, scratch) {
+            Some(batch) => self.complete_batch(batch, scratch),
+            None => self.flush(scratch),
+        }
+    }
+
+    fn flush_fallback(&self, scratch: &mut TxScratch) {
         for (shard, packets) in scratch.fallback.iter_mut().enumerate() {
             if packets.is_empty() {
                 continue;
@@ -244,6 +353,25 @@ impl TxContext {
                 self.queue_drops.fetch_add(dropped, Ordering::Relaxed);
             }
         }
+    }
+
+    fn flush(&self, scratch: &mut TxScratch) {
+        if !scratch.outgoing.is_empty() {
+            let sock = match self.udp_socket.read() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let sent = scratch
+                .send_scratch
+                .send_batch(sock.as_raw_fd(), &scratch.outgoing);
+            if sent < scratch.outgoing.len() {
+                self.queue_drops
+                    .fetch_add((scratch.outgoing.len() - sent) as u64, Ordering::Relaxed);
+            }
+            let bufs: Vec<Vec<u8>> = scratch.outgoing.drain(..).map(|(_, p)| p.buf).collect();
+            self.packet_pool.give_batch(bufs);
+        }
+        self.flush_fallback(scratch);
         for (peer, shard, packets, bytes) in scratch.events.drain(..) {
             if let Some(tx) = self.shard_senders.get(shard) {
                 let _ = tx.try_send(ShardTask::TxOffloaded {
@@ -291,6 +419,7 @@ pub(super) fn spawn(
     analytics_txs: Vec<SyncSender<(u64, AnalyticsInput)>>,
     analytics_sinks: Vec<Arc<Mutex<AnalyticsShard>>>,
     queue_drops: Arc<AtomicU64>,
+    crypto: Arc<TxCryptoPool>,
     start: Instant,
 ) -> io::Result<(Arc<TxContext>, Vec<JoinHandle<()>>)> {
     let tcp_analytics = tuning::tcp_analytics_enabled();
@@ -308,6 +437,7 @@ pub(super) fn spawn(
         tcp_analytics,
         workers,
         analytics_shards,
+        crypto,
     });
     Ok((ctx, Vec::new()))
 }
@@ -341,6 +471,7 @@ mod tests {
             tcp_analytics: false,
             workers: 1,
             analytics_shards: 0,
+            crypto: Arc::new(TxCryptoPool::inline(execute_tx_job, 8)),
         }
     }
 

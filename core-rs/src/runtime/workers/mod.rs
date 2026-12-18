@@ -2,6 +2,7 @@
 
 mod control;
 mod crypto;
+mod fast_crypto;
 mod pool;
 mod readers;
 mod rx_lanes;
@@ -20,9 +21,9 @@ use pool::PacketPool;
 use readers::{
     run_secondary_loop, secondary_setup, spawn_helper_server, spawn_udp_reader, tun_reader_loop,
 };
-use rx_lanes::RxSnapshot;
+use rx_lanes::{spawn_crypto_pool as spawn_rx_crypto_pool, RxSnapshot};
 use shard::{shard_worker, spawn_handshake_worker, AnalyticsEvent, AnalyticsInput, WorkerShared};
-use tx_lanes::TxSnapshot;
+use tx_lanes::{spawn_crypto_pool as spawn_tx_crypto_pool, TxSnapshot};
 use writer::TunWriterPool;
 
 use super::handshake::{HandshakeGate, HandshakeQueue};
@@ -96,6 +97,8 @@ struct RuntimeThreads {
     tun_reader_handles: Vec<JoinHandle<()>>,
     tun_writer_handles: Vec<JoinHandle<()>>,
     crypto_handles: Vec<JoinHandle<()>>,
+    tx_crypto_handles: Vec<JoinHandle<()>>,
+    rx_crypto_handles: Vec<JoinHandle<()>>,
     analytics_handles: Vec<JoinHandle<()>>,
     tx_lane_handles: Vec<JoinHandle<()>>,
     rx_lane_handles: Vec<JoinHandle<()>>,
@@ -118,6 +121,8 @@ impl RuntimeThreads {
             tun_reader_handles: Vec::new(),
             tun_writer_handles: Vec::new(),
             crypto_handles: Vec::new(),
+            tx_crypto_handles: Vec::new(),
+            rx_crypto_handles: Vec::new(),
             analytics_handles: Vec::new(),
             tx_lane_handles: Vec::new(),
             rx_lane_handles: Vec::new(),
@@ -166,6 +171,12 @@ impl RuntimeThreads {
             let _ = h.join();
         }
         for h in self.crypto_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.tx_crypto_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.rx_crypto_handles.drain(..) {
             let _ = h.join();
         }
         for h in self.analytics_handles.drain(..) {
@@ -495,6 +506,24 @@ fn event_loop(
     threads.crypto_handles = crypto_handles;
     let crypto_pool = Arc::new(crypto_pool);
 
+    let (tx_crypto_pool, tx_crypto_handles) = spawn_tx_crypto_pool(
+        workers,
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+    )
+    .map_err(|e| format!("spawn TX crypto pool: {e}"))?;
+    threads.tx_crypto_handles = tx_crypto_handles;
+
+    let (rx_crypto_pool, rx_crypto_handles) = spawn_rx_crypto_pool(
+        workers,
+        stop.clone(),
+        panicked.clone(),
+        Some(ready_flag.clone()),
+    )
+    .map_err(|e| format!("spawn RX crypto pool: {e}"))?;
+    threads.rx_crypto_handles = rx_crypto_handles;
+
     // Spawn shard workers.
     for shard in 0..workers {
         let mut engine = match Engine::new_sharded(*local_private, false, shard as u8) {
@@ -560,6 +589,7 @@ fn event_loop(
         analytics_txs.clone(),
         analytics_shards.clone(),
         queue_drops.clone(),
+        tx_crypto_pool.clone(),
         start,
     )
     .map_err(|e| format!("spawn TX lanes: {e}"))?;
@@ -573,6 +603,7 @@ fn event_loop(
         writer_pool.clone(),
         packet_pool.clone(),
         queue_drops.clone(),
+        rx_crypto_pool.clone(),
         stop.clone(),
         panicked.clone(),
         Some(ready_flag.clone()),

@@ -4,13 +4,14 @@
 //! Sessions are pinned to lanes by receiver index, preserving per-session
 //! packet ordering and keeping replay-window updates uncontended across lanes.
 
+use super::fast_crypto::BatchPool;
 use super::pool::{PacketPool, SharedPacket};
 use super::spawn_guarded;
 use super::tuning;
 use super::writer::{TunPacket, TunWriterPool};
 use super::ShardTask;
 use crate::constants::{REJECT_AFTER_MESSAGES, REJECT_AFTER_TIME_MS};
-use crate::crypto::aead_decrypt_in_place_combined;
+use crate::crypto::{aead_decrypt_in_place_combined, Key32};
 use crate::engine::{EpochSlot, SessionEpoch};
 use crate::messages::TransportData;
 use crate::runtime::uapi::DynamicState;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub(super) struct RxSession {
@@ -55,6 +57,63 @@ impl RxDatagram {
 
 pub(super) struct RxBatch {
     pub(super) items: Vec<RxDatagram>,
+}
+
+pub(super) struct RxDecryptJob {
+    cipher_ptr: *mut u8,
+    cipher_len: usize,
+    key: Arc<Zeroizing<Key32>>,
+    counter: u64,
+}
+
+// SAFETY: jobs are created by an RX lane for disjoint ciphertext slices of
+// buffers that remain alive and immovable until `Batch::finish` returns.
+unsafe impl Send for RxDecryptJob {}
+
+pub(super) struct RxDecryptResult {
+    plain_len: Option<usize>,
+}
+
+pub(super) type RxCryptoPool = BatchPool<RxDecryptJob, RxDecryptResult>;
+
+fn execute_rx_decrypt(job: RxDecryptJob) -> RxDecryptResult {
+    // SAFETY: see `RxDecryptJob`'s Send invariant and `rx_lane_loop`, which
+    // keeps every backing `RxDatagram` alive until all jobs complete.
+    let cipher = unsafe { std::slice::from_raw_parts_mut(job.cipher_ptr, job.cipher_len) };
+    match aead_decrypt_in_place_combined(&job.key, job.counter, cipher, &[]) {
+        Ok(plain_len) => RxDecryptResult {
+            plain_len: Some(strip_padding_len(&cipher[..plain_len])),
+        },
+        Err(_) => RxDecryptResult { plain_len: None },
+    }
+}
+
+pub(super) fn spawn_crypto_pool(
+    workers: usize,
+    stop: Arc<AtomicBool>,
+    panicked: Arc<AtomicBool>,
+    ready: Option<Arc<AtomicBool>>,
+) -> io::Result<(Arc<RxCryptoPool>, Vec<JoinHandle<()>>)> {
+    let count = tuning::rx_crypto_threads(workers);
+    let (pool, handles) = BatchPool::spawn(
+        "wg-rx-crypto",
+        count,
+        tuning::fast_crypto_min_batch(),
+        execute_rx_decrypt,
+        stop,
+        panicked,
+        ready,
+    )?;
+    Ok((Arc::new(pool), handles))
+}
+
+struct RxPending {
+    datagram_idx: usize,
+    off: usize,
+    ridx: u32,
+    counter: u64,
+    src: SocketAddr,
+    peer_global: usize,
 }
 
 pub(super) struct RxLanes {
@@ -114,6 +173,7 @@ pub(super) fn spawn(
     tun_writers: Arc<TunWriterPool>,
     packet_pool: Arc<PacketPool>,
     queue_drops: Arc<AtomicU64>,
+    crypto: Arc<RxCryptoPool>,
     stop: Arc<AtomicBool>,
     panicked: Arc<AtomicBool>,
     ready: Option<Arc<AtomicBool>>,
@@ -140,6 +200,7 @@ pub(super) fn spawn(
         let pool = packet_pool.clone();
         let drops = queue_drops.clone();
         let stop_l = stop.clone();
+        let crypto_l = crypto.clone();
         let workers_c = shard_senders.len().max(1);
         let handle = spawn_guarded(
             &format!("wg-rx-lane-{i}"),
@@ -148,7 +209,7 @@ pub(super) fn spawn(
             ready.clone(),
             move || {
                 rx_lane_loop(
-                    rx, snap, st, shards, writers, pool, workers_c, drops, stop_l, start,
+                    rx, snap, st, shards, writers, pool, crypto_l, workers_c, drops, stop_l, start,
                 )
             },
         )?;
@@ -199,6 +260,7 @@ fn rx_lane_loop(
     shard_senders: Vec<SyncSender<ShardTask>>,
     tun_writers: Arc<TunWriterPool>,
     packet_pool: Arc<PacketPool>,
+    crypto: Arc<RxCryptoPool>,
     workers: usize,
     queue_drops: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -211,6 +273,8 @@ fn rx_lane_loop(
     let mut datagrams: Vec<Option<RxDatagram>> = Vec::new();
     let mut decrypted: Vec<Decrypted> = Vec::new();
     let mut replay_groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut decrypt_jobs: Vec<RxDecryptJob> = Vec::new();
+    let mut pending: Vec<RxPending> = Vec::new();
     let mut valid: Vec<bool> = Vec::new();
     let mut events: Vec<(usize, usize, u64, u64, Option<SocketAddr>)> = Vec::new();
     let mut ready: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -249,6 +313,8 @@ fn rx_lane_loop(
         let total_segments = segments;
         decrypted.clear();
         decrypted.reserve(total_segments.saturating_sub(decrypted.capacity()));
+        decrypt_jobs.clear();
+        pending.clear();
         let mut cached_ridx = u32::MAX;
         let mut cached_session: Option<&RxSession> = None;
         for (di, dg_opt) in datagrams.iter_mut().enumerate() {
@@ -298,19 +364,19 @@ fn rx_lane_loop(
                     off += seg_len;
                     continue;
                 }
-                if aead_decrypt_in_place_combined(&epoch.recv_key, counter, &mut segment[16..], &[])
-                    .is_err()
-                {
-                    queue_drops.fetch_add(1, Ordering::Relaxed);
-                    off += seg_len;
-                    continue;
-                }
-                let tag_start = seg_len - 16;
-                let plain_len = strip_padding_len(&segment[16..tag_start]);
-                decrypted.push(Decrypted {
+                // SAFETY: `datagrams` owns every backing buffer and is not
+                // mutated or reallocated until the decrypt batch below has
+                // completed. Each GSO segment occupies a disjoint slice.
+                let cipher_ptr = unsafe { dg.buf.as_mut_ptr().add(off + 16) };
+                decrypt_jobs.push(RxDecryptJob {
+                    cipher_ptr,
+                    cipher_len: seg_len - 16,
+                    key: epoch.recv_key.clone(),
+                    counter,
+                });
+                pending.push(RxPending {
                     datagram_idx: di,
                     off: off + 16,
-                    plain_len,
                     ridx,
                     counter,
                     src,
@@ -319,6 +385,31 @@ fn rx_lane_loop(
                 off += seg_len;
             }
         }
+        if !decrypt_jobs.is_empty() {
+            if let Some(batch) = crypto.submit(std::mem::take(&mut decrypt_jobs)) {
+                let results = batch.finish();
+                for (idx, meta) in pending.iter().enumerate() {
+                    let plain_len = results.get(idx).and_then(|result| result.plain_len);
+                    match plain_len {
+                        Some(plain_len) => decrypted.push(Decrypted {
+                            datagram_idx: meta.datagram_idx,
+                            off: meta.off,
+                            plain_len,
+                            ridx: meta.ridx,
+                            counter: meta.counter,
+                            src: meta.src,
+                            peer_global: meta.peer_global,
+                        }),
+                        None => {
+                            queue_drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else {
+                queue_drops.fetch_add(pending.len() as u64, Ordering::Relaxed);
+            }
+        }
+        pending.clear();
         valid.clear();
         valid.resize(decrypted.len(), false);
         if !decrypted.is_empty() {

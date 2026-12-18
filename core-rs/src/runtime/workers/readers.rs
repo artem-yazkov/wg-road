@@ -9,8 +9,10 @@ use super::super::uapi::{DynamicState, ShardTask};
 use super::pool::PacketPool;
 use super::rx_lanes::{RxBatch, RxDatagram, RxLanes};
 use super::spawn_guarded;
-use super::tx_lanes::{TxContext, TxItem};
+use super::tuning;
+use super::tx_lanes::{TxContext, TxCryptoBatch, TxItem};
 use crate::engine::{ip_destination, Stats};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
@@ -290,8 +292,10 @@ pub(super) fn tun_reader_loop(
 ) {
     let mut read_packets: Vec<(Vec<u8>, usize, usize)> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
     let mut free_pkts: Vec<Vec<u8>> = Vec::with_capacity(TUN_READ_BATCH_SIZE * 2);
-    let mut tx_items: Vec<TxItem> = Vec::with_capacity(TUN_READ_BATCH_SIZE);
+    let mut tx_items: Vec<TxItem> = Vec::with_capacity(256);
     let mut tx_scratch = tx.scratch();
+    let pipeline_depth = tuning::tx_pipeline_depth();
+    let mut in_flight: VecDeque<TxCryptoBatch> = VecDeque::new();
     while !stop.load(Ordering::Relaxed) {
         let mut pfd = libc::pollfd {
             fd: tun_fd,
@@ -315,6 +319,7 @@ pub(super) fn tun_reader_loop(
                 break;
             }
             let mut read_any = false;
+            let mut would_block = false;
             let mut fatal = false;
             for _ in 0..TUN_READ_BATCH_SIZE {
                 read_packets.clear();
@@ -355,14 +360,12 @@ pub(super) fn tun_reader_loop(
                                 None => free_pkts.push(pkt_buf),
                             }
                         }
-                        if tx_items.len() >= 256 {
-                            let items = std::mem::take(&mut tx_items);
-                            tx.process_batch(items, &mut tx_scratch);
-                            tx_items = Vec::with_capacity(256);
-                        }
                     }
                     Err(err) => match err.kind() {
-                        io::ErrorKind::WouldBlock => break,
+                        io::ErrorKind::WouldBlock => {
+                            would_block = true;
+                            break;
+                        }
                         io::ErrorKind::Interrupted => {
                             read_any = true;
                             continue;
@@ -374,19 +377,47 @@ pub(super) fn tun_reader_loop(
                         }
                     },
                 }
+                if tx_items.len() >= 256 {
+                    let items = std::mem::take(&mut tx_items);
+                    if let Some(batch) = tx.prepare_batch(items, &mut tx_scratch) {
+                        in_flight.push_back(batch);
+                        while in_flight.len() > pipeline_depth {
+                            if let Some(oldest) = in_flight.pop_front() {
+                                tx.complete_batch(oldest, &mut tx_scratch);
+                            }
+                        }
+                    }
+                    tx_items = Vec::with_capacity(256);
+                }
             }
-            if !tx_items.is_empty() {
+            if !tx_items.is_empty() && (would_block || fatal) {
                 let items = std::mem::take(&mut tx_items);
-                tx.process_batch(items, &mut tx_scratch);
+                if let Some(batch) = tx.prepare_batch(items, &mut tx_scratch) {
+                    in_flight.push_back(batch);
+                    while in_flight.len() > pipeline_depth {
+                        if let Some(oldest) = in_flight.pop_front() {
+                            tx.complete_batch(oldest, &mut tx_scratch);
+                        }
+                    }
+                }
                 tx_items = Vec::with_capacity(256);
             }
             if fatal {
+                break;
+            }
+            if would_block {
+                while let Some(batch) = in_flight.pop_front() {
+                    tx.complete_batch(batch, &mut tx_scratch);
+                }
                 break;
             }
             if !read_any {
                 break;
             }
         }
+    }
+    while let Some(batch) = in_flight.pop_front() {
+        tx.complete_batch(batch, &mut tx_scratch);
     }
 }
 
