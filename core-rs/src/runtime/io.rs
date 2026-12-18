@@ -119,11 +119,11 @@ fn open_tun_vnet(name: &str) -> Result<TunDevice, String> {
         )
     };
     if rc >= 0 {
-        return Ok(TunDevice {
-            fd: dev.fd,
-            vnet_hdr: true,
-            udp_gso: true,
-        });
+        // Keep the original TunDevice so its Drop does not close the fd we
+        // are handing back (workers=1 has no extra queue to re-open it).
+        let mut dev = dev;
+        dev.udp_gso = true;
+        return Ok(dev);
     }
     let tcp_rc = unsafe {
         libc::ioctl(
