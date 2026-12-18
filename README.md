@@ -163,7 +163,7 @@ flowchart TB
 
     subgraph Gates["Quality, security and packaging gates"]
         San["Sanitizers<br/>Rust ASan/TSan · C ASan/UBSan"]
-        Cov["Coverage<br/>llvm-cov line floor 65%<br/>current ~70.6%"]
+        Cov["Coverage<br/>llvm-cov line floor 65%<br/>current ~74.2%"]
         Fuzz["Fuzzing<br/>10 targets: parsers, engine, UAPI,<br/>REST, network state, CLI/FFI"]
         Pkg["Packaging<br/>systemd checks · deb/rpm · static musl<br/>SBOM · checksums · clean install"]
         Supply["Supply chain<br/>cargo audit + cargo deny"]
@@ -588,7 +588,7 @@ explicitly).
 # Install once if missing: cargo install cargo-llvm-cov --locked
 rustup component add llvm-tools-preview
 COVERAGE_MIN_LINES=65 bash harness/scripts/check-coverage.sh
-# emits lcov.info and enforces the line floor (current ~70.6%)
+# emits lcov.info and enforces the line floor (current ~74.2%)
 
 # C ASan/UBSan CLI/parser checks (needs build/wg-road.so)
 bash harness/scripts/test-c-sanitizers.sh
