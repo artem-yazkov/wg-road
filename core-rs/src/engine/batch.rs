@@ -20,6 +20,7 @@ pub(crate) struct IncomingPrep {
     pub(crate) counter: u64,
     pub(crate) key: Arc<Zeroizing<Key32>>,
     pub(crate) created_ms: u64,
+    pub(crate) outer_tos: Option<u8>,
 }
 
 impl IncomingPrep {
@@ -67,6 +68,7 @@ pub(crate) struct OutgoingPrep {
     pub(crate) key: Arc<Zeroizing<Key32>>,
     pub(crate) plaintext_len: usize,
     pub(crate) tcp: Option<crate::tcp::TcpPacket>,
+    pub(crate) tos: u8,
 }
 
 impl OutgoingPrep {
@@ -147,10 +149,20 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_incoming(
         &self,
         src: SocketAddr,
         data: &[u8],
+    ) -> Result<IncomingPrep, EngineError> {
+        self.prepare_incoming_with_tos(src, data, None)
+    }
+
+    pub(crate) fn prepare_incoming_with_tos(
+        &self,
+        src: SocketAddr,
+        data: &[u8],
+        outer_tos: Option<u8>,
     ) -> Result<IncomingPrep, EngineError> {
         let msg = TransportData::parse(data).ok_or(EngineError::InvalidMessage)?;
         let ridx = msg.receiver_index;
@@ -168,6 +180,7 @@ impl Engine {
             counter: msg.counter,
             key: session.recv_key_shared(),
             created_ms: session.created_ms,
+            outer_tos,
         })
     }
 
@@ -260,6 +273,11 @@ impl Engine {
             peer.last_handshake_completed_ms = Some(now_ms);
             peer.handshakes += 1;
             self.stats.handshakes += 1;
+        }
+        if plain_len > 0 {
+            if let Some(tos) = prep.outer_tos {
+                apply_ip_ecn(&mut data[16..16 + plain_len], tos & 0x03);
+            }
         }
         let source_allowed = if plain_len == 0 {
             true
@@ -384,6 +402,7 @@ impl Engine {
             key,
             plaintext_len: packet.len(),
             tcp,
+            tos: ip_ecn(packet),
         }))
     }
 
@@ -418,6 +437,7 @@ impl Engine {
             data: packet,
             plaintext_len,
             tcp,
+            tos: prep.tos,
         });
         let needs_rekey = self.peers[idx]
             .current

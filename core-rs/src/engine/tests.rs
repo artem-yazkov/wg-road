@@ -609,7 +609,7 @@ fn overlapping_allowed_ips_steal_prefix_and_enforce_lpm_on_receive() {
 }
 
 #[test]
-fn handshake_attempt_timer_is_not_reset_by_outbound_traffic() {
+fn handshake_attempt_timer_is_reset_by_outbound_traffic() {
     let peer_pub = public_key(&random_key().unwrap());
     let ep: SocketAddr = "127.0.0.1:63010".parse().unwrap();
     let mut e = Engine::new(random_key().unwrap(), false).unwrap();
@@ -626,20 +626,209 @@ fn handshake_attempt_timer_is_not_reset_by_outbound_traffic() {
     e.send_ip_packet(0, &pkt, &mut out).unwrap();
     for now in [1_000u64, 5_000, 10_000, 40_000, 80_000] {
         e.send_ip_packet(now, &pkt, &mut out).unwrap();
+        assert_eq!(e.peers[0].attempt_started_ms, Some(now));
     }
-    assert!(e.peers[0].attempt_started_ms.is_some());
+    // Last queued packet was at 80s, so 90s does not expire the attempt yet.
     e.tick(REKEY_ATTEMPT_TIME_MS, &mut out);
+    assert!(!e.peers[0].give_up);
+    assert!(!e.peers[0].queue.is_empty());
+    // 80s + 90s expires the reset attempt and clears the queue.
+    e.tick(80_000 + REKEY_ATTEMPT_TIME_MS, &mut out);
     assert!(e.peers[0].give_up);
     assert_eq!(e.queued_packets(0), 0);
     assert!(e.peers[0].attempt_started_ms.is_none());
     out.clear();
-    e.send_ip_packet(REKEY_ATTEMPT_TIME_MS + 1, &pkt, &mut out)
+    e.send_ip_packet(80_000 + REKEY_ATTEMPT_TIME_MS + 1, &pkt, &mut out)
         .unwrap();
     assert!(!e.peers[0].give_up);
     assert!(e.peers[0].attempt_started_ms.is_some());
     assert!(out
         .iter()
         .any(|act| matches!(act, Action::SendDatagram { data, .. } if data[0] == 1)));
+}
+
+#[test]
+fn responder_persistent_keepalive_does_not_time_rekey() {
+    let peer_pub = public_key(&random_key().unwrap());
+    let ep: SocketAddr = "127.0.0.1:63011".parse().unwrap();
+    let mut e = Engine::new(random_key().unwrap(), false).unwrap();
+    e.add_peer(PeerConfig {
+        public_key: peer_pub,
+        preshared_key: None,
+        endpoint: Some(ep),
+        allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+        persistent_keepalive_secs: Some(25),
+    })
+    .unwrap();
+    let ka = random_key().unwrap();
+    let kb = random_key().unwrap();
+    let mut sess = Session::new(1, 2, ka, kb, 0, false);
+    sess.confirmed = true;
+    e.peers[0].current = Some(sess);
+    e.peers[0].last_sent_ms = Some(0);
+    e.peers[0].last_recv_ms = Some(0);
+    e.session_map.insert(
+        1,
+        SessionRef {
+            peer: 0,
+            slot: SessionSlot::Current,
+        },
+    );
+    let mut out = Vec::new();
+    e.tick(REKEY_AFTER_TIME_MS, &mut out);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1)),
+        "responder must not rekey solely on REKEY_AFTER_TIME even with persistent keepalive"
+    );
+    assert!(out
+        .iter()
+        .any(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 4)));
+}
+
+#[test]
+fn shard_fallback_decrypt_applies_outer_ecn() {
+    let (mut c, mut s, c_addr, _s_addr) = offload_pair();
+    let mut packet = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"ecn-fallback");
+    packet[1] = 0xB9;
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let prep = c
+        .prepare_outgoing(10, &packet, &mut buf, &mut out)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prep.tos, 1);
+    prep.encrypt(&mut buf).unwrap();
+    let mut incoming = buf;
+    let prep = s
+        .prepare_incoming_with_tos(c_addr, &incoming, Some(0x03))
+        .unwrap();
+    let plain_len = prep.decrypt(20, &mut incoming).unwrap();
+    let mut sout = Vec::new();
+    let delivery = s
+        .finish_incoming(prep, 20, Ok(plain_len), &mut incoming, &mut sout)
+        .unwrap()
+        .expect("allowed source must be delivered");
+    let delivered = &delivery.packet[delivery.start..delivery.start + delivery.len];
+    assert_eq!(delivered[1] & 0x03, 3);
+    assert_eq!(delivered[1] & !0x03, 0xB8);
+}
+
+#[test]
+fn response_under_load_requires_and_produces_cookie_mac2() {
+    let a_priv = random_key().unwrap();
+    let a_pub = public_key(&a_priv);
+    let b_priv = random_key().unwrap();
+    let b_pub = public_key(&b_priv);
+    let a_addr: SocketAddr = "127.0.0.1:62110".parse().unwrap();
+    let b_addr: SocketAddr = "127.0.0.1:62111".parse().unwrap();
+    let mut a = Engine::new(a_priv, true).unwrap();
+    let mut b = Engine::new(b_priv, false).unwrap();
+    for (e, pk, ep) in [(&mut a, b_pub, b_addr), (&mut b, a_pub, a_addr)] {
+        e.add_peer(PeerConfig {
+            public_key: pk,
+            preshared_key: None,
+            endpoint: Some(ep),
+            allowed_ips: vec![AllowedIp::parse("10.0.0.0/24").unwrap()],
+            persistent_keepalive_secs: None,
+        })
+        .unwrap();
+    }
+    let send_buf = |from_a: bool| {
+        if from_a {
+            ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"from-a")
+        } else {
+            ipv4([10, 0, 0, 2], [10, 0, 0, 1], b"from-b")
+        }
+    };
+    // A initiates; B has no cookie from A yet, so its response MAC2 is zero.
+    let mut a_out = Vec::new();
+    a.send_ip_packet(0, &send_buf(true), &mut a_out).unwrap();
+    let init1 = a_out
+        .iter()
+        .find_map(|action| match action {
+            Action::SendDatagram { data, tos, .. } if data.first() == Some(&1) => {
+                assert_eq!(*tos, crate::constants::HANDSHAKE_TOS);
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("A initiation");
+    let mut b_out = Vec::new();
+    b.handle_datagram(0, a_addr, &init1, &mut b_out).unwrap();
+    let resp1 = b_out
+        .iter()
+        .find_map(|action| match action {
+            Action::SendDatagram { data, tos, .. } if data.first() == Some(&2) => {
+                assert_eq!(*tos, crate::constants::HANDSHAKE_TOS);
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("B response");
+    assert_eq!(&resp1[76..92], &[0u8; 16], "B had no cookie yet");
+
+    // A is under load, so it rejects the response without MAC2 and sends a
+    // cookie reply to B instead of establishing a session.
+    let mut a_out2 = Vec::new();
+    a.handle_datagram(0, b_addr, &resp1, &mut a_out2).unwrap();
+    assert!(!a.peer_is_established(0));
+    let cookie_reply = a_out2
+        .iter()
+        .find_map(|action| match action {
+            Action::SendDatagram { data, tos, .. } if data.first() == Some(&3) => {
+                assert_eq!(*tos, crate::constants::HANDSHAKE_TOS);
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("A cookie reply to response");
+    let mut b_out2 = Vec::new();
+    b.handle_datagram(0, a_addr, &cookie_reply, &mut b_out2)
+        .unwrap();
+    assert!(b.peers[0].cookie.is_some(), "B must store cookie from A");
+
+    // A retries after REKEY_TIMEOUT; B now has a cookie and must include MAC2.
+    a.tick(6_000, &mut a_out2);
+    let init2 = a_out2
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::SendDatagram { data, .. } if data.first() == Some(&1) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("A retry initiation");
+    b_out.clear();
+    b.handle_datagram(6_000, a_addr, &init2, &mut b_out)
+        .unwrap();
+    let resp2 = b_out
+        .iter()
+        .find_map(|action| match action {
+            Action::SendDatagram { data, .. } if data.first() == Some(&2) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("B response with cookie");
+    assert_ne!(
+        &resp2[76..92],
+        &[0u8; 16],
+        "B response must carry MAC2 when it has a cookie"
+    );
+    a_out2.clear();
+    a.handle_datagram(6_000, b_addr, &resp2, &mut a_out2)
+        .unwrap();
+    assert!(
+        a.peer_is_established(0),
+        "A must accept valid response MAC2"
+    );
+    // Pump A's confirmation/data so B promotes its pending responder session.
+    for action in a_out2 {
+        if let Action::SendDatagram { data, .. } = action {
+            let mut b_final = Vec::new();
+            b.handle_datagram(6_000, a_addr, &data, &mut b_final)
+                .unwrap();
+        }
+    }
+    assert!(b.peer_is_established(0));
 }
 
 fn offload_pair() -> (Engine, Engine, SocketAddr, SocketAddr) {

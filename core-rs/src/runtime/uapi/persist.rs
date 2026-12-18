@@ -243,6 +243,7 @@ impl PersistentPeers {
                         keepalive: None,
                         keepalive_set: false,
                         remove: false,
+                        update_only: false,
                     });
                     continue;
                 }

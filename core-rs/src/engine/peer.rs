@@ -40,6 +40,7 @@ pub(super) struct Peer {
     pub(super) last_handshake_completed_ms: Option<u64>,
     pub(super) last_timestamp_received: [u8; 12],
     pub(super) cookie: Option<PeerCookie>,
+    pub(super) last_mac1: Option<[u8; 16]>,
     pub(super) current: Option<Session>,
     pub(super) previous: Option<Session>,
     pub(super) next: Option<Session>,

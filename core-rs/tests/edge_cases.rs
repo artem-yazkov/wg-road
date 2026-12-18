@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use wg_road::constants::REJECT_AFTER_MESSAGES;
 use wg_road::crypto::{public_key, random_key};
-use wg_road::engine::{Action, Engine, EngineError, PeerConfig};
+use wg_road::engine::{apply_ip_ecn, ip_ecn, Action, Engine, EngineError, PeerConfig};
 use wg_road::handshake::{create_initiation, try_create_cookie_reply};
 use wg_road::ipnet::AllowedIp;
 use wg_road::messages::{CookieReply, TransportData};
@@ -306,7 +306,7 @@ fn tick_expires_sessions_and_allows_new_handshake() {
 }
 
 #[test]
-fn cookie_previous_secret_accepted_after_rotation() {
+fn cookie_secret_rotation_invalidates_old_cookie() {
     let mut p = Pair::new(true, None);
     p.client_send(b"hello");
     assert_eq!(p.s.stats().cookies_sent, 1);
@@ -326,27 +326,42 @@ fn cookie_previous_secret_accepted_after_rotation() {
         "mac2 must be populated with cookie"
     );
 
-    // Rotate the server's cookie secret without delivering the initiation yet.
+    // Rotate the server's cookie secret; the old cookie must no longer be
+    // accepted (strict 2-minute cookie lifetime).
     p.now = 120_001;
     let mut server_tick = Vec::new();
     p.s.tick(120_001, &mut server_tick);
-
-    // The old cookie is still valid for one rotation (previous secret).
     let mut out = Vec::new();
     p.s.handle_datagram(120_001, p.c_addr, &init, &mut out)
         .unwrap();
-    let resp = data_actions(&out)
+    assert!(
+        !data_actions(&out)
+            .iter()
+            .any(|d| d.len() == 92 && d[0] == 2),
+        "old cookie MAC2 must not produce a handshake response"
+    );
+    let cookie_reply = data_actions(&out)
         .into_iter()
-        .find(|d| d.len() == 92 && d[0] == 2)
-        .expect("handshake response after rotation");
-    let mut out2 = Vec::new();
-    p.c.handle_datagram(120_001, p.s_addr, &resp, &mut out2)
+        .find(|d| d.len() == 64 && d[0] == 3)
+        .expect("server must issue a fresh cookie reply");
+    assert_eq!(p.s.stats().cookies_sent, 2);
+
+    // Deliver the fresh cookie to the client and queue new traffic; the client
+    // immediately sends a new initiation using the rotated cookie.
+    p.now = 120_001;
+    let mut client_out = Vec::new();
+    p.c.handle_datagram(120_001, p.s_addr, &cookie_reply, &mut client_out)
         .unwrap();
+    let pkt = ipv4([10, 99, 0, 1], [10, 99, 0, 2], b"after-rotation");
+    let mut actions = Vec::new();
+    p.c.send_ip_packet(120_001, &pkt, &mut actions).unwrap();
+    p.pump(true, actions);
     assert!(p.c.peer_is_established(0));
-    // Flush queued packet/confirmation to the server.
-    p.pump(true, out2);
     assert!(p.s.peer_is_established(0));
-    assert!(p.delivered_s.iter().any(|(_, pkt)| pkt.ends_with(b"hello")));
+    assert!(p
+        .delivered_s
+        .iter()
+        .any(|(_, pkt)| pkt.ends_with(b"after-rotation")));
 }
 
 #[test]
@@ -528,13 +543,14 @@ fn handshake_response_wrong_receiver_index_and_replay() {
         .find(|d| d[0] == 2)
         .unwrap();
 
-    // Wrong receiver_index -> UnknownPeer.
+    // Corrupting receiver_index also breaks MAC1, which is checked before
+    // peer/session lookup.
     let mut bad = resp.clone();
     bad[8] ^= 0x01;
     let mut out = Vec::new();
     assert_eq!(
         p.c.handle_datagram(100, p.s_addr, &bad, &mut out),
-        Err(EngineError::UnknownPeer)
+        Err(EngineError::InvalidMac1)
     );
 
     // Valid response establishes the session.
@@ -1182,10 +1198,17 @@ fn send_actions_carry_tcp_observation_and_preserve_dscp_ecn() {
         .expect("expected encrypted transport datagram");
     match data_action {
         Action::SendDatagram {
-            plaintext_len, tcp, ..
+            plaintext_len,
+            tcp,
+            tos,
+            ..
         } => {
             assert_eq!(*plaintext_len, pkt.len());
             assert!(tcp.is_some(), "TCP metadata must be attached to the action");
+            assert_eq!(
+                *tos, 1,
+                "outer transport DSCP must be 0 with inner ECN copied (ECT(1) -> 1)"
+            );
         }
         _ => unreachable!(),
     }
@@ -1208,6 +1231,56 @@ fn send_actions_carry_tcp_observation_and_preserve_dscp_ecn() {
             ..
         } if *plaintext_len == udp.len()
     )));
+}
+
+#[test]
+fn handshake_tos_and_ecn_copy_helpers() {
+    let mut p = Pair::new(false, None);
+    let pkt = ipv4([10, 99, 0, 1], [10, 99, 0, 2], b"ecn");
+    let mut actions = Vec::new();
+    p.c.send_ip_packet(0, &pkt, &mut actions).unwrap();
+    let handshake = actions
+        .iter()
+        .find(|a| matches!(a, Action::SendDatagram { data, .. } if data[0] == 1))
+        .expect("handshake initiation");
+    match handshake {
+        Action::SendDatagram { tos, .. } => assert_eq!(*tos, 0x88),
+        _ => unreachable!(),
+    }
+    p.pump(true, actions);
+
+    let mut inner = ipv4([10, 99, 0, 1], [10, 99, 0, 2], b"data");
+    inner[1] = 0xB9; // DSCP EF + ECN ECT(1)
+    let mut data_actions = Vec::new();
+    p.c.send_ip_packet(10, &inner, &mut data_actions).unwrap();
+    let transport = data_actions
+        .iter()
+        .find(|a| matches!(a, Action::SendDatagram { plaintext_len, .. } if *plaintext_len > 0))
+        .expect("transport datagram");
+    match transport {
+        Action::SendDatagram { tos, .. } => assert_eq!(*tos, 1),
+        _ => unreachable!(),
+    }
+
+    assert_eq!(ip_ecn(&inner), 1);
+    let mut v4 = inner.clone();
+    apply_ip_ecn(&mut v4, 2);
+    assert_eq!(ip_ecn(&v4), 2);
+    assert_eq!(v4[1] & !0x03, 0xB8, "inner DSCP bits must be preserved");
+
+    let mut v6 = ipv6([0xfd; 16], [0xfe; 16], b"v6");
+    v6[0] = 0x6B; // version 6 + upper TC nibble 0xB
+    v6[1] = 0x90; // TC 0xB9: ECN = 1
+    assert_eq!(ip_ecn(&v6), 1);
+    apply_ip_ecn(&mut v6, 3);
+    assert_eq!(ip_ecn(&v6), 3);
+    assert_eq!(v6[1], 0xB0, "IPv6 traffic class DSCP bits preserved");
+
+    let short = [0x45u8];
+    assert_eq!(ip_ecn(&short), 0);
+    let mut short_mut = short.to_vec();
+    apply_ip_ecn(&mut short_mut, 3);
+    assert_eq!(short_mut, short);
 }
 
 #[test]

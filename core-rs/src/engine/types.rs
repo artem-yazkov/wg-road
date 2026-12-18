@@ -48,6 +48,8 @@ pub enum Action {
         /// Parsed TCP metadata when this datagram carries inner TCP data,
         /// used by the runtime for analytics without copying the full packet.
         tcp: Option<crate::tcp::TcpPacket>,
+        /// Outer IPv4 TOS / IPv6 traffic-class byte (DSCP + ECN).
+        tos: u8,
     },
     /// `DeliverPacket` variant.
     DeliverPacket {

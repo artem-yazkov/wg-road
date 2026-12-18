@@ -43,6 +43,7 @@ pub(super) struct RxDatagram {
     pub(super) buf: Vec<u8>,
     pub(super) len: usize,
     pub(super) gso: usize,
+    pub(super) tos: u8,
 }
 
 impl RxDatagram {
@@ -235,6 +236,11 @@ struct Decrypted {
     peer_global: usize,
 }
 
+fn apply_outer_ecn(datagram: &mut RxDatagram, off: usize, plain_len: usize) {
+    let ecn = datagram.tos & 0x03;
+    crate::engine::apply_ip_ecn(&mut datagram.buf[off..off + plain_len], ecn);
+}
+
 fn route_fallback_shard(segment: &[u8], workers: usize) -> usize {
     let shard = match segment.first().copied() {
         Some(2) if segment.len() >= 12 => {
@@ -269,7 +275,8 @@ fn rx_lane_loop(
     let lane_batch = tuning::rx_batch();
     let writer_count = tun_writers.writer_count();
     let mut writer_batches: Vec<Vec<TunPacket>> = (0..writer_count).map(|_| Vec::new()).collect();
-    let mut fallback: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut fallback: Vec<Vec<(SocketAddr, Vec<u8>, u8)>> =
+        (0..workers).map(|_| Vec::new()).collect();
     let mut datagrams: Vec<Option<RxDatagram>> = Vec::new();
     let mut decrypted: Vec<Decrypted> = Vec::new();
     let mut replay_groups: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -322,6 +329,7 @@ fn rx_lane_loop(
                 continue;
             };
             let src = dg.src;
+            let outer_tos = dg.tos;
             let len = dg.len.min(dg.buf.len());
             let gso = dg.gso;
             let mut off = 0usize;
@@ -333,7 +341,7 @@ fn rx_lane_loop(
                     .flatten()
                 else {
                     let shard = route_fallback_shard(segment, workers);
-                    fallback[shard].push((src, segment.to_vec()));
+                    fallback[shard].push((src, segment.to_vec(), outer_tos));
                     off += seg_len;
                     continue;
                 };
@@ -345,7 +353,7 @@ fn rx_lane_loop(
                 }
                 let Some(entry) = cached_session else {
                     let shard = session_fallback_shard(ridx, workers);
-                    fallback[shard].push((src, segment.to_vec()));
+                    fallback[shard].push((src, segment.to_vec(), outer_tos));
                     off += seg_len;
                     continue;
                 };
@@ -355,7 +363,7 @@ fn rx_lane_loop(
                     || now_ms.saturating_sub(epoch.created_ms) >= REJECT_AFTER_TIME_MS
                 {
                     let shard = session_fallback_shard(ridx, workers);
-                    fallback[shard].push((src, segment.to_vec()));
+                    fallback[shard].push((src, segment.to_vec(), outer_tos));
                     off += seg_len;
                     continue;
                 }
@@ -510,6 +518,11 @@ fn rx_lane_loop(
             while r < ready.len() && ready[r].0 == di {
                 r += 1;
             }
+            if let Some(dg) = datagrams[di].as_mut() {
+                for &(_, off, plain_len, _) in &ready[first..r] {
+                    apply_outer_ecn(dg, off, plain_len);
+                }
+            }
             let Some(dg) = datagrams[di].take() else {
                 continue;
             };
@@ -585,6 +598,7 @@ mod tests {
             buf: vec![0; 10],
             len: 10,
             gso: 0,
+            tos: 0,
         };
         assert_eq!(plain.segment_count(), 1);
         let gro = RxDatagram {
@@ -592,6 +606,7 @@ mod tests {
             buf: vec![0; 250],
             len: 250,
             gso: 100,
+            tos: 0,
         };
         assert_eq!(gro.segment_count(), 3);
     }
@@ -628,6 +643,7 @@ mod tests {
                 buf: vec![0xAA; 2048],
                 len: 2048,
                 gso: 0,
+                tos: 0,
             }],
         };
         lanes.send_batch(0, make_batch(), &drops);
@@ -637,6 +653,35 @@ mod tests {
         let recycled = pool.take_batch(8);
         assert_eq!(recycled.len(), 1);
         assert!(recycled[0].is_empty());
+    }
+
+    #[test]
+    fn outer_ecn_is_copied_into_inner_ipv4_and_ipv6_packets() {
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[1] = 0xB8;
+        let mut dg = RxDatagram {
+            src: "127.0.0.1:1".parse().unwrap(),
+            buf: v4,
+            len: 20,
+            gso: 0,
+            tos: 0x03,
+        };
+        apply_outer_ecn(&mut dg, 0, 20);
+        assert_eq!(dg.buf[1], 0xBB);
+
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[1] = 0x90;
+        let mut dg6 = RxDatagram {
+            src: "127.0.0.1:1".parse().unwrap(),
+            buf: v6,
+            len: 40,
+            gso: 0,
+            tos: 0x02,
+        };
+        apply_outer_ecn(&mut dg6, 0, 40);
+        assert_eq!(dg6.buf[1], 0xA0);
     }
 
     #[test]

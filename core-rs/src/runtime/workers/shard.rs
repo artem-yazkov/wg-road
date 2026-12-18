@@ -1,7 +1,7 @@
 //! Shard worker loop, handshake preprocessing worker and shard task dispatch.
 
 use super::super::handshake::HandshakeQueue;
-use super::super::io::SendBatchScratch;
+use super::super::io::{SendBatchScratch, UdpPayload};
 use super::super::uapi::{DynamicState, PeerMetricsStore, ShardTask, UapiPeerMetrics};
 use super::super::SharedIdentity;
 use super::crypto::{CryptoJob, CryptoPool, CryptoResult};
@@ -43,7 +43,7 @@ const UDP_SEND_FLUSH_BATCH: usize = 128;
 
 #[allow(clippy::too_many_arguments)]
 fn flush_udp_batch(
-    udp_batch: &mut Vec<(SocketAddr, Vec<u8>)>,
+    udp_batch: &mut Vec<(SocketAddr, UdpPayload)>,
     send_meta: &mut Vec<SendMeta>,
     send_scratch: &mut SendBatchScratch,
     shared: &WorkerShared,
@@ -78,10 +78,10 @@ fn flush_udp_batch(
             });
         }
     }
-    for (_, mut data) in udp_batch.drain(..) {
-        data.clear();
+    for (_, mut payload) in udp_batch.drain(..) {
+        payload.data.clear();
         if tx_pool.len() < 256 {
-            tx_pool.push(data);
+            tx_pool.push(payload.data);
         }
     }
     send_meta.clear();
@@ -105,22 +105,22 @@ pub(super) struct WorkerShared {
 
 fn prepare_udp_jobs(
     engine: &mut Engine,
-    items: Vec<(SocketAddr, Vec<u8>)>,
+    items: Vec<(SocketAddr, Vec<u8>, u8)>,
     start: Instant,
     actions: &mut Vec<Action>,
 ) -> Vec<CryptoJob> {
     let now_ms = start.elapsed().as_millis() as u64;
-    let all_transport = items.iter().all(|(_, data)| data.first() == Some(&4u8));
+    let all_transport = items.iter().all(|(_, data, _)| data.first() == Some(&4u8));
     if !all_transport {
-        for (src, data) in items {
+        for (src, data, tos) in items {
             let now = start.elapsed().as_millis() as u64;
-            let _ = engine.handle_datagram_owned(now, src, data, actions);
+            let _ = engine.handle_datagram_owned_with_tos(now, src, data, Some(tos), actions);
         }
         return Vec::new();
     }
     let mut jobs = Vec::with_capacity(items.len());
-    for (src, data) in items {
-        if let Ok(prep) = engine.prepare_incoming(src, &data) {
+    for (src, data, tos) in items {
+        if let Ok(prep) = engine.prepare_incoming_with_tos(src, &data, Some(tos)) {
             jobs.push(CryptoJob::Decrypt {
                 prep,
                 packet: data,
@@ -232,7 +232,7 @@ fn handle_incoming_delivery(
 
 fn prepare_pending_batches(
     engine: &mut Engine,
-    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
+    pending_rx: &mut Vec<(SocketAddr, Vec<u8>, u8)>,
     pending_tx: &mut Vec<Vec<u8>>,
     pending_tx_recycle: &mut Option<SyncSender<Vec<Vec<u8>>>>,
     start: Instant,
@@ -293,7 +293,7 @@ fn finish_crypto_results(
 #[allow(clippy::too_many_arguments)]
 fn flush_pending_batches(
     engine: &mut Engine,
-    pending_rx: &mut Vec<(SocketAddr, Vec<u8>)>,
+    pending_rx: &mut Vec<(SocketAddr, Vec<u8>, u8)>,
     pending_tx: &mut Vec<Vec<u8>>,
     pending_tx_recycle: &mut Option<SyncSender<Vec<Vec<u8>>>>,
     start: Instant,
@@ -433,12 +433,12 @@ pub(super) fn shard_worker(
     let mut prev_dropped = 0u64;
     let mut published_dropped = 0u64;
     let mut actions: Vec<Action> = Vec::new();
-    let mut udp_batch: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+    let mut udp_batch: Vec<(SocketAddr, UdpPayload)> = Vec::new();
     let mut send_meta: Vec<SendMeta> = Vec::new();
     let mut analytics_events: Vec<AnalyticsEvent> = Vec::new();
     let mut send_scratch = SendBatchScratch::default();
     let mut tx_pool: Vec<Vec<u8>> = Vec::new();
-    let mut pending_rx: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+    let mut pending_rx: Vec<(SocketAddr, Vec<u8>, u8)> = Vec::new();
     let mut pending_tx: Vec<Vec<u8>> = Vec::new();
     let mut pending_tx_recycle: Option<SyncSender<Vec<Vec<u8>>>> = None;
     let mut deliveries: Vec<IncomingDelivery> = Vec::new();
@@ -691,6 +691,7 @@ pub(super) fn shard_worker(
                     data,
                     plaintext_len,
                     tcp,
+                    tos,
                 } => {
                     let meta = match peer {
                         Some(local_peer) if plaintext_len > 0 => local_to_global
@@ -700,7 +701,7 @@ pub(super) fn shard_worker(
                             .map(|global| (local_peer, global, plaintext_len, tcp)),
                         _ => None,
                     };
-                    udp_batch.push((dest, data));
+                    udp_batch.push((dest, UdpPayload { data, tos }));
                     send_meta.push(meta);
                     if udp_batch.len() >= UDP_SEND_FLUSH_BATCH {
                         flush_udp_batch(

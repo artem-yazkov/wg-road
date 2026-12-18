@@ -82,6 +82,7 @@ pub(super) struct TxEncryptJob {
     encrypt_end: usize,
     plaintext_len: usize,
     parse_tcp: bool,
+    tos: u8,
 }
 
 pub(super) struct TxEncryptResult {
@@ -116,7 +117,12 @@ fn execute_tx_job(mut job: TxEncryptJob) -> TxEncryptResult {
                 endpoint: job.endpoint,
                 plaintext_len: job.plaintext_len,
                 tcp,
-                packet: Some(OutPacket::new(job.buf, job.header_start, out_len)),
+                packet: Some(OutPacket::new_with_tos(
+                    job.buf,
+                    job.header_start,
+                    out_len,
+                    job.tos,
+                )),
                 recycle: None,
             }
         }
@@ -238,6 +244,7 @@ impl TxContext {
                 self.packet_pool.give_one(item.packet);
                 continue;
             }
+            let tos = crate::engine::ip_ecn(&item.packet[body_start..body_end]);
             let pad_len = (16 - (plaintext_len % 16)) % 16;
             let padded_len = plaintext_len + pad_len;
             if padded_len + 32 > 65535 {
@@ -272,6 +279,7 @@ impl TxContext {
                 encrypt_end,
                 plaintext_len,
                 parse_tcp: self.tcp_analytics,
+                tos,
             });
         }
         self.flush_fallback(scratch);

@@ -114,11 +114,6 @@ pub(crate) fn parse_set_lines(lines: &[String]) -> Result<UapiSetRequest, String
                     return Err(format!("unsupported protocol_version: {value}"));
                 }
             }
-            "update_only" => {
-                if parse_uapi_bool(value) {
-                    return Err("update_only is not supported at runtime".to_string());
-                }
-            }
             "replace_peers" => {
                 replace_peers = parse_uapi_bool(value);
             }
@@ -136,7 +131,12 @@ pub(crate) fn parse_set_lines(lines: &[String]) -> Result<UapiSetRequest, String
                     keepalive: None,
                     keepalive_set: false,
                     remove: false,
+                    update_only: false,
                 });
+            }
+            "update_only" => {
+                let b = current.as_mut().ok_or("update_only without public_key")?;
+                b.update_only = parse_uapi_bool(value);
             }
             "preshared_key" => {
                 let b = current.as_mut().ok_or("preshared_key without public_key")?;
@@ -202,6 +202,7 @@ pub(crate) struct UapiPeerBuilder {
     pub(crate) keepalive: Option<u16>,
     pub(crate) keepalive_set: bool,
     pub(crate) remove: bool,
+    pub(crate) update_only: bool,
 }
 
 impl Drop for UapiPeerBuilder {

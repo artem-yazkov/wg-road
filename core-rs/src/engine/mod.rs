@@ -23,13 +23,14 @@ use crate::handshake::{
 use crate::ipnet::RouteTable;
 use crate::messages::{
     message_type, CookieReply, HandshakeInit, HandshakeResponse, TransportData, MAC1_OFFSET_INIT,
-    MAC2_OFFSET_INIT,
+    MAC1_OFFSET_RESPONSE, MAC2_OFFSET_INIT, MAC2_OFFSET_RESPONSE,
 };
 use crate::session::{Session, TransportError};
 use crate::tcp::Ipv6FragmentReassembler;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub struct Engine {
     index_mask: u32,
     under_load: bool,
     auto_under_load: bool,
-    cookie: CookieState,
+    cookie: Arc<Mutex<CookieState>>,
     last_ts: [u8; 12],
     stats: Stats,
     tcp_fragments: Ipv6FragmentReassembler,
@@ -119,6 +120,36 @@ pub fn ip_source(packet: &[u8]) -> Option<IpAddr> {
             Some(IpAddr::V6(Ipv6Addr::from(b)))
         }
         _ => None,
+    }
+}
+
+/// Extract the ECN bits (0..=3) from an inner IPv4/IPv6 packet.
+pub fn ip_ecn(packet: &[u8]) -> u8 {
+    if packet.is_empty() {
+        return 0;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => packet[1] & 0x03,
+        6 if packet.len() >= 40 => (packet[1] >> 4) & 0x03,
+        _ => 0,
+    }
+}
+
+/// Copy outer ECN bits (0..=3) into the inner IPv4/IPv6 packet, preserving
+/// the inner DSCP bits. Non-IP and truncated packets are left unchanged.
+pub fn apply_ip_ecn(packet: &mut [u8], ecn: u8) {
+    let ecn = ecn & 0x03;
+    if packet.is_empty() {
+        return;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => {
+            packet[1] = (packet[1] & !0x03) | ecn;
+        }
+        6 if packet.len() >= 40 => {
+            packet[1] = (packet[1] & !0x30) | (ecn << 4);
+        }
+        _ => {}
     }
 }
 
@@ -177,6 +208,7 @@ fn send_transport_packet(
         data,
         plaintext_len: plaintext.len(),
         tcp,
+        tos: ip_ecn(plaintext),
     });
     Ok(())
 }
@@ -232,12 +264,23 @@ fn flush_peer_queue(
 impl Engine {
     /// Create a new engine with a local private key and cookie/under-load mode.
     pub fn new(private_key: Key32, under_load: bool) -> Result<Self, EngineError> {
+        let cookie = Arc::new(Mutex::new(
+            CookieState::new(0).map_err(|_| EngineError::Random)?,
+        ));
+        Self::new_with_cookie(private_key, under_load, 0, cookie)
+    }
+
+    fn new_with_cookie(
+        private_key: Key32,
+        under_load: bool,
+        _shard_id: u8,
+        cookie: Arc<Mutex<CookieState>>,
+    ) -> Result<Self, EngineError> {
         let local_public = if private_key == [0u8; 32] {
             [0u8; 32]
         } else {
             crate::crypto::public_key(&private_key)
         };
-        let cookie = CookieState::new(0).map_err(|_| EngineError::Random)?;
         Ok(Self {
             local_private: private_key,
             local_public,
@@ -275,7 +318,21 @@ impl Engine {
         under_load: bool,
         shard_id: u8,
     ) -> Result<Self, EngineError> {
-        let mut e = Self::new(private_key, under_load)?;
+        let cookie = Arc::new(Mutex::new(
+            CookieState::new(0).map_err(|_| EngineError::Random)?,
+        ));
+        Self::new_sharded_with_cookie(private_key, under_load, shard_id, cookie)
+    }
+
+    /// Create a sharded engine sharing cookie/under-load state with the
+    /// runtime handshake gate and all other shard engines.
+    pub(crate) fn new_sharded_with_cookie(
+        private_key: Key32,
+        under_load: bool,
+        shard_id: u8,
+        cookie: Arc<Mutex<CookieState>>,
+    ) -> Result<Self, EngineError> {
+        let mut e = Self::new_with_cookie(private_key, under_load, shard_id, cookie)?;
         e.index_prefix = (shard_id as u32) << 24;
         e.index_mask = 0x00ff_ffff;
         Ok(e)
@@ -352,8 +409,10 @@ impl Engine {
         }
     }
 
-    fn effective_under_load(&mut self, src: SocketAddr, now_ms: u64) -> bool {
+    fn effective_under_load(&self, src: SocketAddr, now_ms: u64) -> bool {
         self.cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .under_load(self.under_load, self.auto_under_load, src, now_ms)
     }
 
@@ -408,6 +467,7 @@ impl Engine {
             last_handshake_completed_ms: None,
             last_timestamp_received: [0u8; 12],
             cookie: None,
+            last_mac1: None,
             current: None,
             previous: None,
             next: None,
@@ -656,7 +716,7 @@ impl Engine {
             }
             if peer.attempt_started_ms.is_none() {
                 if let Some(cur) = peer.current.as_ref() {
-                    if !peer.give_up && (cur.is_initiator || persistent) {
+                    if !peer.give_up && cur.is_initiator {
                         add(cur.created_ms.saturating_add(REKEY_AFTER_TIME_MS));
                     }
                 }
@@ -783,11 +843,24 @@ impl Engine {
     }
 
     fn rotate_cookie_secret(&mut self, now_ms: u64) {
-        self.cookie.rotate(now_ms);
+        self.cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rotate(now_ms);
     }
 
-    fn cookie_values(&self, src: SocketAddr) -> ([u8; 16], [u8; 16]) {
-        self.cookie.values(src)
+    fn cookie_value(&self, src: SocketAddr) -> [u8; 16] {
+        self.cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .value(src)
+    }
+
+    fn allow_cookie_reply(&self, src: SocketAddr, now_ms: u64) -> bool {
+        self.cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .allow_cookie_reply(src, now_ms)
     }
 }
 

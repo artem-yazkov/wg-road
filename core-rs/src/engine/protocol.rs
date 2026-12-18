@@ -96,8 +96,11 @@ impl Engine {
                     self.initiator_map.remove(&old.sender_index);
                 }
                 self.initiator_map.insert(sender_index, peer_idx);
+                let mut last_mac1 = [0u8; 16];
+                last_mac1.copy_from_slice(&msg[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16]);
                 let peer = &mut self.peers[peer_idx];
                 peer.initiator = Some(state);
+                peer.last_mac1 = Some(last_mac1);
                 peer.last_init_sent_ms = Some(now_ms);
                 peer.retry_at_ms = Some(now_ms + REKEY_TIMEOUT_MS + jitter);
                 peer.attempt_started_ms.get_or_insert(now_ms);
@@ -108,6 +111,7 @@ impl Engine {
                     data: msg,
                     plaintext_len: 0,
                     tcp: None,
+                    tos: HANDSHAKE_TOS,
                 });
             }
             Err(_) => {
@@ -203,6 +207,12 @@ impl Engine {
             self.total_queued += 1;
             self.stats.queued += 1;
             let restart_attempt = self.peers[idx].give_up;
+            // A newly queued packet explicitly resets the handshake attempt
+            // timer while preserving the REKEY_TIMEOUT initiation rate limit.
+            if restart_attempt || self.peers[idx].attempt_started_ms.is_some() {
+                self.peers[idx].attempt_started_ms = Some(now_ms);
+                self.peers[idx].give_up = false;
+            }
             self.trigger_handshake(idx, now_ms, out, restart_attempt);
             self.schedule_peer(idx, now_ms);
             Ok(idx)
@@ -233,12 +243,23 @@ impl Engine {
         &mut self,
         now_ms: u64,
         src: SocketAddr,
+        data: Vec<u8>,
+        out: &mut Vec<Action>,
+    ) -> Result<(), EngineError> {
+        self.handle_datagram_owned_with_tos(now_ms, src, data, None, out)
+    }
+
+    pub(crate) fn handle_datagram_owned_with_tos(
+        &mut self,
+        now_ms: u64,
+        src: SocketAddr,
         mut data: Vec<u8>,
+        outer_tos: Option<u8>,
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
         match message_type(&data).ok_or(EngineError::InvalidMessage)? {
             crate::messages::MSG_TRANSPORT_DATA => {
-                self.handle_transport_owned(now_ms, src, &mut data, out)
+                self.handle_transport_owned(now_ms, src, &mut data, outer_tos, out)
             }
             _ => self.handle_datagram(now_ms, src, &data, out),
         }
@@ -257,11 +278,9 @@ impl Engine {
         }
         if self.effective_under_load(src, now_ms) {
             self.rotate_cookie_secret(now_ms);
-            let (cur, prev) = self.cookie_values(src);
-            let valid = verify_mac2(&cur, data, MAC2_OFFSET_INIT)
-                || verify_mac2(&prev, data, MAC2_OFFSET_INIT);
-            if !valid {
-                if !self.cookie.allow_cookie_reply(src, now_ms) {
+            let cur = self.cookie_value(src);
+            if !verify_mac2(&cur, data, MAC2_OFFSET_INIT) {
+                if !self.allow_cookie_reply(src, now_ms) {
                     self.stats.dropped += 1;
                     return Ok(());
                 }
@@ -277,6 +296,7 @@ impl Engine {
                     data: reply.encode(),
                     plaintext_len: 0,
                     tcp: None,
+                    tos: HANDSHAKE_TOS,
                 });
                 return Ok(());
             }
@@ -322,12 +342,17 @@ impl Engine {
         let local_public = self.local_public;
         let ts = rstate.timestamp;
         let sender_index = self.allocate_index().ok_or(EngineError::Random)?;
-        let psk = {
+        let (psk, cookie) = {
             let peer = &self.peers[peer_idx];
             if ts <= peer.last_timestamp_received {
                 return Err(EngineError::Replay);
             }
-            peer.psk
+            let cookie = peer
+                .cookie
+                .as_ref()
+                .filter(|c| c.expires_ms > now_ms)
+                .map(|c| c.value);
+            (peer.psk, cookie)
         };
         let (keys, resp) = create_response(
             &rstate,
@@ -335,7 +360,7 @@ impl Engine {
             &local_public,
             &psk,
             sender_index,
-            None,
+            cookie.as_ref(),
         )
         .map_err(|_| EngineError::Handshake)?;
         let session = Session::new(
@@ -349,6 +374,9 @@ impl Engine {
         let new_next_idx = session.local_index;
         {
             let peer = &mut self.peers[peer_idx];
+            let mut last_mac1 = [0u8; 16];
+            last_mac1.copy_from_slice(&resp[MAC1_OFFSET_RESPONSE..MAC1_OFFSET_RESPONSE + 16]);
+            peer.last_mac1 = Some(last_mac1);
             peer.last_timestamp_received = ts;
             peer.endpoint = Some(src);
             // Store pending responder session; it activates on the first authenticated transport packet.
@@ -379,6 +407,7 @@ impl Engine {
             data: resp,
             plaintext_len: 0,
             tcp: None,
+            tos: HANDSHAKE_TOS,
         });
         Ok(())
     }
@@ -391,6 +420,34 @@ impl Engine {
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
         let msg = HandshakeResponse::parse(data).ok_or(EngineError::InvalidMessage)?;
+        if !verify_mac1(&self.local_public, data, MAC1_OFFSET_RESPONSE) {
+            return Err(EngineError::InvalidMac1);
+        }
+        if self.effective_under_load(src, now_ms) {
+            self.rotate_cookie_secret(now_ms);
+            let cur = self.cookie_value(src);
+            if !verify_mac2(&cur, data, MAC2_OFFSET_RESPONSE) {
+                if !self.allow_cookie_reply(src, now_ms) {
+                    self.stats.dropped += 1;
+                    return Ok(());
+                }
+                let mut last_mac1 = [0u8; 16];
+                last_mac1.copy_from_slice(&data[MAC1_OFFSET_RESPONSE..MAC1_OFFSET_RESPONSE + 16]);
+                let reply =
+                    try_create_cookie_reply(&self.local_public, msg.sender_index, &last_mac1, &cur)
+                        .map_err(|_| EngineError::Handshake)?;
+                self.stats.cookies_sent += 1;
+                out.push(Action::SendDatagram {
+                    peer: None,
+                    dest: src,
+                    data: reply.encode(),
+                    plaintext_len: 0,
+                    tcp: None,
+                    tos: HANDSHAKE_TOS,
+                });
+                return Ok(());
+            }
+        }
         let peer_idx = *self
             .initiator_map
             .get(&msg.receiver_index)
@@ -484,19 +541,20 @@ impl Engine {
 
     fn handle_cookie_reply(&mut self, now_ms: u64, data: &[u8]) -> Result<(), EngineError> {
         let msg = CookieReply::parse(data).ok_or(EngineError::InvalidMessage)?;
-        let peer_idx = *self
+        let peer_idx = self
             .initiator_map
             .get(&msg.receiver_index)
+            .copied()
+            .or_else(|| {
+                self.session_map
+                    .get(&msg.receiver_index)
+                    .map(|sref| sref.peer)
+            })
             .ok_or(EngineError::UnknownPeer)?;
         let (remote_public, last_mac1) = {
             let peer = &self.peers[peer_idx];
-            let init = peer.initiator.as_ref().ok_or(EngineError::Handshake)?;
-            if init.message.len() < MAC1_OFFSET_INIT + 16 {
-                return Err(EngineError::InvalidMessage);
-            }
-            let mut m = [0u8; 16];
-            m.copy_from_slice(&init.message[MAC1_OFFSET_INIT..MAC1_OFFSET_INIT + 16]);
-            (peer.public_key, m)
+            let last_mac1 = peer.last_mac1.ok_or(EngineError::Handshake)?;
+            (peer.public_key, last_mac1)
         };
         let cookie = decrypt_cookie_reply(&remote_public, &last_mac1, &msg)
             .map_err(|_| EngineError::Handshake)?;
@@ -515,7 +573,7 @@ impl Engine {
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
         let mut packet = data.to_vec();
-        self.handle_transport_owned(now_ms, src, &mut packet, out)
+        self.handle_transport_owned(now_ms, src, &mut packet, None, out)
     }
 
     fn handle_transport_owned(
@@ -523,6 +581,7 @@ impl Engine {
         now_ms: u64,
         src: SocketAddr,
         data: &mut Vec<u8>,
+        outer_tos: Option<u8>,
         out: &mut Vec<Action>,
     ) -> Result<(), EngineError> {
         let ridx = TransportData::parse(data)
@@ -596,6 +655,9 @@ impl Engine {
             peer.last_handshake_completed_ms = Some(now_ms);
             peer.handshakes += 1;
             self.stats.handshakes += 1;
+        }
+        if let Some(tos) = outer_tos {
+            apply_ip_ecn(data, tos & 0x03);
         }
         let source_allowed = if data.is_empty() {
             true
@@ -749,9 +811,7 @@ impl Engine {
                 }
                 if peer.attempt_started_ms.is_none() && !peer.give_up {
                     if let Some(cur) = peer.current.as_ref() {
-                        if (cur.is_initiator || persistent)
-                            && cur.age_ms(now_ms) >= REKEY_AFTER_TIME_MS
-                        {
+                        if cur.is_initiator && cur.age_ms(now_ms) >= REKEY_AFTER_TIME_MS {
                             do_rekey = true;
                         }
                     }

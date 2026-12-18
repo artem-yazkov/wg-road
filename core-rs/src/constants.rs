@@ -38,3 +38,6 @@ pub const MAX_WORKERS: usize = 64;
 pub const SHARD_TASK_QUEUE_CAPACITY: usize = 4096;
 /// Bounded capacity for the handshake preprocessing queue.
 pub const HANDSHAKE_QUEUE_CAPACITY: usize = 1024;
+
+/// DSCP AF41 / ECN 0 TOS/traffic-class byte for handshake messages.
+pub(crate) const HANDSHAKE_TOS: u8 = 0x88;

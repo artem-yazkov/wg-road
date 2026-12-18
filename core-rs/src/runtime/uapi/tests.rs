@@ -192,13 +192,63 @@ fn uapi_rejects_unsupported_global_keys_and_accepts_supported_ones() {
         let err = ctx.handle_set(&lines(&[bad])).unwrap_err();
         assert!(!err.is_empty(), "{bad} must be rejected");
     }
+    ctx.handle_set(&lines(&["fwmark=1", "protocol_version=1"]))
+        .unwrap();
+    assert!(ctx.handle_get().unwrap().contains("fwmark=1"));
+}
+
+#[test]
+fn uapi_update_only_updates_existing_peer_and_skips_missing_peer() {
+    let ctx = test_uapi_context();
+    let pk_existing = key_hex(0x11);
+    let pk_missing = key_hex(0x22);
+    let ep: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+
+    // Create one peer normally.
     ctx.handle_set(&lines(&[
-        "fwmark=1",
-        "protocol_version=1",
-        "update_only=false",
+        &format!("public_key={pk_existing}"),
+        "allowed_ip=10.10.0.1/32",
     ]))
     .unwrap();
-    assert!(ctx.handle_get().unwrap().contains("fwmark=1"));
+
+    // update_only for a missing peer must be ignored rather than rejected or
+    // creating the peer.
+    ctx.handle_set(&lines(&[
+        &format!("public_key={pk_missing}"),
+        "update_only=true",
+        "allowed_ip=10.10.0.2/32",
+        &format!("endpoint={ep}"),
+    ]))
+    .unwrap();
+    let out = ctx.handle_get().unwrap();
+    assert!(!out.contains(&pk_missing));
+    assert!(out.contains(&pk_existing));
+
+    // update_only for an existing peer updates its fields.
+    ctx.handle_set(&lines(&[
+        &format!("public_key={pk_existing}"),
+        "update_only=true",
+        &format!("endpoint={ep}"),
+        "persistent_keepalive_interval=25",
+        "allowed_ip=10.10.0.3/32",
+    ]))
+    .unwrap();
+    let out = ctx.handle_get().unwrap();
+    assert!(out.contains(&format!("endpoint={ep}")));
+    assert!(out.contains("persistent_keepalive_interval=25"));
+    assert!(out.contains("allowed_ip=10.10.0.3/32"));
+    assert!(out.contains("allowed_ip=10.10.0.1/32"));
+
+    // replace_peers with update_only must not create a new peer.
+    ctx.handle_set(&lines(&[
+        "replace_peers=true",
+        &format!("public_key={pk_missing}"),
+        "update_only=true",
+    ]))
+    .unwrap();
+    let out = ctx.handle_get().unwrap();
+    assert!(!out.contains(&pk_existing));
+    assert!(!out.contains(&pk_missing));
 }
 
 #[test]

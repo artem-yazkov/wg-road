@@ -39,7 +39,7 @@ use super::{
 };
 use crate::constants::*;
 use crate::crypto::Key32;
-use crate::engine::{Engine, PeerConfig, Stats};
+use crate::engine::{CookieState, Engine, PeerConfig, Stats};
 use crate::ipnet::RouteTable;
 use crate::tcp::AnalyticsSnapshot;
 use std::collections::HashMap;
@@ -524,15 +524,30 @@ fn event_loop(
     .map_err(|e| format!("spawn RX crypto pool: {e}"))?;
     threads.rx_crypto_handles = rx_crypto_handles;
 
+    let shared_cookie = match CookieState::new(start.elapsed().as_millis() as u64) {
+        Ok(cookie) => Arc::new(Mutex::new(cookie)),
+        Err(e) => {
+            let msg = format!("init cookie state: {e:?}");
+            let _ = ready.send(Err(msg.clone()));
+            return Err(msg);
+        }
+    };
+
     // Spawn shard workers.
     for shard in 0..workers {
-        let mut engine = match Engine::new_sharded(*local_private, false, shard as u8) {
+        let mut engine = match Engine::new_sharded_with_cookie(
+            *local_private,
+            config.under_load,
+            shard as u8,
+            shared_cookie.clone(),
+        ) {
             Ok(engine) => engine,
             Err(e) => {
                 let _ = ready.send(Err(format!("create engine: {e:?}")));
                 return Err(format!("create engine: {e:?}"));
             }
         };
+        engine.set_auto_under_load(config.auto_under_load);
         for peer in &shard_peers[shard] {
             if let Err(e) = engine.add_peer(PeerConfig {
                 public_key: peer.public_key,
@@ -613,11 +628,11 @@ fn event_loop(
     threads.rx_lane_handles = rx_lane_handles;
 
     // Spawn handshake preprocessing workers.
-    let gate = match HandshakeGate::new(
+    let gate = match HandshakeGate::new_with_cookie(
         identity.clone(),
         config.under_load,
         config.auto_under_load,
-        start.elapsed().as_millis() as u64,
+        shared_cookie.clone(),
     ) {
         Ok(gate) => Arc::new(gate),
         Err(e) => {

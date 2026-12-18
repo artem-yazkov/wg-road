@@ -451,6 +451,9 @@ impl UapiContext {
                     if b.remove {
                         continue;
                     }
+                    if b.update_only {
+                        continue;
+                    }
                     let pk = b.public_key.ok_or("public_key missing")?;
                     if !seen.insert(pk) {
                         return Err("duplicate public_key in replace_peers".to_string());
@@ -547,6 +550,9 @@ impl UapiContext {
                         };
                         Self::stage_update(&mut staged, gid, &old, entry, &mut planned)?;
                     } else {
+                        if b.update_only {
+                            continue;
+                        }
                         let entry = PeerEntry {
                             public_key: pubkey,
                             preshared_key: b.preshared_key,
@@ -874,7 +880,7 @@ pub(super) fn spawn_uapi(
 
 pub(super) enum ShardTask {
     UdpBatch {
-        items: Vec<(SocketAddr, Vec<u8>)>,
+        items: Vec<(SocketAddr, Vec<u8>, u8)>,
     },
     PreparedInit {
         src: SocketAddr,

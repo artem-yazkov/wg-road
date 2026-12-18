@@ -33,6 +33,12 @@ const SOL_UDP: libc::c_int = 17;
 const UDP_SEGMENT: libc::c_int = 103;
 const UDP_GRO: libc::c_int = 104;
 const GRO_CONTROL_LEN: usize = 64;
+const IPPROTO_IP_OPT: libc::c_int = 0;
+const IP_TOS_OPT: libc::c_int = 1;
+const IP_RECVTOS_OPT: libc::c_int = 13;
+const IPPROTO_IPV6_OPT: libc::c_int = 41;
+const IPV6_TCLASS_OPT: libc::c_int = 67;
+const IPV6_RECVTCLASS_OPT: libc::c_int = 66;
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -596,6 +602,20 @@ pub(super) fn bind_udp_reuseport(addr: SocketAddr) -> io::Result<UdpSocket> {
             &one as *const _ as *const _,
             std::mem::size_of_val(&one) as _,
         );
+        // Request per-datagram outer TOS/traffic-class ancillary data so the
+        // runtime can implement RFC 6040 ECN copying.
+        let (tos_level, tos_opt) = if domain == libc::AF_INET {
+            (IPPROTO_IP_OPT, IP_RECVTOS_OPT)
+        } else {
+            (IPPROTO_IPV6_OPT, IPV6_RECVTCLASS_OPT)
+        };
+        let _ = libc::setsockopt(
+            fd,
+            tos_level,
+            tos_opt,
+            &one as *const _ as *const _,
+            std::mem::size_of_val(&one) as _,
+        );
         // Optional socket-buffer tuning; kernel defaults apply if rejected.
         let bufsize: libc::c_int = 8 * 1024 * 1024;
         let _ = libc::setsockopt(
@@ -748,6 +768,52 @@ fn cmsg_gro_size(control: &CmsgControl, controllen: usize) -> Option<usize> {
     None
 }
 
+#[allow(clippy::useless_conversion)]
+fn cmsg_tos(control: &CmsgControl, controllen: usize) -> u8 {
+    let controllen = controllen.min(control.0.len());
+    let mut offset = 0usize;
+    let hdr_len = std::mem::size_of::<libc::cmsghdr>();
+    while offset + hdr_len <= controllen {
+        let mut hdr: libc::cmsghdr = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                control.0.as_ptr().add(offset),
+                &mut hdr as *mut _ as *mut u8,
+                hdr_len,
+            );
+        }
+        let len = usize::try_from(hdr.cmsg_len).unwrap_or(usize::MAX);
+        if len < hdr_len || offset + len > controllen {
+            break;
+        }
+        let is_tos = (hdr.cmsg_level == IPPROTO_IP_OPT && hdr.cmsg_type == IP_TOS_OPT)
+            || (hdr.cmsg_level == IPPROTO_IPV6_OPT && hdr.cmsg_type == IPV6_TCLASS_OPT);
+        if is_tos {
+            let data_off = unsafe { usize::try_from(libc::CMSG_LEN(0)).unwrap_or(usize::MAX) };
+            if len >= data_off + 4 {
+                let mut b = [0u8; 4];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        control.0.as_ptr().add(offset + data_off),
+                        b.as_mut_ptr(),
+                        4,
+                    );
+                }
+                return libc::c_int::from_ne_bytes(b) as u8;
+            }
+            if len > data_off {
+                return unsafe { *control.0.as_ptr().add(offset + data_off) };
+            }
+        }
+        let step = unsafe { usize::try_from(libc::CMSG_SPACE(0)).unwrap_or(0) };
+        if step == 0 {
+            break;
+        }
+        offset += (len + step - 1) & !(step - 1);
+    }
+    0
+}
+
 /// Receive a batch of UDP datagrams into reusable `bufs` without allocating
 /// per-datagram packet copies. `out` is filled with `(source, buffer_index,
 /// offset, length)` (UDP GRO coalesced datagrams are split into their
@@ -828,6 +894,7 @@ pub(super) struct RecvMsg {
     pub(super) buf_idx: usize,
     pub(super) len: usize,
     pub(super) gso: usize,
+    pub(super) tos: u8,
 }
 
 /// Receive a batch of UDP datagrams into caller-owned buffers (using their
@@ -902,11 +969,16 @@ pub(super) fn recv_batch_msgs(
                 Some(g) if g > 0 && g < len => g,
                 _ => 0,
             };
+            let tos = cmsg_tos(
+                &scratch.controls[i],
+                usize::try_from(scratch.msgs[i].msg_hdr.msg_controllen).unwrap_or(usize::MAX),
+            );
             out.push(RecvMsg {
                 src,
                 buf_idx: i,
                 len,
                 gso,
+                tos,
             });
         } else {
             unsafe {
@@ -922,11 +994,30 @@ const MAX_GSO_BYTES: usize = 60_000;
 
 pub(super) trait UdpPacketData {
     fn data(&self) -> &[u8];
+    fn tos(&self) -> u8 {
+        0
+    }
 }
 
 impl UdpPacketData for Vec<u8> {
     fn data(&self) -> &[u8] {
         self
+    }
+}
+
+/// Owned UDP payload with an explicit outer TOS/traffic-class byte.
+pub(super) struct UdpPayload {
+    pub(super) data: Vec<u8>,
+    pub(super) tos: u8,
+}
+
+impl UdpPacketData for UdpPayload {
+    fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn tos(&self) -> u8 {
+        self.tos
     }
 }
 
@@ -936,17 +1027,37 @@ pub(super) struct OutPacket {
     pub(super) buf: Vec<u8>,
     pub(super) start: usize,
     pub(super) len: usize,
+    pub(super) tos: u8,
 }
 
 impl OutPacket {
+    #[cfg(test)]
     pub(super) fn new(buf: Vec<u8>, start: usize, len: usize) -> Self {
-        Self { buf, start, len }
+        Self {
+            buf,
+            start,
+            len,
+            tos: 0,
+        }
+    }
+
+    pub(super) fn new_with_tos(buf: Vec<u8>, start: usize, len: usize, tos: u8) -> Self {
+        Self {
+            buf,
+            start,
+            len,
+            tos,
+        }
     }
 }
 
 impl UdpPacketData for OutPacket {
     fn data(&self) -> &[u8] {
         &self.buf[self.start..self.start + self.len]
+    }
+
+    fn tos(&self) -> u8 {
+        self.tos
     }
 }
 
@@ -960,18 +1071,57 @@ pub(super) struct SendBatchScratch {
     group_counts: Vec<usize>,
     group_starts: Vec<usize>,
     group_lens: Vec<usize>,
+    group_tos: Vec<u8>,
 }
 
-unsafe fn write_gso_cmsg(buf: &mut CmsgControl, gso_size: u16) -> usize {
-    let mut hdr: libc::cmsghdr = std::mem::zeroed();
-    hdr.cmsg_len = libc::CMSG_LEN(2) as _;
-    hdr.cmsg_level = SOL_UDP;
-    hdr.cmsg_type = UDP_SEGMENT;
-    std::ptr::write(buf.0.as_mut_ptr() as *mut libc::cmsghdr, hdr);
+unsafe fn append_cmsg(
+    buf: &mut CmsgControl,
+    offset: usize,
+    level: libc::c_int,
+    ty: libc::c_int,
+    data: &[u8],
+) -> usize {
+    let space = libc::CMSG_SPACE(data.len() as u32) as usize;
+    let len = libc::CMSG_LEN(data.len() as u32) as usize;
+    if offset + space > buf.0.len() {
+        return offset;
+    }
+    let base = buf.0.as_mut_ptr().add(offset);
+    std::ptr::write_bytes(base, 0, space);
+    let hdr = base as *mut libc::cmsghdr;
+    (*hdr).cmsg_len = len as _;
+    (*hdr).cmsg_level = level;
+    (*hdr).cmsg_type = ty;
     let data_off = libc::CMSG_LEN(0) as usize;
-    let bytes = gso_size.to_ne_bytes();
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.0.as_mut_ptr().add(data_off), 2);
-    libc::CMSG_SPACE(2) as usize
+    std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(data_off), data.len());
+    offset + space
+}
+
+unsafe fn write_gso_cmsg(buf: &mut CmsgControl, offset: usize, gso_size: u16) -> usize {
+    append_cmsg(buf, offset, SOL_UDP, UDP_SEGMENT, &gso_size.to_ne_bytes())
+}
+
+unsafe fn write_tos_cmsg(buf: &mut CmsgControl, offset: usize, dest: SocketAddr, tos: u8) -> usize {
+    if tos == 0 {
+        return offset;
+    }
+    let value = tos as libc::c_int;
+    match dest {
+        SocketAddr::V4(_) => append_cmsg(
+            buf,
+            offset,
+            IPPROTO_IP_OPT,
+            IP_TOS_OPT,
+            &value.to_ne_bytes(),
+        ),
+        SocketAddr::V6(_) => append_cmsg(
+            buf,
+            offset,
+            IPPROTO_IPV6_OPT,
+            IPV6_TCLASS_OPT,
+            &value.to_ne_bytes(),
+        ),
+    }
 }
 
 impl SendBatchScratch {
@@ -995,6 +1145,7 @@ impl SendBatchScratch {
             },
         );
         self.msgs.resize_with(n, || unsafe { std::mem::zeroed() });
+        self.controls.resize_with(n, CmsgControl::default);
         for (i, (dest, data)) in batch.iter().enumerate() {
             let bytes = data.data();
             self.lens[i] = sockaddr_to_libc(*dest, &mut self.addrs[i]);
@@ -1003,14 +1154,21 @@ impl SendBatchScratch {
                 iov_len: bytes.len(),
             };
         }
-        for i in 0..n {
+        for (i, (dest, data)) in batch.iter().enumerate() {
+            let tos = data.tos();
+            let ctl_len = unsafe { write_tos_cmsg(&mut self.controls[i], 0, *dest, tos) };
             let m = &mut self.msgs[i];
             m.msg_hdr.msg_name = &mut self.addrs[i] as *mut _ as *mut libc::c_void;
             m.msg_hdr.msg_namelen = self.lens[i];
             m.msg_hdr.msg_iov = &mut self.iovs[i] as *mut libc::iovec;
             m.msg_hdr.msg_iovlen = 1;
-            m.msg_hdr.msg_control = std::ptr::null_mut();
-            m.msg_hdr.msg_controllen = 0;
+            if ctl_len > 0 {
+                m.msg_hdr.msg_control = self.controls[i].0.as_mut_ptr() as *mut libc::c_void;
+                m.msg_hdr.msg_controllen = ctl_len as _;
+            } else {
+                m.msg_hdr.msg_control = std::ptr::null_mut();
+                m.msg_hdr.msg_controllen = 0;
+            }
         }
         let sent = loop {
             let r = unsafe { libc::sendmmsg(fd, self.msgs.as_mut_ptr(), n as u32, 0) };
@@ -1041,16 +1199,19 @@ impl SendBatchScratch {
         self.group_counts.clear();
         self.group_starts.clear();
         self.group_lens.clear();
+        self.group_tos.clear();
         let mut used_gso = false;
         let mut i = 0usize;
         while i < total {
             let (dest, data) = &batch[i];
             let len = data.data().len();
+            let tos = data.tos();
             let mut count = 1usize;
             if len > 0 && len <= u16::MAX as usize && len <= MAX_GSO_BYTES {
                 while i + count < total && count < MAX_GSO_SEGMENTS {
                     let (next_dest, next_data) = &batch[i + count];
-                    if next_dest != dest || next_data.data().len() != len {
+                    if next_dest != dest || next_data.data().len() != len || next_data.tos() != tos
+                    {
                         break;
                     }
                     if (count + 1).saturating_mul(len) > MAX_GSO_BYTES {
@@ -1065,6 +1226,7 @@ impl SendBatchScratch {
             self.group_counts.push(count);
             self.group_starts.push(i);
             self.group_lens.push(len);
+            self.group_tos.push(tos);
             i += count;
         }
         let groups = self.group_counts.len();
@@ -1108,8 +1270,16 @@ impl SendBatchScratch {
             }
             let mut ctl_len = 0usize;
             if count > 1 {
-                ctl_len = unsafe { write_gso_cmsg(&mut self.controls[g], len as u16) };
+                ctl_len = unsafe { write_gso_cmsg(&mut self.controls[g], ctl_len, len as u16) };
             }
+            ctl_len = unsafe {
+                write_tos_cmsg(
+                    &mut self.controls[g],
+                    ctl_len,
+                    batch[start].0,
+                    self.group_tos[g],
+                )
+            };
             ctl_ok.push(ctl_len);
             let m = &mut self.msgs[g];
             m.msg_hdr.msg_name = &mut self.addrs[g] as *mut _ as *mut libc::c_void;
@@ -1234,6 +1404,38 @@ mod batch_io_tests {
         let mut want = expected;
         want.sort();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn udp_send_receive_tos_ancillary_roundtrip() {
+        let recv_sock = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dest = recv_sock.local_addr().unwrap();
+        let sender = bind_udp_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let batch = vec![
+            (dest, OutPacket::new_with_tos(vec![0xAA; 32], 0, 32, 0x88)),
+            (dest, OutPacket::new_with_tos(vec![0xBB; 32], 0, 32, 0x03)),
+        ];
+        let mut send_scratch = SendBatchScratch::default();
+        assert_eq!(send_scratch.send_batch(sender.as_raw_fd(), &batch), 2);
+
+        let mut bufs: Vec<Vec<u8>> = (0..8).map(|_| Vec::with_capacity(65535)).collect();
+        let mut scratch = RecvBatchScratch::new(8);
+        let mut msgs = Vec::new();
+        let mut got: Vec<(u8, u8)> = Vec::new();
+        for _ in 0..20 {
+            let _ = recv_batch_msgs(&mut scratch, &recv_sock, &mut bufs, &mut msgs);
+            for msg in msgs.drain(..) {
+                if msg.len > 0 {
+                    got.push((bufs[msg.buf_idx][0], msg.tos));
+                }
+            }
+            if got.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        got.sort();
+        assert_eq!(got, vec![(0xAA, 0x88), (0xBB, 0x03)]);
     }
 
     #[test]

@@ -17,7 +17,6 @@ const COOKIE_REPLY_LIMIT_GLOBAL: u32 = 500;
 
 pub(crate) struct CookieState {
     secret: Key32,
-    prev_secret: Key32,
     rotated_ms: u64,
     pub(super) handshake_rates: HashMap<IpAddr, (u64, u32)>,
     handshake_total: (u64, u32),
@@ -28,7 +27,6 @@ pub(crate) struct CookieState {
 impl Drop for CookieState {
     fn drop(&mut self) {
         self.secret.zeroize();
-        self.prev_secret.zeroize();
     }
 }
 
@@ -36,7 +34,6 @@ impl CookieState {
     pub(crate) fn new(now_ms: u64) -> Result<Self, CryptoError> {
         Ok(Self {
             secret: random_key()?,
-            prev_secret: random_key()?,
             rotated_ms: now_ms,
             handshake_rates: HashMap::new(),
             handshake_total: (now_ms, 0),
@@ -80,7 +77,7 @@ impl CookieState {
     pub(crate) fn rotate(&mut self, now_ms: u64) {
         if now_ms.saturating_sub(self.rotated_ms) >= COOKIE_EXPIRATION_MS {
             if let Ok(new_secret) = random_key() {
-                self.prev_secret = self.secret;
+                self.secret.zeroize();
                 self.secret = new_secret;
                 self.rotated_ms = now_ms;
             }
@@ -127,11 +124,8 @@ impl CookieState {
         configured || global_under_load || ip_under_load
     }
 
-    pub(crate) fn values(&self, src: SocketAddr) -> ([u8; 16], [u8; 16]) {
-        (
-            cookie_for_secret(&self.secret, src.ip()),
-            cookie_for_secret(&self.prev_secret, src.ip()),
-        )
+    pub(crate) fn value(&self, src: SocketAddr) -> [u8; 16] {
+        cookie_for_secret(&self.secret, src.ip())
     }
 }
 

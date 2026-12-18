@@ -14,7 +14,7 @@ pub(super) struct HandshakeGate {
     identity: Arc<SharedIdentity>,
     under_load: bool,
     auto_under_load: bool,
-    state: Mutex<CookieState>,
+    state: Arc<Mutex<CookieState>>,
 }
 
 enum GateDecision {
@@ -29,17 +29,30 @@ enum GateDecision {
 }
 
 impl HandshakeGate {
+    #[cfg(test)]
     pub(super) fn new(
         identity: Arc<SharedIdentity>,
         under_load: bool,
         auto_under_load: bool,
         now_ms: u64,
     ) -> Result<Self, EngineError> {
+        let state = Arc::new(Mutex::new(
+            CookieState::new(now_ms).map_err(|_| EngineError::Random)?,
+        ));
+        Self::new_with_cookie(identity, under_load, auto_under_load, state)
+    }
+
+    pub(super) fn new_with_cookie(
+        identity: Arc<SharedIdentity>,
+        under_load: bool,
+        auto_under_load: bool,
+        state: Arc<Mutex<CookieState>>,
+    ) -> Result<Self, EngineError> {
         Ok(Self {
             identity,
             under_load,
             auto_under_load,
-            state: Mutex::new(CookieState::new(now_ms).map_err(|_| EngineError::Random)?),
+            state,
         })
     }
 
@@ -63,10 +76,8 @@ impl HandshakeGate {
             if !under_load {
                 return GateDecision::Pass;
             }
-            let (cur, prev) = st.values(src);
-            if verify_mac2(&cur, data, MAC2_OFFSET_INIT)
-                || verify_mac2(&prev, data, MAC2_OFFSET_INIT)
-            {
+            let cur = st.value(src);
+            if verify_mac2(&cur, data, MAC2_OFFSET_INIT) {
                 return GateDecision::Pass;
             }
             if !st.allow_cookie_reply(src, now_ms) {
@@ -357,5 +368,20 @@ mod gate_tests {
             gate.precheck(2001, src, &init_new),
             GateDecision::CookieReply { .. }
         ));
+    }
+    #[test]
+    fn gate_uses_shared_cookie_state() {
+        let (c_priv, c_pub, s_pub, identity) = keys();
+        let src: SocketAddr = "127.0.0.1:43000".parse().unwrap();
+        let state = Arc::new(Mutex::new(CookieState::new(0).unwrap()));
+        let gate =
+            HandshakeGate::new_with_cookie(identity.clone(), true, false, state.clone()).unwrap();
+        let (_st, init) = create_initiation(&c_priv, &c_pub, &s_pub, 7, [4u8; 12], None).unwrap();
+        match gate.precheck(1000, src, &init) {
+            GateDecision::CookieReply { cookie, .. } => {
+                assert_eq!(state.lock().unwrap().value(src), cookie);
+            }
+            _ => panic!("expected cookie reply"),
+        }
     }
 }

@@ -49,8 +49,9 @@ fn udp_shard_for(data: &[u8], workers: usize) -> Option<usize> {
 pub(super) fn dispatch_udp_buf(
     data: &[u8],
     src: SocketAddr,
+    outer_tos: u8,
     workers: usize,
-    batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
+    batches: &mut [Vec<(SocketAddr, Vec<u8>, u8)>],
     free_bufs: &mut Vec<Vec<u8>>,
     queue_drops: &AtomicU64,
     frontend: &HandshakeFrontend,
@@ -69,13 +70,13 @@ pub(super) fn dispatch_udp_buf(
             let mut buf = free_bufs.pop().unwrap_or_default();
             buf.clear();
             buf.extend_from_slice(data);
-            batches[shard].push((src, buf));
+            batches[shard].push((src, buf, outer_tos));
         }
     }
 }
 
 pub(super) fn flush_udp_batches(
-    batches: &mut [Vec<(SocketAddr, Vec<u8>)>],
+    batches: &mut [Vec<(SocketAddr, Vec<u8>, u8)>],
     shard_senders: &[SyncSender<ShardTask>],
     queue_drops: &AtomicU64,
 ) {
@@ -117,7 +118,7 @@ pub(super) fn udp_reader_loop(
         .collect();
     let mut recv_scratch = RecvBatchScratch::new(UDP_RECV_BATCH_SIZE);
     let mut recv_msgs = Vec::with_capacity(UDP_RECV_BATCH_SIZE);
-    let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>)>> = (0..workers)
+    let mut shard_batches: Vec<Vec<(SocketAddr, Vec<u8>, u8)>> = (0..workers)
         .map(|_| Vec::with_capacity(UDP_RECV_BATCH_SIZE))
         .collect();
     let rx_lane_count = rx_lanes.lane_count();
@@ -169,6 +170,7 @@ pub(super) fn udp_reader_loop(
                             buf,
                             len: msg.len,
                             gso: msg.gso,
+                            tos: msg.tos,
                         });
                     } else {
                         queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -185,6 +187,7 @@ pub(super) fn udp_reader_loop(
                         dispatch_udp_buf(
                             &buf[off..off + seg_len],
                             msg.src,
+                            msg.tos,
                             workers,
                             &mut shard_batches,
                             &mut free_bufs,
