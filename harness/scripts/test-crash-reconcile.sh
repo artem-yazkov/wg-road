@@ -580,8 +580,61 @@ fi
 # Dynamic UAPI peers persist across a process restart (and removals persist too).
 PERSIST_DIR=/tmp/wg-persist-state
 docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard"
+# Small standalone UAPI client: avoids depending on the wg CLI socket path
+# behavior inside nested/privileged CI containers while exercising the same
+# protocol commands (get=1 / set=1) our server exposes to wg.
+docker exec -i -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat > /tmp/wg-uapi.py' <<'PY'
+import base64
+import socket
+import sys
+
+sock_path, cmd = sys.argv[1], sys.argv[2]
+if cmd == "hexkey":
+    print(base64.b64decode(sys.argv[3]).hex())
+    sys.exit(0)
+if cmd == "get":
+    req = b"get=1\n\n"
+elif cmd == "set":
+    lines = []
+    for arg in sys.argv[3:]:
+        key, sep, val = arg.partition("=")
+        if not sep:
+            raise SystemExit(f"bad set argument: {arg}")
+        if key in ("public_key", "preshared_key") and val:
+            val = base64.b64decode(val).hex()
+        lines.append(f"{key}={val}")
+    req = ("set=1\n" + "\n".join(lines) + "\n\n").encode()
+else:
+    raise SystemExit(f"unknown command: {cmd}")
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect(sock_path)
+s.sendall(req)
+out = bytearray()
+while True:
+    try:
+        chunk = s.recv(65536)
+    except socket.timeout:
+        break
+    if not chunk:
+        break
+    out.extend(chunk)
+sys.stdout.write(out.decode("utf-8", "replace"))
+sys.exit(0 if b"errno=0" in out else 1)
+PY
+uapi_py() {
+    docker exec -e "RUNDIR=$RUNDIR" "$NAME" \
+        python3 /tmp/wg-uapi.py /var/run/wireguard/wgpersist0.sock "$@"
+}
 dummy_pub="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'wg genkey | wg pubkey' | tr -d '\r\n')"
 if [ -z "$dummy_pub" ]; then echo "::error title=crash-reconcile::failed to generate persistence test peer" >&2; exit 1; fi
+dummy_hex="$(uapi_py hexkey "$dummy_pub" | tr -d '\r\n')"
+peer_hex="$(uapi_py hexkey "$PEER" | tr -d '\r\n')"
+if [ -z "$dummy_hex" ] || [ -z "$peer_hex" ]; then
+    echo "::error title=crash-reconcile::failed to encode persistence test keys" >&2
+    exit 1
+fi
 start_persist_server() {
     tag="$1"
     docker exec -e "RUNDIR=$RUNDIR" -d "$NAME" sh -c "
@@ -595,15 +648,17 @@ start_persist_server() {
     " >/dev/null
     for _ in $(seq 1 200); do
         if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
-            'chmod 0755 /var/run/wireguard 2>/dev/null || true; chmod 0666 /var/run/wireguard/wgpersist0.sock 2>/dev/null || true; test -S /var/run/wireguard/wgpersist0.sock && wg show wgpersist0 >/dev/null 2>&1' \
-            >/dev/null 2>&1; then return 0; fi
+            'test -S /var/run/wireguard/wgpersist0.sock' >/dev/null 2>&1 \
+            && uapi_py get >/dev/null 2>&1; then
+            return 0
+        fi
         if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
             "test -e /proc/\$(cat /tmp/persist-$tag.pid)" >/dev/null 2>&1; then
             break
         fi
         sleep 0.1
     done
-    diag="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/persist-'"$tag"'.log 2>/dev/null | tail -n 3; id; grep -E "^(Uid|Gid|CapEff):" /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1; findmnt -T /run/wireguard 2>&1; wg show wgpersist0 2>&1 || true' | tr '\n' ' ' | head -c 1000)"
+    diag="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/persist-'"$tag"'.log 2>/dev/null | tail -n 3; id; grep -E "^(Uid|Gid|CapEff|Seccomp):" /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1; echo UAPI:; python3 /tmp/wg-uapi.py /var/run/wireguard/wgpersist0.sock get 2>&1 | head -c 200' | tr '\n' ' ' | head -c 1000)"
     echo "::error title=crash-reconcile::persistence server $tag did not become ready: $diag" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "
         cat /tmp/persist-$tag.log 2>/dev/null || true
@@ -611,7 +666,7 @@ start_persist_server() {
         ps -ef || true
         echo '--- uapi ---'
         ls -la /var/run/wireguard 2>/dev/null || true
-        wg show wgpersist0 2>&1 || true
+        python3 /tmp/wg-uapi.py /var/run/wireguard/wgpersist0.sock get 2>&1 || true
         echo '--- links/addrs/routes ---'
         ip -o link 2>/dev/null || true
         ip -4 addr 2>/dev/null || true
@@ -627,9 +682,13 @@ stop_persist_server() {
     wait_proc_gone "/tmp/persist-$tag.pid"
 }
 start_persist_server A || { echo "::error title=crash-reconcile::persistence server A did not start" >&2; exit 1; }
-docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg set wgpersist0 peer "$dummy_pub" \
-    allowed-ips 10.99.20.5/32 endpoint 192.0.2.9:51820 persistent-keepalive 25
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
+if ! uapi_py set "public_key=$dummy_pub" "allowed_ip=10.99.20.5/32" \
+    "endpoint=192.0.2.9:51820" "persistent_keepalive_interval=25" >/dev/null; then
+    echo "::error title=crash-reconcile::failed to add dynamic UAPI peer" >&2
+    exit 1
+fi
+show="$(uapi_py get)" || { echo "::error title=crash-reconcile::failed to read UAPI peers" >&2; exit 1; }
+if ! grep -q "public_key=$dummy_hex" <<<"$show"; then
     echo "::error title=crash-reconcile::dynamic peer not visible before restart" >&2; exit 1
 fi
 if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "ls $PERSIST_DIR/wgpersist0.*.peers >/dev/null 2>&1"; then
@@ -637,18 +696,23 @@ if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "ls $PERSIST_DIR/wgpersist0.*
 fi
 stop_persist_server A || { echo "::error title=crash-reconcile::persistence server A did not stop" >&2; exit 1; }
 start_persist_server B || { echo "::error title=crash-reconcile::persistence server B did not start" >&2; exit 1; }
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub' && wg show wgpersist0 | grep -q '$PEER'"; then
+show="$(uapi_py get)" || { echo "::error title=crash-reconcile::failed to read UAPI peers after restart" >&2; exit 1; }
+if ! grep -q "public_key=$dummy_hex" <<<"$show" || ! grep -q "public_key=$peer_hex" <<<"$show"; then
     echo "::error title=crash-reconcile::dynamic peer did not survive restart" >&2
-    docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg show wgpersist0 >&2 || true
+    printf '%s\n' "$show" >&2
     exit 1
 fi
-docker exec -e "RUNDIR=$RUNDIR" "$NAME" wg set wgpersist0 peer "$dummy_pub" remove
+if ! uapi_py set "public_key=$dummy_pub" "remove=true" >/dev/null; then
+    echo "::error title=crash-reconcile::failed to remove dynamic UAPI peer" >&2
+    exit 1
+fi
 stop_persist_server B || { echo "::error title=crash-reconcile::persistence server B did not stop" >&2; exit 1; }
 start_persist_server C || { echo "::error title=crash-reconcile::persistence server C did not start" >&2; exit 1; }
-if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$dummy_pub'"; then
+show="$(uapi_py get)" || { echo "::error title=crash-reconcile::failed to read UAPI peers after removal" >&2; exit 1; }
+if grep -q "public_key=$dummy_hex" <<<"$show"; then
     echo "::error title=crash-reconcile::removed dynamic peer reappeared after restart" >&2; exit 1
 fi
-if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "wg show wgpersist0 | grep -q '$PEER'"; then
+if ! grep -q "public_key=$peer_hex" <<<"$show"; then
     echo "::error title=crash-reconcile::static config peer missing after persistence restart" >&2; exit 1
 fi
 stop_persist_server C || { echo "::error title=crash-reconcile::persistence server C did not stop" >&2; exit 1; }

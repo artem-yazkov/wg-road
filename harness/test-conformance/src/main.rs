@@ -6,12 +6,13 @@
 //! Any combination of Rust/C client and Rust/C server binaries can be tested.
 
 use core_rs::engine::Stats;
-use core_rs::{encode_key_base64, generate_private_key, public_key};
+use core_rs::{encode_key_base64, generate_private_key, parse_key_base64, public_key};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -299,6 +300,33 @@ fn ns_cmd(ns: &str, prog: &str, args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn uapi_get(path: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| format!("connect UAPI {path}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set UAPI read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| format!("set UAPI write timeout: {e}"))?;
+    stream
+        .write_all(b"get=1\n\n")
+        .map_err(|e| format!("write UAPI {path}: {e}"))?;
+    let mut out = String::new();
+    stream
+        .read_to_string(&mut out)
+        .map_err(|e| format!("read UAPI {path}: {e}"))?;
+    if out.lines().any(|line| line.trim() == "errno=0") {
+        Ok(out)
+    } else {
+        Err(format!("UAPI {path} returned error: {}", out.trim()))
+    }
+}
+
+fn key_hex(b64: &str) -> Result<String, String> {
+    let key = parse_key_base64(b64)?;
+    Ok(key.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn ping(ns: &str, target: &str, extra: &[&str]) -> Result<(), String> {
@@ -605,36 +633,56 @@ fn run_multi_client(
             .collect();
         parallel_pings(&from_server)?;
 
-        // Shard stats are published periodically; poll the UAPI dump until
-        // every client peer reports both directions before failing.
+        // Shard stats are published periodically; poll the UAPI socket
+        // directly until every client peer reports both directions.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut last_dump = String::new();
-        let mut last_problem = String::from("server UAPI dump was not yet available");
+        let mut last_problem = String::from("server UAPI was not yet available");
         loop {
-            // The test environment may run helper processes under a
-            // restrictive umask/UID; keep the test-only UAPI socket readable
-            // for the wg client used to inspect per-peer stats.
+            // Keep the test-only UAPI socket accessible if a CI sandbox runs
+            // helper processes under a different UID/umask.
             let _ = fs::set_permissions("/var/run/wireguard", fs::Permissions::from_mode(0o755));
             let _ = fs::set_permissions(
                 "/var/run/wireguard/wg0.sock",
                 fs::Permissions::from_mode(0o666),
             );
-            match ns_cmd(NS_SERVER, "wg", &["show", "wg0", "dump"]) {
+            match uapi_get("/var/run/wireguard/wg0.sock") {
                 Ok(dump) => {
                     last_dump = dump.clone();
                     let mut peers = BTreeMap::new();
+                    let mut current: Option<String> = None;
+                    let mut hs = 0u64;
+                    let mut rx = 0u64;
+                    let mut tx = 0u64;
                     for line in dump.lines() {
-                        let fields: Vec<&str> = line.split('\t').collect();
-                        if fields.len() >= 8 {
-                            let hs = fields[4].parse::<u64>().unwrap_or(0);
-                            let rx = fields[5].parse::<u64>().unwrap_or(0);
-                            let tx = fields[6].parse::<u64>().unwrap_or(0);
-                            peers.insert(fields[0].to_string(), (hs, rx, tx));
+                        let Some((k, v)) = line.split_once('=') else {
+                            continue;
+                        };
+                        match k {
+                            "public_key" => {
+                                if let Some(prev) = current.take() {
+                                    peers.insert(prev, (hs, rx, tx));
+                                }
+                                current = Some(v.to_string());
+                                hs = 0;
+                                rx = 0;
+                                tx = 0;
+                            }
+                            "last_handshake_time_sec" => {
+                                hs = v.parse::<u64>().unwrap_or(0);
+                            }
+                            "rx_bytes" => rx = v.parse::<u64>().unwrap_or(0),
+                            "tx_bytes" => tx = v.parse::<u64>().unwrap_or(0),
+                            _ => {}
                         }
+                    }
+                    if let Some(prev) = current.take() {
+                        peers.insert(prev, (hs, rx, tx));
                     }
                     let mut complete = true;
                     for (_, client_pub) in &clients {
-                        match peers.get(client_pub) {
+                        let lookup = key_hex(client_pub)?;
+                        match peers.get(&lookup) {
                             Some(&(hs, rx, tx)) if hs > 0 && rx > 0 && tx > 0 => {}
                             Some(&(hs, rx, tx)) => {
                                 complete = false;
@@ -659,15 +707,15 @@ fn run_multi_client(
                         "sh",
                         &[
                             "-c",
-                            "id; grep -E '^(Uid|Gid|CapEff):' /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1; findmnt -T /run/wireguard 2>&1",
+                            "id; grep -E '^(Uid|Gid|CapEff|Seccomp):' /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1",
                         ],
                     )
                     .unwrap_or_default();
-                    last_problem = format!("wg show dump failed: {e}\n--- uapi diag ---\n{diag}");
+                    last_problem = format!("uapi get failed: {e}\n--- uapi diag ---\n{diag}");
                 }
             }
             if Instant::now() >= deadline {
-                return Err(format!("{last_problem}\n--- wg dump ---\n{last_dump}"));
+                return Err(format!("{last_problem}\n--- uapi dump ---\n{last_dump}"));
             }
             thread::sleep(Duration::from_millis(100));
         }
