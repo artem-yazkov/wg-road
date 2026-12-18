@@ -666,18 +666,23 @@ impl Engine {
                 .map(|src_ip| self.routes.lookup(src_ip) == Some(peer_idx))
                 .unwrap_or(false)
         };
-        let deliver = {
+        let (deliver, endpoint_changed) = {
             let peer = &mut self.peers[peer_idx];
+            let endpoint_changed = peer.endpoint != Some(src);
             peer.endpoint = Some(src);
             peer.last_recv_ms = Some(now_ms);
-            if data.is_empty() {
+            let deliver = if data.is_empty() {
                 None
             } else if source_allowed {
                 Some(std::mem::take(data))
             } else {
                 None
-            }
+            };
+            (deliver, endpoint_changed)
         };
+        if endpoint_changed {
+            self.session_version = self.session_version.wrapping_add(1);
+        }
         if deliver.is_none() && !data.is_empty() {
             self.stats.dropped += 1;
         }

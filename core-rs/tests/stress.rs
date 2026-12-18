@@ -128,7 +128,7 @@ fn stress_transport_5000_packets_reordered_and_replayed() {
                 *last |= 1;
             }
             let ct = a.encrypt(&payload, 100).unwrap();
-            let counter = a.send_counter - 1;
+            let counter = a.send_counter() - 1;
             packets.push((counter, payload, ct));
         }
         // Fisher-Yates shuffle.

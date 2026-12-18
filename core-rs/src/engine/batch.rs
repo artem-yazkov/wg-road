@@ -222,7 +222,6 @@ impl Engine {
                     self.stats.dropped += 1;
                     return Err(EngineError::Transport(TransportError::Replay));
                 }
-                session.replay = replay.clone();
             }
             session.recv_packets += 1;
             session.recv_bytes += plain_len as u64;
@@ -286,12 +285,16 @@ impl Engine {
                 .map(|src_ip| self.routes.lookup(src_ip) == Some(peer_idx))
                 .unwrap_or(false)
         };
-        let deliver = {
+        let (deliver, endpoint_changed) = {
             let peer = &mut self.peers[peer_idx];
+            let endpoint_changed = peer.endpoint != Some(prep.src);
             peer.endpoint = Some(prep.src);
             peer.last_recv_ms = Some(now_ms);
-            plain_len > 0 && source_allowed
+            (plain_len > 0 && source_allowed, endpoint_changed)
         };
+        if endpoint_changed {
+            self.session_version = self.session_version.wrapping_add(1);
+        }
         if plain_len > 0 && !source_allowed {
             self.stats.dropped += 1;
         }

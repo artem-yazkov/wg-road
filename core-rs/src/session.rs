@@ -5,7 +5,7 @@ use crate::crypto::{aead_decrypt_in_place_combined, aead_encrypt_in_place, Key32
 use crate::messages::{TransportData, MSG_TRANSPORT_DATA};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Transport replay window size in packets.
 pub const REPLAY_WINDOW_SIZE: u64 = 2048;
@@ -143,18 +143,10 @@ pub struct Session {
     pub local_index: u32,
     /// Remote session receiver index.
     pub remote_index: u32,
-    /// Transport send key.
-    pub send_key: Key32,
-    /// Transport receive key.
-    pub recv_key: Key32,
-    send_key_shared: Arc<Zeroizing<Key32>>,
-    recv_key_shared: Arc<Zeroizing<Key32>>,
+    send_key: Arc<Zeroizing<Key32>>,
+    recv_key: Arc<Zeroizing<Key32>>,
     send_counter_shared: Arc<AtomicU64>,
     replay_shared: Arc<Mutex<ReplayWindow>>,
-    /// Next transport send counter.
-    pub send_counter: u64,
-    /// Receive anti-replay window.
-    pub replay: ReplayWindow,
     /// Session creation time in engine milliseconds.
     pub created_ms: u64,
     /// Whether the local side initiated this session.
@@ -171,13 +163,6 @@ pub struct Session {
     pub recv_bytes: u64,
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.send_key.zeroize();
-        self.recv_key.zeroize();
-    }
-}
-
 impl Session {
     /// Create a new session with local/remote indices and directional keys.
     pub fn new(
@@ -191,14 +176,10 @@ impl Session {
         Self {
             local_index,
             remote_index,
-            send_key_shared: Arc::new(Zeroizing::new(send_key)),
-            recv_key_shared: Arc::new(Zeroizing::new(recv_key)),
+            send_key: Arc::new(Zeroizing::new(send_key)),
+            recv_key: Arc::new(Zeroizing::new(recv_key)),
             send_counter_shared: Arc::new(AtomicU64::new(0)),
             replay_shared: Arc::new(Mutex::new(ReplayWindow::new())),
-            send_key,
-            recv_key,
-            send_counter: 0,
-            replay: ReplayWindow::new(),
             created_ms,
             is_initiator,
             confirmed: is_initiator,
@@ -209,12 +190,22 @@ impl Session {
         }
     }
 
+    /// Return the transport send key.
+    pub fn send_key(&self) -> &Key32 {
+        &self.send_key
+    }
+
+    /// Return the transport receive key.
+    pub fn recv_key(&self) -> &Key32 {
+        &self.recv_key
+    }
+
     pub(crate) fn send_key_shared(&self) -> Arc<Zeroizing<Key32>> {
-        self.send_key_shared.clone()
+        self.send_key.clone()
     }
 
     pub(crate) fn recv_key_shared(&self) -> Arc<Zeroizing<Key32>> {
-        self.recv_key_shared.clone()
+        self.recv_key.clone()
     }
 
     pub(crate) fn send_counter_shared(&self) -> Arc<AtomicU64> {
@@ -225,25 +216,39 @@ impl Session {
         self.replay_shared.clone()
     }
 
-    pub(crate) fn current_send_counter(&self) -> u64 {
-        self.send_counter
-            .max(self.send_counter_shared.load(Ordering::Relaxed))
+    /// Return the next transport send counter.
+    pub fn send_counter(&self) -> u64 {
+        self.send_counter_shared.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn reserve_send_counter(&mut self) -> Result<u64, TransportError> {
-        let shared = self.send_counter_shared.load(Ordering::Relaxed);
-        if self.send_counter > shared {
-            self.send_counter_shared
-                .store(self.send_counter, Ordering::Relaxed);
+    /// Set the send counter for tests that exercise the message-limit path.
+    #[doc(hidden)]
+    pub fn set_send_counter_for_test(&self, value: u64) {
+        self.send_counter_shared.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn current_send_counter(&self) -> u64 {
+        self.send_counter()
+    }
+
+    pub(crate) fn reserve_send_counter(&self) -> Result<u64, TransportError> {
+        self.send_counter_shared
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                if cur >= REJECT_AFTER_MESSAGES {
+                    None
+                } else {
+                    Some(cur + 1)
+                }
+            })
+            .map_err(|_| TransportError::TooManyMessages)
+    }
+
+    /// Return a snapshot of the receive anti-replay window.
+    pub fn replay_window(&self) -> ReplayWindow {
+        match self.replay_shared.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
         }
-        let cur = self.send_counter_shared.load(Ordering::Relaxed);
-        if cur >= REJECT_AFTER_MESSAGES {
-            self.send_counter = cur;
-            return Err(TransportError::TooManyMessages);
-        }
-        let counter = self.send_counter_shared.fetch_add(1, Ordering::Relaxed);
-        self.send_counter = counter.saturating_add(1);
-        Ok(counter)
     }
 
     /// Return session age at the given time.
@@ -337,16 +342,14 @@ impl Session {
         aead_decrypt_in_place_combined(&self.recv_key, counter, &mut packet[16..], &[])
             .map_err(|_| TransportError::Decrypt)?;
         // Anti-replay is enforced only after successful authentication.
-        let replay_shared = self.replay_shared.clone();
         {
-            let mut replay = match replay_shared.lock() {
+            let mut replay = match self.replay_shared.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             if !replay.check_and_mark(counter) {
                 return Err(TransportError::Replay);
             }
-            self.replay = replay.clone();
         }
         let packet_len = strip_padding_len(&packet[16..tag_start]);
         packet.copy_within(16..16 + packet_len, 0);
@@ -464,7 +467,7 @@ mod tests {
             assert_eq!(c.len() % 16, 0, "transport ciphertext is 16-byte aligned");
             let p = b.decrypt(&c, 1001).unwrap();
             assert_eq!(p, payload, "len={len}");
-            assert!(!b.replay.would_accept(0));
+            assert!(!b.replay_window().would_accept(0));
         }
     }
 
@@ -518,6 +521,46 @@ mod tests {
         let p = b.decrypt(&c, 0).unwrap();
         assert!(p.is_empty());
     }
+    #[test]
+    fn reserve_send_counter_is_atomic_and_bounded() {
+        let s = Arc::new(Session::new(
+            1,
+            2,
+            random_key().unwrap(),
+            random_key().unwrap(),
+            0,
+            true,
+        ));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let s = s.clone();
+            handles.push(std::thread::spawn(move || {
+                (0..250)
+                    .map(|_| s.reserve_send_counter().unwrap())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all.sort_unstable();
+        assert_eq!(all, (0..1000).collect::<Vec<u64>>());
+
+        s.set_send_counter_for_test(REJECT_AFTER_MESSAGES - 2);
+        assert_eq!(s.reserve_send_counter(), Ok(REJECT_AFTER_MESSAGES - 2));
+        assert_eq!(s.reserve_send_counter(), Ok(REJECT_AFTER_MESSAGES - 1));
+        assert_eq!(
+            s.reserve_send_counter(),
+            Err(TransportError::TooManyMessages)
+        );
+        assert_eq!(
+            s.reserve_send_counter(),
+            Err(TransportError::TooManyMessages)
+        );
+        assert_eq!(s.send_counter(), REJECT_AFTER_MESSAGES);
+    }
+
     #[test]
     fn in_place_roundtrip_matches_allocating_api() {
         let key_a = random_key().unwrap();

@@ -252,8 +252,8 @@ fn rekey_after_messages_triggers_handshake() {
     .unwrap();
     let ka = random_key().unwrap();
     let kb = random_key().unwrap();
-    let mut sess = Session::new(123, 456, ka, kb, 0, true);
-    sess.send_counter = REKEY_AFTER_MESSAGES;
+    let sess = Session::new(123, 456, ka, kb, 0, true);
+    sess.set_send_counter_for_test(REKEY_AFTER_MESSAGES);
     e.peers[0].current = Some(sess);
     let mut out = Vec::new();
     e.send_ip_packet(
@@ -514,7 +514,7 @@ fn scales_to_100k_peers_with_o1_routing_and_session_lookup() {
     // Transport packet for the same peer must be found via session_map directly.
     let (client_send_key, client_recv_key, remote_index) = {
         let sess = e.peers[count - 1].next.as_ref().unwrap();
-        (sess.recv_key, sess.send_key, sess.local_index)
+        (*sess.recv_key(), *sess.send_key(), sess.local_index)
     };
     let mut client_sess = Session::new(
         424242,
@@ -929,6 +929,105 @@ fn offloaded_batch_path_roundtrips_accounts_and_rejects_replay() {
         ))
     ));
     assert_eq!(s.stats().dropped, 1);
+}
+
+#[test]
+fn fallback_transport_roaming_bumps_session_version() {
+    let (mut c, mut s, c_addr, _s_addr) = offload_pair();
+    let initial: SocketAddr = "127.0.0.1:62150".parse().unwrap();
+    let roamed: SocketAddr = "127.0.0.1:62151".parse().unwrap();
+    assert_eq!(s.peer_endpoint(0), Some(c_addr));
+
+    // Shard fallback path via Engine::handle_transport_owned.
+    let packet = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"roam-1");
+    let first = {
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        let prep = c
+            .prepare_outgoing(10, &packet, &mut buf, &mut out)
+            .unwrap()
+            .unwrap();
+        prep.encrypt(&mut buf).unwrap();
+        buf
+    };
+    let version_before = s.session_version();
+    let mut out = Vec::new();
+    s.handle_datagram(20, initial, &first, &mut out).unwrap();
+    assert_eq!(s.peer_endpoint(0), Some(initial));
+    assert_eq!(s.session_version(), version_before.wrapping_add(1));
+    let version_after_roam = s.session_version();
+
+    // Same source address must not republish the snapshot.
+    let second = {
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        let prep = c
+            .prepare_outgoing(11, &packet, &mut buf, &mut out)
+            .unwrap()
+            .unwrap();
+        prep.encrypt(&mut buf).unwrap();
+        buf
+    };
+    out.clear();
+    s.handle_datagram(21, initial, &second, &mut out).unwrap();
+    assert_eq!(s.session_version(), version_after_roam);
+
+    // Shard offloaded batch path.
+    let offloaded_before = s.session_version();
+    s.record_offloaded_rx(0, 22, 1, packet.len() as u64, Some(roamed))
+        .unwrap();
+    assert_eq!(s.peer_endpoint(0), Some(roamed));
+    assert_eq!(s.session_version(), offloaded_before.wrapping_add(1));
+    let offloaded_after = s.session_version();
+    s.record_offloaded_rx(0, 23, 1, packet.len() as u64, Some(roamed))
+        .unwrap();
+    assert_eq!(s.session_version(), offloaded_after);
+}
+
+#[test]
+fn finish_incoming_roaming_bumps_session_version() {
+    let (mut c, mut s, c_addr, _s_addr) = offload_pair();
+    let initial = c_addr;
+    let roamed: SocketAddr = "127.0.0.1:62160".parse().unwrap();
+    let packet = ipv4([10, 0, 0, 1], [10, 0, 0, 2], b"roam-finish");
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let prep = c
+        .prepare_outgoing(10, &packet, &mut buf, &mut out)
+        .unwrap()
+        .unwrap();
+    prep.encrypt(&mut buf).unwrap();
+    let mut incoming = buf;
+    let prep = s.prepare_incoming(initial, &incoming).unwrap();
+    let plain_len = prep.decrypt(20, &mut incoming).unwrap();
+    let version_before = s.session_version();
+    let mut sout = Vec::new();
+    let delivery = s
+        .finish_incoming(prep, 20, Ok(plain_len), &mut incoming, &mut sout)
+        .unwrap()
+        .expect("allowed source must be delivered");
+    assert_eq!(delivery.len, packet.len());
+    assert_eq!(s.peer_endpoint(0), Some(initial));
+    // Source equals the configured endpoint: no snapshot version bump.
+    assert_eq!(s.session_version(), version_before);
+
+    let mut buf2 = Vec::new();
+    let mut out2 = Vec::new();
+    let prep = c
+        .prepare_outgoing(11, &packet, &mut buf2, &mut out2)
+        .unwrap()
+        .unwrap();
+    prep.encrypt(&mut buf2).unwrap();
+    let mut incoming2 = buf2;
+    let prep = s.prepare_incoming(roamed, &incoming2).unwrap();
+    let plain_len = prep.decrypt(21, &mut incoming2).unwrap();
+    let version_after_roam = s.session_version();
+    let mut sout2 = Vec::new();
+    s.finish_incoming(prep, 21, Ok(plain_len), &mut incoming2, &mut sout2)
+        .unwrap()
+        .expect("roamed source must be delivered");
+    assert_eq!(s.peer_endpoint(0), Some(roamed));
+    assert_eq!(s.session_version(), version_after_roam.wrapping_add(1));
 }
 
 #[test]

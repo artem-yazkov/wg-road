@@ -1041,7 +1041,7 @@ fn queue_overflow_drops_oldest_and_session_limits() {
     let mut b = Session::new(2, 1, kb, ka, 0, false);
     let too_big = vec![0x55u8; 65_520];
     assert_eq!(a.encrypt(&too_big, 0).err(), Some(TransportError::TooLarge));
-    a.send_counter = REJECT_AFTER_MESSAGES;
+    a.set_send_counter_for_test(REJECT_AFTER_MESSAGES);
     assert_eq!(
         a.encrypt(b"x", 0).err(),
         Some(TransportError::TooManyMessages)
