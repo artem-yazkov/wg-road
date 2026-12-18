@@ -507,9 +507,9 @@ fn run_multi_client(
     scenario: Scenario,
 ) -> Result<(LogStats, LogStats), String> {
     fs::create_dir_all(LOG_DIR).map_err(|e| format!("create {LOG_DIR}: {e}"))?;
-    fs::create_dir_all("/var/run/wireguard")
-        .map_err(|e| format!("create /var/run/wireguard: {e}"))?;
-    let _ = fs::remove_file("/var/run/wireguard/wg0.sock");
+    // Let the runtime create /var/run/wireguard with its expected 0700
+    // permissions instead of inheriting test process umask/mode.
+    let _ = fs::remove_dir_all("/var/run/wireguard");
     let combo = format!("{}-{}", client_imp.label(), server_imp.label());
     let server_log = PathBuf::from(format!("{LOG_DIR}/{combo}-{}-server.log", scenario.name));
     let client_logs: Vec<PathBuf> = (1..=MULTI_CLIENT_COUNT)
@@ -611,6 +611,14 @@ fn run_multi_client(
         let mut last_dump = String::new();
         let mut last_problem = String::from("server UAPI dump was not yet available");
         loop {
+            // The test environment may run helper processes under a
+            // restrictive umask/UID; keep the test-only UAPI socket readable
+            // for the wg client used to inspect per-peer stats.
+            let _ = fs::set_permissions("/var/run/wireguard", fs::Permissions::from_mode(0o755));
+            let _ = fs::set_permissions(
+                "/var/run/wireguard/wg0.sock",
+                fs::Permissions::from_mode(0o666),
+            );
             match ns_cmd(NS_SERVER, "wg", &["show", "wg0", "dump"]) {
                 Ok(dump) => {
                     last_dump = dump.clone();
@@ -645,7 +653,18 @@ fn run_multi_client(
                         return Ok(());
                     }
                 }
-                Err(e) => last_problem = format!("wg show dump failed: {e}"),
+                Err(e) => {
+                    let diag = ns_cmd(
+                        NS_SERVER,
+                        "sh",
+                        &[
+                            "-c",
+                            "id; grep -E '^(Uid|Gid|CapEff):' /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1; findmnt -T /run/wireguard 2>&1",
+                        ],
+                    )
+                    .unwrap_or_default();
+                    last_problem = format!("wg show dump failed: {e}\n--- uapi diag ---\n{diag}");
+                }
             }
             if Instant::now() >= deadline {
                 return Err(format!("{last_problem}\n--- wg dump ---\n{last_dump}"));

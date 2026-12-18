@@ -579,7 +579,7 @@ fi
 
 # Dynamic UAPI peers persist across a process restart (and removals persist too).
 PERSIST_DIR=/tmp/wg-persist-state
-docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard; mkdir -p -m 0700 /var/run/wireguard"
+docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "rm -rf $PERSIST_DIR /var/run/wireguard"
 dummy_pub="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'wg genkey | wg pubkey' | tr -d '\r\n')"
 if [ -z "$dummy_pub" ]; then echo "::error title=crash-reconcile::failed to generate persistence test peer" >&2; exit 1; fi
 start_persist_server() {
@@ -595,7 +595,7 @@ start_persist_server() {
     " >/dev/null
     for _ in $(seq 1 200); do
         if docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
-            'test -S /var/run/wireguard/wgpersist0.sock && wg show wgpersist0 >/dev/null 2>&1' \
+            'chmod 0755 /var/run/wireguard 2>/dev/null || true; chmod 0666 /var/run/wireguard/wgpersist0.sock 2>/dev/null || true; test -S /var/run/wireguard/wgpersist0.sock && wg show wgpersist0 >/dev/null 2>&1' \
             >/dev/null 2>&1; then return 0; fi
         if ! docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c \
             "test -e /proc/\$(cat /tmp/persist-$tag.pid)" >/dev/null 2>&1; then
@@ -603,7 +603,7 @@ start_persist_server() {
         fi
         sleep 0.1
     done
-    diag="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/persist-'"$tag"'.log 2>/dev/null | tail -n 3; wg show wgpersist0 2>&1 || true' | tr '\n' ' ' | head -c 400)"
+    diag="$(docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c 'cat /tmp/persist-'"$tag"'.log 2>/dev/null | tail -n 3; id; grep -E "^(Uid|Gid|CapEff):" /proc/self/status; cat /proc/self/attr/current 2>/dev/null; ls -ld /var/run /var/run/wireguard 2>&1; ls -la /var/run/wireguard 2>&1; findmnt -T /run/wireguard 2>&1; wg show wgpersist0 2>&1 || true' | tr '\n' ' ' | head -c 1000)"
     echo "::error title=crash-reconcile::persistence server $tag did not become ready: $diag" >&2
     docker exec -e "RUNDIR=$RUNDIR" "$NAME" sh -c "
         cat /tmp/persist-$tag.log 2>/dev/null || true
