@@ -57,6 +57,7 @@ unsafe fn cstr_optional(p: *const c_char, name: &str) -> Result<Option<String>, 
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 /// C ABI single-peer tunnel configuration (see `wg_road.h`).
 pub struct WgConfig {
     /// Local Curve25519 private key (zeroized on drop).
@@ -169,15 +170,18 @@ pub extern "C" fn wg_last_error() -> *const c_char {
     LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
 
-/// Generate a Curve25519 keypair as NUL-terminated base64 strings.
+/// Write a keypair generation result into output buffers.
 ///
 /// # Safety
 /// Both buffers must be valid writable pointers to at least 45 bytes each
 /// (or NULL, in which case the corresponding output is skipped).
-#[no_mangle]
-pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mut c_char) {
+unsafe fn generate_keypair_into(
+    priv_b64: *mut c_char,
+    pub_b64: *mut c_char,
+    result: Result<[u8; 32], String>,
+) {
     clear_last_error();
-    match crate::generate_private_key() {
+    match result {
         Ok(private) => {
             let private = Zeroizing::new(private);
             let public = crate::public_key(&private);
@@ -190,6 +194,16 @@ pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mu
             write_c_string(pub_b64, "");
         }
     }
+}
+
+/// Generate a Curve25519 keypair as NUL-terminated base64 strings.
+///
+/// # Safety
+/// Both buffers must be valid writable pointers to at least 45 bytes each
+/// (or NULL, in which case the corresponding output is skipped).
+#[no_mangle]
+pub unsafe extern "C" fn wg_generate_keypair(priv_b64: *mut c_char, pub_b64: *mut c_char) {
+    generate_keypair_into(priv_b64, pub_b64, crate::generate_private_key());
 }
 
 /// Derive a base64 public key from a base64 private key.
@@ -426,12 +440,14 @@ pub unsafe extern "C" fn wg_ctx_free(ctx: *mut WgCtx) {
     }
 }
 
-/// Start the background runtime for a context.
+/// Start a context runtime using the supplied runtime starter.
 ///
 /// # Safety
 /// `ctx` must be NULL or a live pointer returned by the context constructors.
-#[no_mangle]
-pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
+unsafe fn wg_ctx_start_with<F>(ctx: *mut WgCtx, start_runtime: F) -> c_int
+where
+    F: FnOnce(RuntimeConfig) -> Result<Runtime, String>,
+{
     clear_last_error();
     if ctx.is_null() {
         set_last_error("ctx is NULL");
@@ -449,7 +465,7 @@ pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
         set_last_error("runtime already started");
         return -1;
     }
-    match Runtime::start(inner.config.clone()) {
+    match start_runtime(inner.config.clone()) {
         Ok(rt) => {
             inner.runtime = Some(rt);
             0
@@ -459,6 +475,15 @@ pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
             -1
         }
     }
+}
+
+/// Start the background runtime for a context.
+///
+/// # Safety
+/// `ctx` must be NULL or a live pointer returned by the context constructors.
+#[no_mangle]
+pub unsafe extern "C" fn wg_ctx_start(ctx: *mut WgCtx) -> c_int {
+    wg_ctx_start_with(ctx, Runtime::start)
 }
 
 /// Stop the runtime (if started) and join its threads.
@@ -772,3 +797,6 @@ pub unsafe extern "C" fn wg_ctx_prometheus(
     };
     write_analytics_buffer(text, buf, buf_len)
 }
+
+#[cfg(test)]
+mod tests;

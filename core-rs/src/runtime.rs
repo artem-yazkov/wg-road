@@ -8,6 +8,8 @@ mod paths;
 mod uapi;
 mod workers;
 
+#[cfg(test)]
+pub(crate) use workers::test_runtime;
 pub use workers::{wait_until_stopped, Runtime};
 
 use crate::constants::KEEPALIVE_MS;

@@ -1088,6 +1088,38 @@ impl Runtime {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_runtime(
+    stats: Vec<Stats>,
+    analytics: AnalyticsHandle,
+    secondary: bool,
+    running: bool,
+    stop_result: Result<Stats, String>,
+) -> Runtime {
+    let stop = Arc::new(AtomicBool::new(false));
+    let join = if running {
+        let stop_thread = stop.clone();
+        Some(thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            stop_result
+        }))
+    } else {
+        None
+    };
+    Runtime {
+        stop,
+        join,
+        stats: Arc::new(Mutex::new(stats)),
+        analytics,
+        queue_drops: Arc::new(AtomicU64::new(0)),
+        gate_cookies_sent: Arc::new(AtomicU64::new(0)),
+        local_addr: "127.0.0.1:0".parse().unwrap(),
+        secondary,
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
