@@ -26,6 +26,13 @@ COPY . .
 # build context, install a local workspace manifest for the wg-road crates.
 COPY harness/docker-workspace.toml Cargo.toml
 
+# Fetch all workspace dependencies, including dev-dependencies and the musl
+# target, at image build time. The test containers then run fully offline so
+# cargo cannot stall on crates.io network access during unit/clippy tests.
+RUN cargo fetch --locked \
+    && cargo fetch --locked --target x86_64-unknown-linux-musl
+ENV CARGO_NET_OFFLINE=true
+
 RUN rustup target add x86_64-unknown-linux-musl \
     && rustup component add rustfmt clippy
 
