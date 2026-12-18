@@ -20,34 +20,95 @@ network management and observability are layered around it.
 
 ## System layers
 
-```text
-+------------------------- local control / users --------------------------+
-|  wg / wg-quick      REST / Prometheus client    C ABI consumer    CLIs   |
-|      |                       |                        |              |    |
-|      v                       v                        v              v    |
-|  UAPI socket            REST server              libcore_rs.so   config/   |
-|  runtime/uapi           cli-rs                  core-rs/ffi     CLI parse |
-+------+-------------------------+------------------------+--------------+
-       |                         |                        |
-       v                         v                        v
-+--------------------------------------------------------------------------+
-|                             Linux runtime                                |
-|                                                                          |
-|  event loop + control channel + panic supervision + readiness           |
-|                                                                          |
-|  RX lanes / TX readers -> TUN multiqueue + UDP SO_REUSEPORT             |
-|  shard workers -> Engine instances, timers, sessions, stats             |
-|  handshake gate/queue + crypto pool + analytics workers + writer pool   |
-|  NetworkGuard -> netlink/CLI backend, rollback journal, stale reconcile  |
-+-------------------------------------+------------------------------------+
-                                      |
-                                      v
-+--------------------------------------------------------------------------+
-|                          Protocol core (core-rs)                        |
-|  Noise_IKpsk2 handshake, cookies, sessions/replay, crypto primitives     |
-|  AllowedIPs LPM routing, peer/session/timer Engine, TCP analytics        |
-|  multi-peer config parser, IPv6 fragment reassembler                     |
-+--------------------------------------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph Users["Local users and control planes"]
+        WG["wg / wg-quick"]
+        RESTC["REST / Prometheus clients"]
+        CAPIC["C ABI consumers"]
+        CLI["Rust / C CLIs"]
+    end
+
+    subgraph Ifaces["Interface layer"]
+        UAPI["UAPI Unix socket<br/>parser · transactions · persistence<br/>runtime/uapi"]
+        RESTS["REST server<br/>non-blocking accept + workers<br/>cli-rs"]
+        FFI["C ABI v1<br/>libcore_rs.so + wg.h<br/>core-rs/ffi + include/wg.h"]
+        CFGS["CLI / INI config parser<br/>validation · secret permissions<br/>cli-rs + config.rs"]
+    end
+
+    subgraph Runtime["Linux runtime (core-rs::runtime)"]
+        ELOOP["Event loop<br/>readiness pipe · control channel<br/>panic supervision"]
+        SHARDS["Shard workers<br/>Engine ownership · timers · stats"]
+        HGATE["Handshake gate / workers<br/>MAC1/rate prefilter · cookies"]
+        CPOOL["Crypto pool<br/>batched fallback AEAD"]
+        RXL["RX lanes<br/>session-pinned decrypt"]
+        TUNR["TUN readers<br/>GSO split · inline TX encrypt"]
+        UDPR["UDP readers<br/>SO_REUSEPORT · recvmmsg"]
+        TUNW["TUN writer pool<br/>flow hash · GRO"]
+        ANAL["Analytics workers<br/>TCP tracker · metrics"]
+        NGUARD["NetworkGuard<br/>apply · rollback journal · reconcile"]
+        BACK["Backends<br/>netlink / CLI ip / Fake"]
+        POOL["PacketPool<br/>bounded shared buffers"]
+    end
+
+    subgraph Core["Protocol core (core-rs)"]
+        ENG["Engine<br/>peers · sessions · queues<br/>timers · cookie/under-load"]
+        CRYPTO["Crypto + messages + handshake<br/>BLAKE2s/HMAC/HKDF · X25519<br/>ChaCha20-Poly1305 · Noise_IKpsk2"]
+        ROUTE["AllowedIPs LPM RouteTable<br/>source validation · endpoint roaming"]
+        TCPA["TCP analytics<br/>flow tracker · IPv6 reassembly"]
+        CFG["Config parser + RuntimeConfig"]
+    end
+
+    WG --> UAPI
+    RESTC --> RESTS
+    CAPIC --> FFI
+    CLI --> CFGS
+
+    UAPI --> ELOOP
+    FFI --> ELOOP
+    CFGS --> ELOOP
+    RESTS --> ANAL
+    CFGS --> CFG
+
+    ELOOP --> SHARDS
+    ELOOP --> HGATE
+    ELOOP --> CPOOL
+    ELOOP --> RXL
+    ELOOP --> TUNR
+    ELOOP --> UDPR
+    ELOOP --> TUNW
+    ELOOP --> NGUARD
+    NGUARD --> BACK
+    NGUARD -->|state files, locks, backups| RUNSTATE["/run/wg-rs-netns-&lt;inode&gt;/"]
+
+    SHARDS --> ENG
+    ENG --> CRYPTO
+    ENG --> ROUTE
+    ENG --> TCPA
+    SHARDS --> ANAL
+
+    UDPR -->|type 1/2/3| HGATE
+    UDPR -->|type 4 by receiver_index| RXL
+    UDPR -->|other/fallback| SHARDS
+    HGATE -->|validated handshakes| SHARDS
+
+    TUNR -->|UDP GSO sendmmsg| UDPNET["UDP sockets (SO_REUSEPORT)"]
+    RXL -->|plaintext TunPacket| TUNW
+    TUNW -->|write_tun / GRO| TUNFDS["TUN multiqueue fds"]
+
+    SHARDS -.->|TxSnapshot / RxSnapshot| TUNR
+    SHARDS -.->|RxSnapshot| RXL
+    TUNR -.->|TxOffloaded| SHARDS
+    RXL -.->|RxOffloaded| SHARDS
+    TUNR -.->|parsed TCP metadata| ANAL
+    TUNW -.->|parsed TCP metadata| ANAL
+
+    UDPR --> POOL
+    TUNR --> POOL
+    TUNW --> POOL
+    POOL --> RXL
+    POOL --> TUNR
+    POOL --> TUNW
 ```
 
 Design principles:
@@ -163,6 +224,30 @@ readiness channel. Startup order:
 6. Report readiness only after all required spawns complete; any error sends
    an error through the readiness channel and rolls back network mutations.
 
+```mermaid
+sequenceDiagram
+    participant U as user / CLI / C ABI
+    participant R as Runtime::start
+    participant E as event_loop thread
+    participant N as NetworkGuard
+    participant W as workers + I/O
+    U->>R: start(RuntimeConfig)
+    R->>E: spawn + wait on readiness channel
+    E->>E: bind UDP SO_REUSEPORT first
+    E->>N: apply links/routes/NAT/DNS (journaled)
+    N-->>E: Active or error (rollback on error)
+    E->>W: open TUN queues + spawn shard/reader/lane/writer/UAPI pools
+    W-->>E: threads ready
+    alt setup succeeded
+        E-->>R: Ok(local_addr, secondary=false)
+        R-->>U: Runtime ready
+    else setup failed
+        E->>N: cleanup / rollback
+        E-->>R: Err(message)
+        R-->>U: startup error
+    end
+```
+
 Shutdown sets stop flags, joins readers/lanes/shard/writer/crypto/analytics/
 UAPI/helper threads, runs `NetworkGuard` cleanup (journal rollback + state
 removal), clears readiness and returns final aggregated stats. A supervised
@@ -171,19 +256,60 @@ reports 503 and the process exits non-zero.
 
 ### Threads and sharding
 
-```text
-event_loop thread (control channel: private key, listen port, fwmark)
-  |
-  +-- shard workers (Engine instances; peer global_id % workers)
-  +-- handshake workers + gate/queue (MAC1/rate filter, cookie replies)
-  +-- crypto pool (bounded batch AEAD fallback)
-  +-- analytics workers (per-shard TCP tracker + metrics)
-  +-- RX lanes (session-pinned decrypt + replay + delivery)
-  +-- TUN writer threads (flow-hashed GRO + TCP/UDP parse)
-  +-- UDP readers (SO_REUSEPORT, recvmmsg/GRO)
-  +-- TUN readers (multiqueue, inline encrypt + UDP GSO send)
-  +-- helper Unix server (secondary TUN-queue helpers)
-  +-- UAPI Unix server (optional)
+```mermaid
+flowchart LR
+    subgraph Control["Control plane"]
+        EV["event_loop<br/>readiness · control_rx<br/>analytics tick"]
+        UAPI["UAPI server<br/>get/set · persistence"]
+        HS["handshake workers<br/>gate/queue · cookies"]
+    end
+
+    subgraph Shards["Protocol shards (Engine owners)"]
+        S0["shard 0<br/>local peers"]
+        S1["shard 1<br/>local peers"]
+        SN["shard N-1<br/>local peers"]
+    end
+
+    subgraph Pools["Data-plane pools"]
+        UDPR["UDP reader(s)<br/>recvmmsg / GRO"]
+        RXL["RX lanes<br/>decrypt · replay · source check"]
+        TXR["TUN reader(s)<br/>GSO split · inline encrypt"]
+        TUNW["TUN writers<br/>flow hash · GRO"]
+        ANAL["analytics workers<br/>TCP tracker + metrics"]
+        CRYPTO["crypto pool"]
+        POOL["PacketPool"]
+        HELPER["TUN helper server<br/>secondary queue clients"]
+    end
+
+    UAPI -->|RuntimeControl| EV
+    UAPI -->|peer tasks + Barrier| Shards
+    HS -->|validated handshake actions| Shards
+    EV -->|rebind listen_port / fwmark| UDPR
+    EV -->|private key rotation / shutdown| Shards
+    EV -->|spawn / stop| Pools
+
+    UDPR -->|type 4 receiver_index| RXL
+    UDPR -->|type 1/2/3| HS
+    UDPR -->|fallback/unknown| Shards
+    RXL -->|TunPacket plaintext| TUNW
+    RXL -->|RxOffloaded stats| Shards
+    TUNW --> TUNOUT["TUN multiqueue"]
+    TUNIN["TUN multiqueue"] --> TXR
+    TXR -->|UDP GSO sendmmsg| UDPOUT["UDP sockets"]
+    TXR -->|TxOffloaded stats| Shards
+    TXR -->|parsed TCP| ANAL
+    TUNW -->|parsed TCP| ANAL
+    SHARDSNAP["Engine snapshots<br/>TxSnapshot / RxSnapshot"] -.->|immutable epochs + atomic nonce| RXL
+    SHARDSNAP -.-> TXR
+    S0 -.->|publish on session_version change| SHARDSNAP
+    S1 -.->|publish on session_version change| SHARDSNAP
+    SN -.-> SHARDSNAP
+    SECCLI["secondary TUN helper clients"] --> HELPER
+    HELPER -->|TunBatch via shard queue| Shards
+    POOL --> RXL
+    POOL --> TXR
+    POOL --> TUNW
+    POOL --> UDPR
 ```
 
 The first live process for a TUN owns UDP/UAPI/network/peer state. Additional
@@ -197,37 +323,63 @@ inode so identical names in different network namespaces do not collide.
 
 ### Fast-path diagram
 
-```text
-                 TX fast path                                  RX fast path
-  +------------------------------+               +------------------------------+
-  | TUN multiqueue fd            |               | UDP socket (SO_REUSEPORT)    |
-  | read_tun_direct -> pooled    |               | recv_batch_msgs / GRO cmsg   |
-  | buffer at headroom offset    |               | into pooled 64 KiB buffers   |
-  +--------------+---------------+               +--------------+---------------+
-                 |                                              |
-                 v                                              v
-  +------------------------------+               +------------------------------+
-  | TUN reader: GSO split,       |               | UDP reader: parse header,    |
-  | AllowedIPs route (batch      |               | route type 1/2/3 to gate/    |
-  | cache), TLS-free TCP parse   |               | shard; type 4 -> RX lane by  |
-  +--------------+---------------+               | receiver_index (pinned)      |
-                 |                              +--------------+---------------+
-                 v                             +---------------+
-  +------------------------------+             | RX lane: snapshot lookup,   |
-  | TxContext::process_batch:    |             | batch replay update, decay,  |
-  | TxSnapshot epoch check,      |             | decrypt in place, source     |
-  | atomic nonce, encrypt in     |             | validation, delivery         |
-  | place, header at start-16    |             +---------------+--------------+
-  +--------------+---------------+                             |
-                 |                                             v
-                 v                             +-------------------------------+
-  +------------------------------+             | TUN writer pool (flow-hash):  |
-  | SendBatchScratch: zero-copy  |             | TCP/UDP GRO coalesce, TCP     |
-  | sendmmsg + UDP_SEGMENT GSO   |             | header parse, write to fd     |
-  +------------------------------+             +-------------------------------+
+```mermaid
+flowchart TB
+    subgraph TX["TX fast path (TUN -> UDP)"]
+        TUNIN["TUN multiqueue fds"]
+        READ["TUN reader thread<br/>read_tun_direct into pooled buffer<br/>headroom 16 B · tail 32 B"]
+        GSO["split_gso_packet<br/>virtio GSO -> segments<br/>fused copy + checksum"]
+        ROUTE["AllowedIPs route lookup<br/>batch-local cache"]
+        TXCTX["TxContext::process_batch<br/>TxSnapshot Current + confirmed<br/>atomic nonce reserve<br/>encrypt in place · header at start-16"]
+        SEND["SendBatchScratch<br/>zero-copy iovec sendmmsg<br/>UDP_SEGMENT GSO / plain fallback"]
+        UDPOUT["UDP sockets (SO_REUSEPORT)"]
+        TUNIN --> READ --> GSO --> ROUTE --> TXCTX --> SEND --> UDPOUT
+    end
 
-  Missing/Next/unconfirmed/expired/no-route packets fall back to the owning
-  shard via bounded ShardTask::UdpBatch / TunBatch queues.
+    subgraph RX["RX fast path (UDP -> TUN)"]
+        UDPIN["UDP sockets (SO_REUSEPORT)"]
+        URX["UDP reader<br/>recv_batch_msgs / GRO cmsg<br/>pooled 64 KiB buffers"]
+        HDR["parse WireGuard header<br/>route by type / receiver_index"]
+        RXL["RX lane (session-pinned)<br/>RxSnapshot lookup<br/>batch replay lock / O(1) mark<br/>AEAD decrypt in place"]
+        SRC["strip padding + source validation<br/>AllowedIPs lookup"]
+        TUNW["TUN writer pool<br/>flow-hashed queues<br/>TCP/UDP GRO coalesce"]
+        TUNOUT["TUN multiqueue fds"]
+        UDPIN --> URX --> HDR --> RXL --> SRC --> TUNW --> TUNOUT
+    end
+
+    subgraph Shared["Shared ownership and offload"]
+        POOL["PacketPool<br/>bounded free Vec buffers"]
+        SNAP["TxSnapshot / RxSnapshot<br/>Arc epochs + shared nonce"]
+        ANAL["Analytics workers<br/>parsed TcpPacket batches<br/>IPv6 fragment reassembly"]
+        SH["Owning shard<br/>stats · peer counters · timers"]
+    end
+
+    subgraph Fallback["Bounded slow/fallback paths"]
+        FB1["ShardTask::TunBatch<br/>missing/Next/unconfirmed/expired"]
+        FB2["ShardTask::UdpBatch<br/>no snapshot/decrypt fallback"]
+        FB3["Handshake gate/queue<br/>type 1/2/3 datagrams"]
+    end
+
+    HDR -->|type 1/2/3| FB3
+    HDR -->|fallback/unknown| FB2
+    TXCTX -->|no usable session| FB1
+    RXL -->|no usable session| FB2
+    FB1 --> SH
+    FB2 --> SH
+    FB3 --> SH
+    SH --> SNAP
+    SNAP -.-> TXCTX
+    SNAP -.-> RXL
+    READ -.->|TX parsed TCP| ANAL
+    TUNW -.->|RX parsed TCP| ANAL
+    TXCTX -.->|TxOffloaded| SH
+    RXL -.->|RxOffloaded| SH
+    URX --> POOL
+    READ --> POOL
+    TUNW --> POOL
+    POOL --> URX
+    POOL --> READ
+    POOL --> RXL
 ```
 
 ### TX path
@@ -338,10 +490,40 @@ Invariants:
    atomically; on any task/barrier failure sends inverse tasks and restores
    control state.
 
-```text
-parse_set_lines -> stage global controls -> clone/validate DynamicState
-        -> enqueue shard tasks -> wait barriers -> commit state + metrics
-                                           \-> failure: inverse tasks/rollback
+```mermaid
+sequenceDiagram
+    participant W as wg / wg-quick
+    participant U as UAPI connection handler
+    participant P as parse_set_lines
+    participant C as UapiContext::handle_set
+    participant E as event_loop
+    participant S as owning shard workers
+    participant D as DynamicState / metrics / persistence
+
+    W->>U: set=1 request<br/>peer/global lines
+    U->>P: parse request (size + line bounds)
+    alt parse error
+        P-->>U: error
+        U-->>W: errno=-1 + error
+    else valid request
+        P-->>U: UapiSetRequest
+        U->>C: handle_set(request)
+        C->>C: lock op_lock<br/>clone DynamicState<br/>validate peers/routes
+        C->>E: RuntimeControl (private_key/listen_port/fwmark)
+        E-->>C: applied or error (rollback earlier controls)
+        C->>S: ShardTask Add/Update/RemovePeer
+        S-->>C: Barrier ack (bounded deadline)
+        alt all shard changes acknowledged
+            C->>D: commit state, metrics, analytics, atomic peer delta
+            C-->>U: errno=0
+            U-->>W: errno=0
+        else task or barrier failure
+            C->>S: inverse ShardTask on changed shards
+            C->>E: rollback control changes
+            C-->>U: errno=-1 + error
+            U-->>W: errno=-1
+        end
+    end
 ```
 
 `get=1` returns private key (hex), actual listen port, fwmark and per-peer
@@ -389,15 +571,23 @@ fault-injection tests. NAT (`nft`) and DNS (`resolvectl`) remain CLI/system
 operations via trusted absolute helper paths (no `PATH` fallback, 10 s
 timeouts, interface name validation before nft interpolation).
 
-```text
-startup -> reconcile stale state -> apply mutations (journal each step)
-   |              |                         |
-   |              +-- failure: state kept   +-- error -> rollback journal
-   |                  for next retry             (reverse journal, remove state)
-   v
- active -> shutdown/SIGTERM -> cleanup = rollback journal + remove state
-
- crash/SIGKILL: state file remains -> next startup reconciles stale state
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect: startup NetworkGuard::apply
+    Inspect --> Reconcile: stale state file exists
+    Inspect --> Apply: no stale state
+    Reconcile --> Apply: cleanup complete: nft, forwarding, routes, DNS, endpoint routes
+    Reconcile --> Failed: restore error, state preserved for retry
+    Apply --> Apply: append RollbackStep and write state file
+    Apply --> Active: all mutations succeeded
+    Apply --> Rollback: mutation error
+    Active --> Cleanup: SIGTERM / SIGINT / error / TUN delete
+    Cleanup --> Rollback
+    Rollback --> Removed: journal replayed, state file removed
+    Rollback --> Retained: rollback error, failed steps preserved
+    Retained --> Inspect: next startup retries stale state
+    Removed --> [*]
+    Failed --> [*]
 ```
 
 State file: `/run/wg-rs-netns-<netns-inode>/wg-rs-net-state-<tun>` with a
